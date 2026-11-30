@@ -1,0 +1,137 @@
+// Package config 负责解析服务启动所需的配置。
+//
+// 配置来源按优先级从高到低为：进程环境变量、当前工作目录下可选的 .env 文件、
+// 代码默认值。本阶段只包含 HTTP 服务相关配置，不涉及模型或外部依赖。
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/joho/godotenv"
+)
+
+// 配置项的环境变量名。错误信息直接引用这些名字，保证与部署文档一致。
+const (
+	envHTTPAddr              = "HTTP_ADDR"
+	envHTTPReadHeaderTimeout = "HTTP_READ_HEADER_TIMEOUT"
+	envHTTPShutdownTimeout   = "HTTP_SHUTDOWN_TIMEOUT"
+)
+
+// 代码默认值，与 .env.example 保持一致。
+const (
+	defaultHTTPAddr          = ":8080"
+	defaultReadHeaderTimeout = 5 * time.Second
+	defaultShutdownTimeout   = 10 * time.Second
+)
+
+// dotenvFile 是相对当前工作目录查找的可选配置文件。
+const dotenvFile = ".env"
+
+// Config 是服务启动所需的全部配置。
+type Config struct {
+	// HTTPAddr 是 http.Server 的监听地址，例如 ":8080"。
+	HTTPAddr string
+	// ReadHeaderTimeout 是读取请求头的超时时间，必须大于 0。
+	ReadHeaderTimeout time.Duration
+	// ShutdownTimeout 是优雅退出的最长等待时间，必须大于 0。
+	ShutdownTimeout time.Duration
+}
+
+// Load 读取并校验配置。它只读取配置，不启动监听器：
+// 调用方需要在拿到错误时放弃启动。
+func Load() (Config, error) {
+	dotenvValues, err := readDotenv(dotenvFile)
+	if err != nil {
+		return Config{}, err
+	}
+
+	readHeaderTimeout, err := durationValue(envHTTPReadHeaderTimeout, dotenvValues, defaultReadHeaderTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+
+	shutdownTimeout, err := durationValue(envHTTPShutdownTimeout, dotenvValues, defaultShutdownTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+
+	return Config{
+		HTTPAddr:          stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr),
+		ReadHeaderTimeout: readHeaderTimeout,
+		ShutdownTimeout:   shutdownTimeout,
+	}, nil
+}
+
+// readDotenv 读取可选的 .env 文件。
+//
+// 文件不存在表示没有额外配置，返回空映射；文件存在但无法打开或解析时返回错误，
+// 由调用方终止启动，避免带着半个配置继续运行。
+//
+// 这里先自行打开文件再交给 godotenv 解析，是为了控制错误信息：godotenv 的解析
+// 错误会把 .env 的内容片段（例如密钥）带进 message，而启动错误会被写入日志，
+// 因此解析失败只报告文件不可用，不回显内容。
+func readDotenv(path string) (map[string]string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		// 打开失败只涉及路径与权限，保留原因便于排查；
+		// *fs.PathError 自带 "open <path>: " 前缀，这里不再重复拼路径。
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	defer file.Close()
+
+	values, err := godotenv.Parse(file)
+	if err != nil {
+		return nil, fmt.Errorf("config: %s is not a valid .env file", path)
+	}
+	return values, nil
+}
+
+// lookup 返回配置项的原始值（已去除首尾空白）。
+//
+// 进程环境变量只要存在就优先生效，即使值为空也不再回退到 .env，
+// 避免“空值到底算未设置还是覆盖”的歧义；空值统一由调用方替换为默认值。
+func lookup(key string, dotenvValues map[string]string) (string, bool) {
+	if raw, ok := os.LookupEnv(key); ok {
+		return strings.TrimSpace(raw), true
+	}
+	if raw, ok := dotenvValues[key]; ok {
+		return strings.TrimSpace(raw), true
+	}
+	return "", false
+}
+
+// stringValue 解析字符串配置项，未设置或为空时返回默认值。
+func stringValue(key string, dotenvValues map[string]string, fallback string) string {
+	raw, ok := lookup(key, dotenvValues)
+	if !ok || raw == "" {
+		return fallback
+	}
+	return raw
+}
+
+// durationValue 解析时间间隔配置项，未设置或为空时返回默认值。
+//
+// 解析失败或值不为正数时返回错误，错误只指出环境变量名，不回显配置值。
+func durationValue(key string, dotenvValues map[string]string, fallback time.Duration) (time.Duration, error) {
+	raw, ok := lookup(key, dotenvValues)
+	if !ok || raw == "" {
+		return fallback, nil
+	}
+
+	value, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("config: %s must be a duration such as 5s or 500ms", key)
+	}
+	if value <= 0 {
+		return 0, fmt.Errorf("config: %s must be greater than 0", key)
+	}
+	return value, nil
+}

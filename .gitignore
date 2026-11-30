@@ -1,0 +1,10 @@
+# 本地环境变量文件，可能包含真实配置，不提交；.env.example 需要提交
+.env
+
+# 本地编译产物
+/server
+/bin/
+
+# 测试覆盖率输出
+*.out
+coverage.html

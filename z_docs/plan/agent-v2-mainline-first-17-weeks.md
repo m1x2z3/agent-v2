@@ -455,4 +455,4 @@ agent-v2 改用以下顺序：
 
 ## 9. 当前唯一下一步
 
-总计划已确认。第 1 周第 1 阶段具体方案见 `docs/plan/week1-stage1-go-config-health.md`，待项目Owner确认后交给其他模型实现，再由本会话审查实际 diff；不提前展开第 2 阶段或第 2～8 周的详细设计。
+总计划已确认。第 1 周第 1 阶段具体方案见 `../plan/week1-stage1-go-config-health.md`，待项目Owner确认后交给其他模型实现，再由本会话审查实际 diff；不提前展开第 2 阶段或第 2～8 周的详细设计。
