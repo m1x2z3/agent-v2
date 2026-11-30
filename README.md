@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 1 周第 2 阶段（模型客户端）已实现，等待审查。**
+**第 1 周第 1、2 阶段已完成并提交；第 3 阶段（Eino 结构化调用链）已实现，等待审查。**
 
-当前有两个可执行入口：`cmd/server` 提供健康检查（**尚未接入模型**），`cmd/llm-smoke` 用于手动验证一次真实的模型调用。没有数据库、RAG、工具或 Agent 请求入口。
+当前有三个可执行入口：`cmd/server` 提供健康检查（**尚未接入模型**）、`cmd/llm-smoke` 验证单次模型调用、`cmd/agent-smoke` 跑一次两段结构化链路。没有数据库、RAG、工具执行或 Agent HTTP 入口。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -125,6 +125,57 @@ $GO run ./cmd/llm-smoke -prompt "只回复两个字：成功"
 
 耗时用 `/usr/bin/time -p` 测量编译后二进制的端到端调用（不含构建）。记录中不含 API Key、Authorization Header 或完整 `.env`。
 
+## 结构化调用链
+
+`internal/agent` 用 Eino `compose.Chain` 串联两次模型调用，把模型输出变成可校验的结构化数据：
+
+```text
+Run(question)
+  -> prepareAnalysis -> llm.Client.Chat -> parseAnalysis   => TaskAnalysis
+  -> prepareAnswer   -> llm.Client.Chat -> parseAnswer     => FinalAnswer
+  -> Result{Analysis, Answer}
+```
+
+- 成功一次 `Run` 恰好调用模型两次；分析阶段失败不会进入回答阶段。
+- 模型调用仍然只走 `internal/llm`，没有第二条 HTTP 路径。
+- 结构化输出由 `internal/structuredoutput` 严格解码：64 KiB 上限、只接受单个 JSON object、拒绝未知字段、仅做有限的代码围栏规范化（语言标记与内容之间允许没有换行，围栏外不得有其它文字）。
+- 失败分类：`ErrInvalidJSON` / `ErrInvalidSemantics` 区分 JSON 与语义问题；外层 `agent.StageError` 标注 `stage`（`analysis`/`answer`）与 `op`（`model`/`decode`），`errors.Is`/`errors.As` 可穿透到 `llm.Error` 与 Context 错误。
+
+| 类型 | 字段 | 规则 |
+| --- | --- | --- |
+| `TaskAnalysis` | `summary` | 必填、去空白后非空 |
+| `FinalAnswer` | `answer` | 必填、去空白后非空 |
+| `ToolDecision` | `action`、`tool_name`、`arguments` | `call_tool` 要求工具名非空且参数为 JSON object；`answer` 要求无工具名、参数为 null 或省略 |
+
+`ToolDecision` **只解码与校验，不执行任何工具**：它只代表不可信的模型意图，不构成授权事实。工具执行与 `ToolLoopRuntime` 属于后续阶段。
+
+结构化解码的已知边界：
+
+- **重复 JSON 键采用 last-wins**（`encoding/json` 的行为），本阶段不检测。接入工具执行前（第 4 阶段）必须关闭或明确防护，避免出现歧义的 `action`。
+- **未知字段一律拒绝**：模型多写一个字段就会整条失败。这是「严格契约」的代价，靠提示词约束；如果真实模型长期多写字段，需要重新评估该契约。
+- 问题长度目前不设上限，输入校验留给 HTTP 入口阶段。
+
+手动验证：
+
+```bash
+$GO run ./cmd/agent-smoke
+$GO run ./cmd/agent-smoke -question "用一句话解释什么是结构化输出"
+```
+
+### 真实两段链记录
+
+2026-11-30 重跑一次（换成答案会与摘要不同的题目），两段链路各调用一次模型，均成功（退出码 `0`，端到端 2.24s）：
+
+```text
+# question 是人工补记的输入：程序本身只打印 summary、answer 和 configured_model
+question: 用一句话说明结构化调用链里第二次模型调用与第一次的区别
+summary:  在结构化调用链中，第二次模型调用与第一次的区别在于：第一次模型调用直接生成最终答案，而第二次模型调用是在第一次结果基础上进行结构化解析或修正，以输出符合格式要求的 JSON 结果。
+answer:   第一次模型调用直接生成答案，第二次模型调用则在第一次结果基础上进行结构化解析或修正，以输出符合格式要求的 JSON。
+configured_model=deepseek-chat          # 配置值，不是上游返回值
+```
+
+上面的 summary 与 answer 是本次模型的真实输出，两次调用的内容确实不同；question 为人工补记。记录中不含 API Key、Authorization Header 或完整 Prompt。
+
 ## 验证
 
 ```bash
@@ -135,6 +186,7 @@ $GO test ./...
 $GO vet ./...
 $GO test -race ./...
 $GO build ./...
+$GO test ./internal/agent -run TestAgent -v
 ```
 
 ## 推进顺序
@@ -163,4 +215,4 @@ $GO build ./...
 
 ## 下一步
 
-审查[第 1 周第 2 阶段](z_docs/plan/week1-stage2-openai-model-client.md)的实际实现，并用真实模型跑一次 `cmd/llm-smoke`；通过后再进入 Eino 调用链与结构化输出阶段。
+审查[第 1 周第 3 阶段](z_docs/plan/week1-stage3-eino-structured-output.md)的实际实现；通过后进入第 4 阶段（`ToolLoopRuntime` 与受控工具），不提前展开 Agent HTTP 入口的详细设计。

@@ -1,0 +1,12 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="llm-smoke" type="GoApplicationRunConfiguration" factoryName="Go Application">
+    <module name="agent-v2" />
+    <working_directory value="$PROJECT_DIR$" />
+    <parameters value="" />
+    <kind value="PACKAGE" />
+    <package value="agent-v2/cmd/llm-smoke" />
+    <directory value="$PROJECT_DIR$" />
+    <filePath value="$PROJECT_DIR$/cmd/llm-smoke/main.go" />
+    <method v="2" />
+  </configuration>
+</component>
