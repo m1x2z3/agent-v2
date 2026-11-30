@@ -119,11 +119,11 @@ $GO run ./cmd/llm-smoke -prompt "只回复两个字：成功"
 
 ### 真实调用记录
 
-| 日期 | 端点 | 上游返回模型 | 结果 | stdout |
-| --- | --- | --- | --- | --- |
-| 2026-11-30 | DeepSeek 兼容端点（默认 `LLM_BASE_URL`） | `deepseek-flash` | 成功，退出码 `0` | `模型调用成功` |
+| 日期 | 端点 | 上游返回模型 | 结果 | 端到端耗时 | stdout |
+| --- | --- | --- | --- | --- | --- |
+| 2026-11-30 | DeepSeek 兼容端点（默认 `LLM_BASE_URL`） | `deepseek-flash` | 成功，退出码 `0` | 0.99s、1.01s（两次实测） | `模型调用成功` |
 
-记录中不含 API Key、Authorization Header 或完整 `.env`。需要延迟数据时用 `time $GO run ./cmd/llm-smoke`。
+耗时用 `/usr/bin/time -p` 测量编译后二进制的端到端调用（不含构建）。记录中不含 API Key、Authorization Header 或完整 `.env`。
 
 ## 验证
 
