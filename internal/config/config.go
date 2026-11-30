@@ -1,7 +1,7 @@
-// Package config 负责解析服务启动所需的配置。
+// Package config 负责解析 HTTP 服务与 LLM 客户端所需的配置。
 //
 // 配置来源按优先级从高到低为：进程环境变量、当前工作目录下可选的 .env 文件、
-// 代码默认值。本阶段只包含 HTTP 服务相关配置，不涉及模型或外部依赖。
+// 代码默认值。本包只加载配置，不实例化模型客户端，也不发起任何网络请求。
 package config
 
 import (
@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+
+	"agent-v2/internal/llm"
 )
 
 // 配置项的环境变量名。错误信息直接引用这些名字，保证与部署文档一致。
@@ -20,13 +22,26 @@ const (
 	envHTTPAddr              = "HTTP_ADDR"
 	envHTTPReadHeaderTimeout = "HTTP_READ_HEADER_TIMEOUT"
 	envHTTPShutdownTimeout   = "HTTP_SHUTDOWN_TIMEOUT"
+
+	envLLMBaseURL = "LLM_BASE_URL"
+	envLLMAPIKey  = "LLM_API_KEY"
+	envLLMModel   = "LLM_MODEL"
+	envLLMTimeout = "LLM_TIMEOUT"
 )
 
 // 代码默认值，与 .env.example 保持一致。
+//
+// LLM_BASE_URL 是 OpenAI 兼容接口的根路径（不是完整的 chat completions 地址），
+// 客户端会在其后拼接 /chat/completions。LLM_API_KEY 没有默认值：
+// 空表示「未配置模型」，服务仍可启动。
 const (
 	defaultHTTPAddr          = ":8080"
 	defaultReadHeaderTimeout = 5 * time.Second
 	defaultShutdownTimeout   = 10 * time.Second
+
+	defaultLLMBaseURL = "https://api.deepseek.com/v1"
+	defaultLLMModel   = "deepseek-chat"
+	defaultLLMTimeout = 30 * time.Second
 )
 
 // dotenvFile 是相对当前工作目录查找的可选配置文件。
@@ -40,6 +55,9 @@ type Config struct {
 	ReadHeaderTimeout time.Duration
 	// ShutdownTimeout 是优雅退出的最长等待时间，必须大于 0。
 	ShutdownTimeout time.Duration
+	// LLM 是模型客户端配置。APIKey 为空表示尚未配置模型，
+	// 是否可用由 llm.NewClient 在构造时判断。
+	LLM llm.Config
 }
 
 // Load 读取并校验配置。它只读取配置，不启动监听器：
@@ -60,10 +78,22 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	llmTimeout, err := durationValue(envLLMTimeout, dotenvValues, defaultLLMTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		HTTPAddr:          stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr),
 		ReadHeaderTimeout: readHeaderTimeout,
 		ShutdownTimeout:   shutdownTimeout,
+		LLM: llm.Config{
+			BaseURL: stringValue(envLLMBaseURL, dotenvValues, defaultLLMBaseURL),
+			// 空 Key 是合法状态：服务照常启动，只是不能调用模型。
+			APIKey:  stringValue(envLLMAPIKey, dotenvValues, ""),
+			Model:   stringValue(envLLMModel, dotenvValues, defaultLLMModel),
+			Timeout: llmTimeout,
+		},
 	}, nil
 }
 

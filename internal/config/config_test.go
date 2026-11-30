@@ -1,11 +1,14 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"agent-v2/internal/llm"
 )
 
 // 说明：Load 按进程当前工作目录查找 .env，并读取进程环境变量，
@@ -57,7 +60,10 @@ func unsetEnv(t *testing.T, key string) {
 func clearConfigEnv(t *testing.T) {
 	t.Helper()
 
-	for _, key := range []string{envHTTPAddr, envHTTPReadHeaderTimeout, envHTTPShutdownTimeout} {
+	for _, key := range []string{
+		envHTTPAddr, envHTTPReadHeaderTimeout, envHTTPShutdownTimeout,
+		envLLMBaseURL, envLLMAPIKey, envLLMModel, envLLMTimeout,
+	} {
 		unsetEnv(t, key)
 	}
 }
@@ -77,6 +83,12 @@ func defaultConfig() Config {
 		HTTPAddr:          ":8080",
 		ReadHeaderTimeout: 5 * time.Second,
 		ShutdownTimeout:   10 * time.Second,
+		LLM: llm.Config{
+			BaseURL: "https://api.deepseek.com/v1",
+			APIKey:  "",
+			Model:   "deepseek-chat",
+			Timeout: 30 * time.Second,
+		},
 	}
 }
 
@@ -127,11 +139,10 @@ func TestLoadReadsDotenv(t *testing.T) {
 		t.Fatalf("Load() error = %v, want nil", err)
 	}
 
-	want := Config{
-		HTTPAddr:          ":18080",
-		ReadHeaderTimeout: 3 * time.Second,
-		ShutdownTimeout:   7 * time.Second,
-	}
+	want := defaultConfig()
+	want.HTTPAddr = ":18080"
+	want.ReadHeaderTimeout = 3 * time.Second
+	want.ShutdownTimeout = 7 * time.Second
 	if got != want {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
 	}
@@ -176,11 +187,10 @@ func TestProcessEnvOverridesDotenv(t *testing.T) {
 	}
 
 	// 进程环境变量覆盖同名配置，其余项仍来自 .env。
-	want := Config{
-		HTTPAddr:          ":19090",
-		ReadHeaderTimeout: 9 * time.Second,
-		ShutdownTimeout:   7 * time.Second,
-	}
+	want := defaultConfig()
+	want.HTTPAddr = ":19090"
+	want.ReadHeaderTimeout = 9 * time.Second
+	want.ShutdownTimeout = 7 * time.Second
 	if got != want {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
 	}
@@ -301,5 +311,193 @@ func TestDurationValues(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestLoadLLMDefaults(t *testing.T) {
+	useTempWorkdir(t)
+	clearConfigEnv(t)
+
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+
+	if got.LLM.BaseURL != "https://api.deepseek.com/v1" {
+		t.Fatalf("LLM.BaseURL = %q, want the openai-compatible default", got.LLM.BaseURL)
+	}
+	if got.LLM.Model != "deepseek-chat" {
+		t.Fatalf("LLM.Model = %q, want %q", got.LLM.Model, "deepseek-chat")
+	}
+	if got.LLM.Timeout != 30*time.Second {
+		t.Fatalf("LLM.Timeout = %v, want %v", got.LLM.Timeout, 30*time.Second)
+	}
+	// API Key 没有默认值：空表示尚未配置模型，但仍然可以启动。
+	if got.LLM.APIKey != "" {
+		t.Fatalf("LLM.APIKey = %q, want an empty default", got.LLM.APIKey)
+	}
+}
+
+func TestLoadReadsLLMFromDotenv(t *testing.T) {
+	dir := useTempWorkdir(t)
+	clearConfigEnv(t)
+
+	writeDotenv(t, dir, strings.Join([]string{
+		"LLM_BASE_URL=https://example.com/v1",
+		"LLM_API_KEY=dotenv-key",
+		"LLM_MODEL=dotenv-model",
+		"LLM_TIMEOUT=45s",
+		"",
+	}, "\n"))
+
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+
+	want := llm.Config{
+		BaseURL: "https://example.com/v1",
+		APIKey:  "dotenv-key",
+		Model:   "dotenv-model",
+		Timeout: 45 * time.Second,
+	}
+	if got.LLM != want {
+		t.Fatalf("LLM = %+v, want %+v", got.LLM, want)
+	}
+	// 没有提供的 HTTP 配置仍使用默认值。
+	if got.HTTPAddr != ":8080" {
+		t.Fatalf("HTTPAddr = %q, want the default", got.HTTPAddr)
+	}
+}
+
+func TestProcessEnvOverridesLLMDotenv(t *testing.T) {
+	dir := useTempWorkdir(t)
+	clearConfigEnv(t)
+
+	writeDotenv(t, dir, strings.Join([]string{
+		"LLM_BASE_URL=https://dotenv.example.com/v1",
+		"LLM_API_KEY=dotenv-key",
+		"LLM_MODEL=dotenv-model",
+		"LLM_TIMEOUT=45s",
+		"",
+	}, "\n"))
+
+	t.Setenv(envLLMBaseURL, "https://env.example.com/v1")
+	t.Setenv(envLLMTimeout, "15s")
+
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+
+	// 环境变量覆盖同名项，其余仍来自 .env。
+	want := llm.Config{
+		BaseURL: "https://env.example.com/v1",
+		APIKey:  "dotenv-key",
+		Model:   "dotenv-model",
+		Timeout: 15 * time.Second,
+	}
+	if got.LLM != want {
+		t.Fatalf("LLM = %+v, want %+v", got.LLM, want)
+	}
+}
+
+func TestEmptyLLMEnvFallsBackToDefault(t *testing.T) {
+	dir := useTempWorkdir(t)
+	clearConfigEnv(t)
+
+	writeDotenv(t, dir, "LLM_MODEL=dotenv-model\n")
+
+	t.Setenv(envLLMModel, "")
+	t.Setenv(envLLMAPIKey, "  ")
+
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+
+	// 空值按约定使用默认值，不回退到 .env 中的同名配置。
+	if got.LLM.Model != "deepseek-chat" {
+		t.Fatalf("LLM.Model = %q, want the default", got.LLM.Model)
+	}
+	if got.LLM.APIKey != "" {
+		t.Fatalf("LLM.APIKey = %q, want empty", got.LLM.APIKey)
+	}
+}
+
+func TestLLMTimeoutValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "valid seconds", raw: "12s", want: 12 * time.Second},
+		{name: "valid milliseconds", raw: "750ms", want: 750 * time.Millisecond},
+		{name: "invalid missing unit", raw: "30", wantErr: true},
+		{name: "invalid text", raw: "abc", wantErr: true},
+		{name: "zero", raw: "0s", wantErr: true},
+		{name: "negative", raw: "-5s", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			useTempWorkdir(t)
+			clearConfigEnv(t)
+			t.Setenv(envLLMTimeout, tt.raw)
+
+			got, err := Load()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Load() error = nil, want an error for %s=%q", envLLMTimeout, tt.raw)
+				}
+				if !strings.Contains(err.Error(), envLLMTimeout) {
+					t.Fatalf("Load() error = %q, want it to mention %s", err, envLLMTimeout)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("Load() error = %v, want nil", err)
+			}
+			if got.LLM.Timeout != tt.want {
+				t.Fatalf("LLM.Timeout = %v, want %v", got.LLM.Timeout, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfigStringRedactsAPIKey(t *testing.T) {
+	const secret = "sk-config-should-not-appear"
+
+	cfg := defaultConfig()
+	cfg.LLM.APIKey = secret
+
+	for _, format := range []string{"%v", "%+v"} {
+		got := fmt.Sprintf(format, cfg)
+		if strings.Contains(got, secret) {
+			t.Fatalf("%s = %q, must not contain the API key", format, got)
+		}
+	}
+}
+
+func TestLoadDoesNotValidateBaseURL(t *testing.T) {
+	useTempWorkdir(t)
+	clearConfigEnv(t)
+
+	// URL 结构校验属于 llm.NewClient；config 只负责解析，不做格式判断。
+	t.Setenv(envLLMBaseURL, "not-a-url")
+	t.Setenv(envLLMAPIKey, "test-key")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil: URL validation belongs to llm.NewClient", err)
+	}
+	if cfg.LLM.BaseURL != "not-a-url" {
+		t.Fatalf("LLM.BaseURL = %q, want the raw value", cfg.LLM.BaseURL)
+	}
+
+	if _, err := llm.NewClient(cfg.LLM); err == nil {
+		t.Fatal("llm.NewClient() error = nil, want it to reject the invalid base url")
 	}
 }

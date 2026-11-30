@@ -4,7 +4,9 @@
 
 ## 当前状态
 
-**第 1 周第 1 阶段已实现，等待代码审查。** 当前是一个只能启动和响应健康检查的最小 HTTP 服务：不连接模型、数据库或其他外部依赖。
+**第 1 周第 2 阶段（模型客户端）已实现，等待审查。**
+
+当前有两个可执行入口：`cmd/server` 提供健康检查（**尚未接入模型**），`cmd/llm-smoke` 用于手动验证一次真实的模型调用。没有数据库、RAG、工具或 Agent 请求入口。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -47,6 +49,15 @@ Content-Type: application/json
 | `HTTP_READ_HEADER_TIMEOUT` | `5s` | 读取请求头超时，必须大于 0 |
 | `HTTP_SHUTDOWN_TIMEOUT` | `10s` | 收到退出信号后等待在途请求结束的上限，必须大于 0 |
 
+模型配置（当前只有 `cmd/llm-smoke` 使用）：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口根路径，客户端在其后拼接 `/chat/completions`；明文 `http://` 只允许回环地址（`localhost`/`127.0.0.1`/`::1`）；路径中不允许出现查询或片段（含 `%3F`/`%23` 编码形式） |
+| `LLM_API_KEY` | 空 | **空表示未配置模型**，服务仍可启动；真实 Key 只放本地 `.env` |
+| `LLM_MODEL` | `deepseek-chat` | 模型名 |
+| `LLM_TIMEOUT` | `30s` | 单次调用超时，必须大于 0 |
+
 `.env` 为可选文件：不存在时正常启动；存在但无法解析时启动失败。`.env` 已被 `.gitignore` 忽略，不要提交。需要本地覆盖时复制模板：
 
 ```bash
@@ -80,6 +91,40 @@ Duration 解析失败或不大于 0 时，进程输出错误并以非零状态�
 
 开发时用 `$GO run ./cmd/server` 启动，终端里的 `Ctrl-C`（SIGINT）会正常触发优雅退出。若在脚本里用 `kill -TERM` 终止进程，请对编译后的二进制或 `go run` 的服务子进程发信号：`go run` 的包装进程只处理 SIGINT/SIGQUIT，不转发 SIGTERM，直接杀掉包装进程会留下仍在监听的服务子进程。
 
+## 模型客户端
+
+`internal/llm` 是一个独立的 OpenAI 兼容 Chat Completions 客户端：单次非流式调用、不重试、不跟随重定向、不接入工具调用，也不依赖供应商 SDK。它目前只被 `cmd/llm-smoke` 使用，`cmd/server` 没有接入。
+
+上游失败被映射为稳定错误码（`llm.Error.Code`），错误文本不含 API Key、请求头和上游响应正文：
+
+| 错误码 | 触发条件 |
+| --- | --- |
+| `LLM_INVALID_REQUEST` | 本地消息不合法，请求未发出 |
+| `LLM_CANCELED` | 调用方取消 Context |
+| `LLM_TIMEOUT` | 客户端超时、调用方 Deadline 或上游 408 |
+| `LLM_TRANSPORT` | DNS、连接、TLS 或响应体读取中断；错误文本附带去掉 URL 的短原因，例如 `transport failure: connection refused` |
+| `LLM_AUTH` | 上游 401、403 |
+| `LLM_RATE_LIMITED` | 上游 429 |
+| `LLM_UPSTREAM` | 其它非 200 状态（含 3xx、400、404、5xx） |
+| `LLM_INVALID_RESPONSE` | 200 但响应超过 1 MiB、JSON 非法、无 choices 或 content 为空 |
+
+手动验证一次真实调用（stdout 只有模型文本，诊断信息走 stderr）：
+
+```bash
+$GO run ./cmd/llm-smoke
+$GO run ./cmd/llm-smoke -prompt "只回复两个字：成功"
+```
+
+未配置 `LLM_API_KEY` 时它在发起网络请求之前就失败，退出码 `1`。
+
+### 真实调用记录
+
+| 日期 | 端点 | 上游返回模型 | 结果 | stdout |
+| --- | --- | --- | --- | --- |
+| 2026-11-30 | DeepSeek 兼容端点（默认 `LLM_BASE_URL`） | `deepseek-flash` | 成功，退出码 `0` | `模型调用成功` |
+
+记录中不含 API Key、Authorization Header 或完整 `.env`。需要延迟数据时用 `time $GO run ./cmd/llm-smoke`。
+
 ## 验证
 
 ```bash
@@ -89,6 +134,7 @@ $GO fmt ./...
 $GO test ./...
 $GO vet ./...
 $GO test -race ./...
+$GO build ./...
 ```
 
 ## 推进顺序
@@ -117,4 +163,4 @@ $GO test -race ./...
 
 ## 下一步
 
-审查[第 1 周第 1 阶段](z_docs/plan/week1-stage1-go-config-health.md)的实际实现；通过并确认后再拟第 2 阶段方案，不提前展开后续周的设计。
+审查[第 1 周第 2 阶段](z_docs/plan/week1-stage2-openai-model-client.md)的实际实现，并用真实模型跑一次 `cmd/llm-smoke`；通过后再进入 Eino 调用链与结构化输出阶段。
