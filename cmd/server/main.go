@@ -11,10 +11,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
+	"agent-v2/internal/agent"
 	"agent-v2/internal/config"
 	"agent-v2/internal/httpapi"
+	"agent-v2/internal/llm"
 )
 
 func main() {
@@ -27,6 +30,31 @@ func main() {
 	}
 }
 
+// buildAgent 在配置了 API Key 时构造一次 Agent。
+//
+// 未配置模型时返回 nil（不调用 llm.NewClient、不发起网络请求），
+// 服务仍可启动，/health 返回 200、/agent 返回 503。
+func buildAgent(cfg config.Config, logger *slog.Logger) (*agent.Agent, error) {
+	if strings.TrimSpace(cfg.LLM.APIKey) == "" {
+		logger.Info("model is not configured",
+			"effect", "POST /agent returns 503 MODEL_NOT_CONFIGURED",
+			"health", "GET /health still returns 200")
+		return nil, nil
+	}
+
+	client, err := llm.NewClient(cfg.LLM)
+	if err != nil {
+		return nil, fmt.Errorf("build llm client: %w", err)
+	}
+
+	runner, err := agent.New(context.Background(), client)
+	if err != nil {
+		return nil, fmt.Errorf("build agent: %w", err)
+	}
+
+	return runner, nil
+}
+
 // run 启动 HTTP 服务并阻塞，直到收到 SIGINT/SIGTERM 或监听失败。
 //
 // 返回 nil 表示按信号正常退出；返回错误表示配置、监听或优雅退出失败。
@@ -36,9 +64,19 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	agentRunner, err := buildAgent(cfg, logger)
+	if err != nil {
+		return err
+	}
+
+	handler, err := httpapi.NewHandler(agentRunner, logger, cfg.AgentRequestTimeout)
+	if err != nil {
+		return err
+	}
+
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           httpapi.NewHandler(),
+		Handler:           handler,
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		// 让 net/http 的内部错误（例如 handler panic）也走结构化日志，
 		// 否则会以标准库文本行写到 stderr，和其余日志格式不一致。

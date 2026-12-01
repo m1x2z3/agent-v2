@@ -61,7 +61,7 @@ func clearConfigEnv(t *testing.T) {
 	t.Helper()
 
 	for _, key := range []string{
-		envHTTPAddr, envHTTPReadHeaderTimeout, envHTTPShutdownTimeout,
+		envHTTPAddr, envHTTPReadHeaderTimeout, envHTTPShutdownTimeout, envAgentRequestTimeout,
 		envLLMBaseURL, envLLMAPIKey, envLLMModel, envLLMTimeout,
 	} {
 		unsetEnv(t, key)
@@ -80,9 +80,10 @@ func writeDotenv(t *testing.T, dir, content string) {
 // defaultConfig 返回与代码默认值一致的期望配置。
 func defaultConfig() Config {
 	return Config{
-		HTTPAddr:          ":8080",
-		ReadHeaderTimeout: 5 * time.Second,
-		ShutdownTimeout:   10 * time.Second,
+		HTTPAddr:            ":8080",
+		ReadHeaderTimeout:   5 * time.Second,
+		ShutdownTimeout:     10 * time.Second,
+		AgentRequestTimeout: 6 * time.Minute,
 		LLM: llm.Config{
 			BaseURL: "https://api.deepseek.com/v1",
 			APIKey:  "",
@@ -278,7 +279,7 @@ func TestDurationValues(t *testing.T) {
 		{name: "negative", raw: "-1s", wantErr: true},
 	}
 
-	for _, key := range []string{envHTTPReadHeaderTimeout, envHTTPShutdownTimeout} {
+	for _, key := range []string{envHTTPReadHeaderTimeout, envHTTPShutdownTimeout, envAgentRequestTimeout} {
 		for _, tt := range tests {
 			t.Run(key+"/"+tt.name, func(t *testing.T) {
 				useTempWorkdir(t)
@@ -301,10 +302,13 @@ func TestDurationValues(t *testing.T) {
 				}
 
 				want := defaultConfig()
-				if key == envHTTPReadHeaderTimeout {
+				switch key {
+				case envHTTPReadHeaderTimeout:
 					want.ReadHeaderTimeout = tt.want
-				} else {
+				case envHTTPShutdownTimeout:
 					want.ShutdownTimeout = tt.want
+				case envAgentRequestTimeout:
+					want.AgentRequestTimeout = tt.want
 				}
 				if got != want {
 					t.Fatalf("Load() = %+v, want %+v", got, want)
@@ -499,5 +503,48 @@ func TestLoadDoesNotValidateBaseURL(t *testing.T) {
 
 	if _, err := llm.NewClient(cfg.LLM); err == nil {
 		t.Fatal("llm.NewClient() error = nil, want it to reject the invalid base url")
+	}
+}
+
+func TestAgentRequestTimeoutDefaultsAndOverrides(t *testing.T) {
+	dir := useTempWorkdir(t)
+	clearConfigEnv(t)
+
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if got.AgentRequestTimeout != 6*time.Minute {
+		t.Fatalf("AgentRequestTimeout = %v, want 6m", got.AgentRequestTimeout)
+	}
+
+	writeDotenv(t, dir, "AGENT_REQUEST_TIMEOUT=90s")
+	got, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if got.AgentRequestTimeout != 90*time.Second {
+		t.Fatalf("AgentRequestTimeout = %v, want 90s from .env", got.AgentRequestTimeout)
+	}
+
+	// 进程环境变量优先于 .env。
+	t.Setenv(envAgentRequestTimeout, "2m")
+	got, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if got.AgentRequestTimeout != 2*time.Minute {
+		t.Fatalf("AgentRequestTimeout = %v, want 2m from the process env", got.AgentRequestTimeout)
+	}
+}
+
+func TestClearConfigEnvUnsetsAgentRequestTimeout(t *testing.T) {
+	// 防止外部 AGENT_REQUEST_TIMEOUT 污染默认值测试。
+	t.Setenv(envAgentRequestTimeout, "17s")
+
+	clearConfigEnv(t)
+
+	if value, ok := os.LookupEnv(envAgentRequestTimeout); ok {
+		t.Fatalf("%s = %q, want it to be unset", envAgentRequestTimeout, value)
 	}
 }

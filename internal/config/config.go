@@ -22,6 +22,7 @@ const (
 	envHTTPAddr              = "HTTP_ADDR"
 	envHTTPReadHeaderTimeout = "HTTP_READ_HEADER_TIMEOUT"
 	envHTTPShutdownTimeout   = "HTTP_SHUTDOWN_TIMEOUT"
+	envAgentRequestTimeout   = "AGENT_REQUEST_TIMEOUT"
 
 	envLLMBaseURL = "LLM_BASE_URL"
 	envLLMAPIKey  = "LLM_API_KEY"
@@ -39,6 +40,10 @@ const (
 	defaultReadHeaderTimeout = 5 * time.Second
 	defaultShutdownTimeout   = 10 * time.Second
 
+	// defaultAgentRequestTimeout 覆盖 Agent 理论最坏路径：10 次模型调用 × 30s
+	// 加上 6 次工具 × 2s 约为 5m12s，这里留出调度与本地处理的余量。
+	defaultAgentRequestTimeout = 6 * time.Minute
+
 	defaultLLMBaseURL = "https://api.deepseek.com/v1"
 	defaultLLMModel   = "deepseek-chat"
 	defaultLLMTimeout = 30 * time.Second
@@ -55,6 +60,8 @@ type Config struct {
 	ReadHeaderTimeout time.Duration
 	// ShutdownTimeout 是优雅退出的最长等待时间，必须大于 0。
 	ShutdownTimeout time.Duration
+	// AgentRequestTimeout 是单个 POST /agent 请求的整请求上限，必须大于 0。
+	AgentRequestTimeout time.Duration
 	// LLM 是模型客户端配置。APIKey 为空表示尚未配置模型，
 	// 是否可用由 llm.NewClient 在构造时判断。
 	LLM llm.Config
@@ -78,15 +85,21 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	agentRequestTimeout, err := durationValue(envAgentRequestTimeout, dotenvValues, defaultAgentRequestTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+
 	llmTimeout, err := durationValue(envLLMTimeout, dotenvValues, defaultLLMTimeout)
 	if err != nil {
 		return Config{}, err
 	}
 
 	return Config{
-		HTTPAddr:          stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr),
-		ReadHeaderTimeout: readHeaderTimeout,
-		ShutdownTimeout:   shutdownTimeout,
+		HTTPAddr:            stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr),
+		ReadHeaderTimeout:   readHeaderTimeout,
+		ShutdownTimeout:     shutdownTimeout,
+		AgentRequestTimeout: agentRequestTimeout,
 		LLM: llm.Config{
 			BaseURL: stringValue(envLLMBaseURL, dotenvValues, defaultLLMBaseURL),
 			// 空 Key 是合法状态：服务照常启动，只是不能调用模型。

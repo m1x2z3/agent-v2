@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 1 周第 1、2、3 阶段已完成并提交；第 4 阶段（受控 ToolLoopRuntime 与只读工具）已实现、审查并提交。**
+**第 1 周第 1～5 阶段已完成、审查并提交，第 1 周闭环。**
 
-当前有三个可执行入口：`cmd/server` 提供健康检查（**尚未接入模型**）、`cmd/llm-smoke` 验证单次模型调用、`cmd/agent-smoke` 跑一次「分析 + 决策 + 回答」的结构化链路（含工具轨迹）。没有数据库、RAG 或 Agent HTTP 入口。
+当前有三个可执行入口：`cmd/server` 同时提供健康检查与同步 `POST /agent`（配置模型后真实走模型与只读工具）、`cmd/llm-smoke` 验证单次模型调用、`cmd/agent-smoke` 跑一次「分析 + 决策 + 回答」的结构化链路（含工具轨迹）。没有数据库、RAG、会话持久化或流式输出。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -48,13 +48,14 @@ Content-Type: application/json
 | `HTTP_ADDR` | `:8080` | HTTP 监听地址 |
 | `HTTP_READ_HEADER_TIMEOUT` | `5s` | 读取请求头超时，必须大于 0 |
 | `HTTP_SHUTDOWN_TIMEOUT` | `10s` | 收到退出信号后等待在途请求结束的上限，必须大于 0 |
+| `AGENT_REQUEST_TIMEOUT` | `6m` | 单个 `POST /agent` 的整请求上限，必须大于 0 |
 
-模型配置（当前只有 `cmd/llm-smoke` 使用）：
+模型配置（`cmd/server`、`cmd/llm-smoke`、`cmd/agent-smoke` 都使用）：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口根路径，客户端在其后拼接 `/chat/completions`；明文 `http://` 只允许回环地址（`localhost`/`127.0.0.1`/`::1`）；路径中不允许出现查询或片段（含 `%3F`/`%23` 编码形式） |
-| `LLM_API_KEY` | 空 | **空表示未配置模型**，服务仍可启动；真实 Key 只放本地 `.env` |
+| `LLM_API_KEY` | 空 | **空表示未配置模型**：`cmd/server` 仍可启动，`/health` 返回 200、`/agent` 返回 503；真实 Key 只放本地 `.env` |
 | `LLM_MODEL` | `deepseek-chat` | 模型名 |
 | `LLM_TIMEOUT` | `30s` | 单次调用超时，必须大于 0 |
 
@@ -78,9 +79,101 @@ Duration 解析失败或不大于 0 时，进程输出错误并以非零状态�
 | --- | --- | --- |
 | `GET /health` | `200` | `{"status":"ok"}` |
 | 其他方法请求 `/health` | `405`（带 `Allow: GET`） | `{"error":{"code":"METHOD_NOT_ALLOWED","message":"method not allowed"}}` |
-| 未注册路径（含 `/health/`） | `404` | `{"error":{"code":"NOT_FOUND","message":"route not found"}}` |
+| `POST /agent` | `200` | 见下方成功响应 |
+| 其他方法请求 `/agent` | `405`（带 `Allow: POST`） | `{"error":{"code":"METHOD_NOT_ALLOWED","message":"method not allowed"}}` |
+| 未注册路径（含 `/agent/`、`/health/`） | `404` | `{"error":{"code":"NOT_FOUND","message":"route not found"}}` |
 
 所有响应都是 `Content-Type: application/json`。错误体只包含稳定的 `code` 和可读的 `message`，不暴露内部堆栈。
+
+### POST /agent
+
+同步执行一次 Agent 请求，内部仍是同一条 Eino 链（分析 → 决策 / 只读工具 → 回答）。
+
+请求：
+
+```http
+POST /agent
+Content-Type: application/json
+
+{"question":"请调用 get_current_time 查询 Asia/Shanghai 当前时间，再用一句话告诉我。"}
+```
+
+- 请求体上限 **16 KiB**；`question` 去空白后非空、最多 **4000** 字符。
+- 只允许精确的 `question` 字段：未知字段、重复 key、`Question` 等大小写变体都会被拒。
+- 不接受客户端传入的 request ID；两个 ID 都由服务端用 `crypto/rand` 生成（UUID v4）。
+
+成功响应（200，同时带 `X-Request-ID` 响应头）：
+
+```json
+{
+  "request_id": "req_82c04a00-8c3f-4bc7-9826-ec1710a2d3e2",
+  "run_id": "run_51bbe58d-1376-4d9b-934c-713dbf9a2028",
+  "answer": "Asia/Shanghai 当前时间是 2026 年 12 月 1 日 14:16:52（UTC+8）。",
+  "tool_calls": [
+    {
+      "tool_name": "get_current_time",
+      "arguments": {"timezone":"Asia/Shanghai"},
+      "output": {"timezone":"Asia/Shanghai","current_time":"2026-12-01T14:16:52+08:00"}
+    }
+  ]
+}
+```
+
+- `tool_calls` 没有工具时是 `[]`，不是 `null`。
+- 不返回 summary、模型名、Token 或耗时。
+
+错误响应（带 `request_id`；进入 Agent 的失败还会带 `run_id`）：
+
+```json
+{"request_id":"req_...","run_id":"run_...","error":{"code":"AGENT_FAILED","message":"agent request failed"}}
+```
+
+| 场景 | 状态码 | code |
+| --- | --- | --- |
+| 方法不是 POST | 405 | `METHOD_NOT_ALLOWED` |
+| Content-Type 不是 JSON | 415 | `UNSUPPORTED_MEDIA_TYPE` |
+| 请求体超过 16 KiB | 413 | `REQUEST_TOO_LARGE` |
+| 非法 JSON / 未知或重复字段 / 空或超长 question | 400 | `INVALID_REQUEST` |
+| 未配置模型（`LLM_API_KEY` 为空） | 503 | `MODEL_NOT_CONFIGURED` |
+| ID 随机源失败 | 500 | `INTERNAL_ERROR` |
+| 上游限流 | 429 | `LLM_RATE_LIMITED` |
+| 整请求超时或单次模型超时（含上游 408） | 504 | `REQUEST_TIMEOUT` |
+| 其他模型、结构化输出或工具错误 | 502 | `AGENT_FAILED` |
+
+客户端断开时不写响应，只记录一条 `status=0`、`code=REQUEST_CANCELED` 的结束日志。
+
+每个 `/agent` 请求恰好一条结构化结束日志，包含 `request_id`、`run_id`、`status`、`duration_ms`、`tool_call_count`（成功时）与安全分类（`stage`/`op`/`llm_code`/`tool_error`）；不记录问题、答案、Prompt、工具参数或工具结果。
+
+### 真实端到端记录
+
+2026-12-01，配置真实模型后 `curl` 一次（服务端日志与响应 ID 一致）：
+
+```text
+$ curl -i http://127.0.0.1:18081/agent -H 'Content-Type: application/json' \
+    --data '{"question":"请调用 get_current_time 查询 Asia/Shanghai 当前时间，再用一句话告诉我。"}'
+
+HTTP/1.1 200 OK
+{"request_id":"req_82c04a00-8c3f-4bc7-9826-ec1710a2d3e2","run_id":"run_51bbe58d-1376-4d9b-934c-713dbf9a2028",
+ "answer":"Asia/Shanghai 当前时间是 2026 年 12 月 1 日 14:16:52（UTC+8）。",
+ "tool_calls":[{"tool_name":"get_current_time","arguments":{"timezone":"Asia/Shanghai"},
+                "output":{"timezone":"Asia/Shanghai","current_time":"2026-12-01T14:16:52+08:00"}}]}
+
+# 服务端结束日志
+{"level":"INFO","msg":"agent request","status":200,"duration_ms":2836,
+ "request_id":"req_82c04a00-...","run_id":"run_51bbe58d-...","tool_call_count":1}
+```
+
+未配置 `LLM_API_KEY` 时：`GET /health` 仍返回 200，`POST /agent` 返回 503 `MODEL_NOT_CONFIGURED`，进程不退出。
+
+### HTTP 入口的已知限制
+
+- **handler panic 时日志信息有限**：结束日志写在 `defer` 里，panic 时仍会写出**一条** `status=0`、没有 `code` 的记录，但 panic 原因本身不会进入日志；net/http 负责恢复 panic 并关闭连接。
+- **优雅退出可能被长请求拖长**：`HTTP_SHUTDOWN_TIMEOUT` 默认 `10s`，而在途 `/agent` 请求上限是 `AGENT_REQUEST_TIMEOUT`（6m）。退出时若正好有长请求，`Shutdown` 会超时并以非零状态退出；服务端的短超时与请求级长超时目前没有联动。
+- **无并发上限与认证**：只保证并发正确性，不限制同时进行的请求数；认证、租户与配额属于后续阶段。
+
+### 请求超时
+
+`AGENT_REQUEST_TIMEOUT` 是单个 `POST /agent` 的整请求上限，默认 `6m`：覆盖 10 次模型调用 × 30s 加 6 次工具 × 2s 的理论最坏路径。超过后返回 504 并取消在途的模型/工具工作。该上限同时约束**请求体读取**（连接级读超时），慢速上传的 body 不会无限期占住请求。单次模型调用仍受 `LLM_TIMEOUT` 独立约束。
 
 ## 退出
 
@@ -239,4 +332,4 @@ $GO test ./internal/agent -run TestAgent -v
 
 ## 下一步
 
-第 4 阶段已审查通过并提交，下一步是第 5 阶段（同步 Agent HTTP 入口 + request ID / run ID + 端到端演示）。不提前展开第 5 阶段之外的详细设计。
+第 1 周已闭环（健康检查 → 模型客户端 → 结构化调用链 → 受控工具循环 → 同步 HTTP 入口）。下一步是第 2 周：持久化与会话，先拟方案再实施；不提前展开后续阶段。

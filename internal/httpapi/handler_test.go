@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 const wantContentType = "application/json"
@@ -21,8 +22,13 @@ type errorPayload struct {
 func doRequest(t *testing.T, method, path string) *httptest.ResponseRecorder {
 	t.Helper()
 
+	handler, err := NewHandler(nil, discardLogger(), time.Minute)
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v, want nil", err)
+	}
+
 	rec := httptest.NewRecorder()
-	NewHandler().ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 	return rec
 }
 
