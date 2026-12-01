@@ -15,6 +15,9 @@ import (
 const (
 	ActionCallTool = "call_tool"
 	ActionAnswer   = "answer"
+	// ActionContinue 表示本轮不执行工具、继续下一轮决策；
+	// 它与 answer 一样不得携带任何工具字段。
+	ActionContinue = "continue"
 )
 
 // TaskAnalysis 是模型对用户任务的一次摘要。
@@ -52,17 +55,17 @@ func (d ToolDecision) validate() error {
 		}
 		return nil
 
-	case ActionAnswer:
+	case ActionAnswer, ActionContinue:
 		if strings.TrimSpace(d.ToolName) != "" {
-			return fmt.Errorf("%w: tool_name must be omitted when action is %q", ErrInvalidSemantics, ActionAnswer)
+			return fmt.Errorf("%w: tool_name must be omitted when action is %q", ErrInvalidSemantics, d.Action)
 		}
 		if !isNullJSON(d.Arguments) {
-			return fmt.Errorf("%w: arguments must be null or omitted when action is %q", ErrInvalidSemantics, ActionAnswer)
+			return fmt.Errorf("%w: arguments must be null or omitted when action is %q", ErrInvalidSemantics, d.Action)
 		}
 		return nil
 
 	default:
-		return fmt.Errorf("%w: action must be %q or %q", ErrInvalidSemantics, ActionCallTool, ActionAnswer)
+		return fmt.Errorf("%w: action must be %q, %q or %q", ErrInvalidSemantics, ActionCallTool, ActionAnswer, ActionContinue)
 	}
 }
 

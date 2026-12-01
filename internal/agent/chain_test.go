@@ -16,9 +16,13 @@ import (
 
 	"agent-v2/internal/llm"
 	"agent-v2/internal/structuredoutput"
+	"agent-v2/internal/tool"
 )
 
 const testAPIKey = "sk-agent-test-key"
+
+// 决策阶段 system 的前缀，用于按内容区分阶段（决策 system 后面还会拼工具目录）。
+const decisionSystemPrefix = "你是一个任务决策器"
 
 // reply 是假上游对第 N 次请求的响应。
 type reply struct {
@@ -71,11 +75,17 @@ func newFakeUpstream(t *testing.T, replies ...reply) (*fakeUpstream, *llm.Client
 	}))
 	t.Cleanup(server.Close)
 
+	// 测试侧超时只用于兜住「请求永远不返回」的情况，不用于验证产品的超时策略：
+	// 假上游是纯内存响应，正常耗时 <1ms。放宽到 30s 是为了让用例在调试器断点、
+	// 机器卡顿或休眠恢复后仍然有意义；真正的超时行为由 internal/llm 自己的用例覆盖。
+	//
+	// 单步调试时如果会在 Chat 调用内停留超过 30 秒，把下面的 Timeout 临时调大即可
+	// （这是测试脚手架，不影响产品行为）。
 	client, err := llm.NewClient(llm.Config{
 		BaseURL: server.URL + "/v1",
 		APIKey:  testAPIKey,
 		Model:   "test-model",
-		Timeout: 2 * time.Second,
+		Timeout: 30 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("llm.NewClient() error = %v, want nil", err)
@@ -144,6 +154,33 @@ func stageErrorOf(t *testing.T, err error) *StageError {
 	return stageErr
 }
 
+// stageOf 返回一次请求所属的阶段，用于断言三段 Prompt 各自的内容。
+func stageOf(t *testing.T, req recordedRequest) Stage {
+	t.Helper()
+
+	system := messagesOf(t, req)[0].Content
+	switch {
+	case system == analysisSystemPrompt:
+		return StageAnalysis
+	case strings.HasPrefix(system, decisionSystemPrefix):
+		return StageToolDecision
+	case system == answerSystemPrompt:
+		return StageAnswer
+	default:
+		t.Fatalf("unrecognized system prompt: %.40q", system)
+		return ""
+	}
+}
+
+// questionFrom 从 user 消息里取回原始问题。
+func questionFrom(user string) string {
+	trimmed := strings.TrimPrefix(user, "用户问题：\n")
+	if index := strings.Index(trimmed, "\n\n"); index >= 0 {
+		return trimmed[:index]
+	}
+	return trimmed
+}
+
 func TestNewRejectsNilClient(t *testing.T) {
 	if _, err := New(context.Background(), nil); err == nil {
 		t.Fatal("New() error = nil, want an error")
@@ -153,6 +190,7 @@ func TestNewRejectsNilClient(t *testing.T) {
 func TestAgentRunSucceeds(t *testing.T) {
 	upstream, client := newFakeUpstream(t,
 		chatReply("```json\n{\"summary\":\"解释结构化输出的价值\"}\n```"),
+		chatReply(`{"action":"answer"}`),
 		chatReply(`{"answer":"结构化输出便于程序校验。"}`),
 	)
 
@@ -172,39 +210,84 @@ func TestAgentRunSucceeds(t *testing.T) {
 	if result.Answer.Answer != "结构化输出便于程序校验。" {
 		t.Fatalf("Answer = %q", result.Answer.Answer)
 	}
-	if got := upstream.count(); got != 2 {
-		t.Fatalf("model calls = %d, want exactly 2", got)
+	if result.ToolCalls != nil {
+		t.Fatalf("ToolCalls = %+v, want nil when no tool was executed", result.ToolCalls)
 	}
 
-	// 第一次请求：system 指令 + 独立的 user 问题。
-	first := messagesOf(t, upstream.at(t, 0))
-	if len(first) != 2 {
-		t.Fatalf("first request messages = %d, want 2", len(first))
-	}
-	if first[0].Role != llm.RoleSystem {
-		t.Fatalf("first message role = %q, want system", first[0].Role)
-	}
-	if strings.Contains(first[0].Content, "为什么结构化输出便于校验") {
-		t.Fatal("question must not be embedded in the system message")
-	}
-	if first[1].Role != llm.RoleUser || first[1].Content != "为什么结构化输出便于校验" {
-		t.Fatalf("user message = %+v, want the trimmed question", first[1])
+	// 无工具成功路径：分析 + 一次 answer 决策 + 回答，恰好三次调用。
+	if got := upstream.count(); got != 3 {
+		t.Fatalf("model calls = %d, want exactly 3", got)
 	}
 
-	// 第二次请求：必须同时携带问题与第一次解析出的摘要。
-	second := messagesOf(t, upstream.at(t, 1))
-	if len(second) != 2 {
-		t.Fatalf("second request messages = %d, want 2", len(second))
+	// 调用 0：分析阶段，system 是分析指令，user 是去空白后的原问题。
+	if got := stageOf(t, upstream.at(t, 0)); got != StageAnalysis {
+		t.Fatalf("call 0 stage = %s, want %s", got, StageAnalysis)
 	}
-	joined := second[1].Content
-	if !strings.Contains(joined, "为什么结构化输出便于校验") {
-		t.Fatalf("second user message = %q, want the original question", joined)
+	analysis := messagesOf(t, upstream.at(t, 0))
+	if strings.Contains(analysis[0].Content, "为什么结构化输出便于校验") {
+		t.Fatal("question must not be embedded in the analysis system message")
 	}
-	if !strings.Contains(joined, "解释结构化输出的价值") {
-		t.Fatalf("second user message = %q, want the parsed summary", joined)
+	if analysis[1].Role != llm.RoleUser || analysis[1].Content != "为什么结构化输出便于校验" {
+		t.Fatalf("analysis user message = %+v, want the trimmed question", analysis[1])
 	}
-	if strings.Contains(second[0].Content, "解释结构化输出的价值") {
-		t.Fatal("summary must not be embedded in the system message")
+
+	// 调用 1：决策阶段，system 带可信工具目录，user 带问题与摘要。
+	if got := stageOf(t, upstream.at(t, 1)); got != StageToolDecision {
+		t.Fatalf("call 1 stage = %s, want %s", got, StageToolDecision)
+	}
+	decision := messagesOf(t, upstream.at(t, 1))
+	for _, name := range []string{tool.NameGetCurrentTime, tool.NameSearchProjectDocs} {
+		if !strings.Contains(decision[0].Content, name) {
+			t.Fatalf("decision system message missing tool %q", name)
+		}
+	}
+	if strings.Contains(decision[0].Content, "为什么结构化输出便于校验") {
+		t.Fatal("question must not be embedded in the decision system message")
+	}
+	if strings.Contains(decision[0].Content, "解释结构化输出的价值") {
+		t.Fatal("summary must not be embedded in the decision system message")
+	}
+	if !strings.Contains(decision[1].Content, "为什么结构化输出便于校验") {
+		t.Fatalf("decision user message = %q, want the original question", decision[1].Content)
+	}
+	if !strings.Contains(decision[1].Content, "解释结构化输出的价值") {
+		t.Fatalf("decision user message = %q, want the parsed summary", decision[1].Content)
+	}
+	// 预算必须进提示词：首次决策时工具还剩 6 次、决策还剩 8 轮。
+	if !strings.Contains(decision[1].Content, "剩余预算") {
+		t.Fatalf("decision user message = %q, want the remaining budget", decision[1].Content)
+	}
+	if !strings.Contains(decision[1].Content, "工具还可执行 6 次") {
+		t.Fatalf("decision user message = %q, want 6 remaining tool calls", decision[1].Content)
+	}
+	if !strings.Contains(decision[1].Content, "决策还可进行 8 轮") {
+		t.Fatalf("decision user message = %q, want 8 remaining decisions", decision[1].Content)
+	}
+	// system 里必须写明上限规则。
+	for _, rule := range []string{"工具最多调用 6 次", "决策最多 8 轮"} {
+		if !strings.Contains(decision[0].Content, rule) {
+			t.Fatalf("decision system message = %q, want rule %q", decision[0].Content, rule)
+		}
+	}
+
+	// 调用 2：回答阶段，user 同时携带问题、摘要与「没有工具结果」的说明，且无上限标记。
+	if got := stageOf(t, upstream.at(t, 2)); got != StageAnswer {
+		t.Fatalf("call 2 stage = %s, want %s", got, StageAnswer)
+	}
+	finalMessages := messagesOf(t, upstream.at(t, 2))
+	if !strings.Contains(finalMessages[1].Content, "为什么结构化输出便于校验") {
+		t.Fatalf("answer user message = %q, want the original question", finalMessages[1].Content)
+	}
+	if !strings.Contains(finalMessages[1].Content, "解释结构化输出的价值") {
+		t.Fatalf("answer user message = %q, want the parsed summary", finalMessages[1].Content)
+	}
+	if !strings.Contains(finalMessages[1].Content, "没有执行过任何工具") {
+		t.Fatalf("answer user message = %q, want it to state that no tool ran", finalMessages[1].Content)
+	}
+	for _, marker := range []string{"tool_call_limit_reached", "decision_limit_reached"} {
+		if strings.Contains(finalMessages[1].Content, marker) {
+			t.Fatalf("answer user message = %q, must not contain %q", finalMessages[1].Content, marker)
+		}
 	}
 }
 
@@ -265,7 +348,7 @@ func TestAgentAnalysisDecodeError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			upstream, client := newFakeUpstream(t, chatReply(tt.content), chatReply(`{"answer":"不该被调用"}`))
+			upstream, client := newFakeUpstream(t, chatReply(tt.content), chatReply(`{"action":"answer"}`))
 
 			agent, err := New(context.Background(), client)
 			if err != nil {
@@ -281,16 +364,213 @@ func TestAgentAnalysisDecodeError(t *testing.T) {
 				t.Fatalf("error = %v, want it to wrap %v", err, tt.wantsErr)
 			}
 			if got := upstream.count(); got != 1 {
-				t.Fatalf("model calls = %d, want 1 (answer stage must not run)", got)
+				t.Fatalf("model calls = %d, want 1", got)
 			}
 		})
+	}
+}
+
+func TestAgentDecisionModelError(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReply(`{"summary":"摘要"}`),
+		reply{status: http.StatusInternalServerError, body: `{"error":"boom"}`},
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	_, err = agent.Run(context.Background(), "问题")
+	stageErr := stageErrorOf(t, err)
+	if stageErr.Stage != StageToolDecision || stageErr.Op != opModel {
+		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageToolDecision, opModel)
+	}
+
+	var apiErr *llm.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != llm.CodeUpstream {
+		t.Fatalf("error = %v, want it to wrap an upstream *llm.Error", err)
+	}
+	if got := upstream.count(); got != 2 {
+		t.Fatalf("model calls = %d, want 2", got)
+	}
+}
+
+func TestAgentDecisionDecodeError(t *testing.T) {
+	tests := []struct {
+		name     string
+		content  string
+		wantsErr error
+	}{
+		{name: "not json", content: "我决定调用工具", wantsErr: structuredoutput.ErrInvalidJSON},
+		{name: "missing action", content: `{}`, wantsErr: structuredoutput.ErrInvalidSemantics},
+		{name: "answer with tool fields", content: `{"action":"answer","tool_name":"get_current_time"}`, wantsErr: structuredoutput.ErrInvalidSemantics},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, client := newFakeUpstream(t, chatReply(`{"summary":"摘要"}`), chatReply(tt.content))
+
+			agent, err := New(context.Background(), client)
+			if err != nil {
+				t.Fatalf("New() error = %v, want nil", err)
+			}
+
+			_, err = agent.Run(context.Background(), "问题")
+			stageErr := stageErrorOf(t, err)
+			if stageErr.Stage != StageToolDecision || stageErr.Op != opDecode {
+				t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageToolDecision, opDecode)
+			}
+			if !errors.Is(err, tt.wantsErr) {
+				t.Fatalf("error = %v, want it to wrap %v", err, tt.wantsErr)
+			}
+			if got := upstream.count(); got != 2 {
+				t.Fatalf("model calls = %d, want 2", got)
+			}
+		})
+	}
+}
+
+func TestAgentContinueThenAnswer(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReply(`{"summary":"摘要"}`),
+		chatReply(`{"action":"continue"}`),
+		chatReply(`{"action":"answer"}`),
+		chatReply(`{"answer":"答案"}`),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	result, err := agent.Run(context.Background(), "问题")
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if result.ToolCalls != nil {
+		t.Fatalf("ToolCalls = %+v, want nil: continue must not record a tool call", result.ToolCalls)
+	}
+
+	// 分析 + 两次决策（continue、answer）+ 回答。
+	if got := upstream.count(); got != 4 {
+		t.Fatalf("model calls = %d, want 4", got)
+	}
+	if got := stageOf(t, upstream.at(t, 1)); got != StageToolDecision {
+		t.Fatalf("call 1 stage = %s, want %s", got, StageToolDecision)
+	}
+	if got := stageOf(t, upstream.at(t, 2)); got != StageToolDecision {
+		t.Fatalf("call 2 stage = %s, want %s", got, StageToolDecision)
+	}
+	if got := stageOf(t, upstream.at(t, 3)); got != StageAnswer {
+		t.Fatalf("call 3 stage = %s, want %s", got, StageAnswer)
+	}
+
+	finalMessages := messagesOf(t, upstream.at(t, 3))
+	if strings.Contains(finalMessages[1].Content, "tool_call_limit_reached") {
+		t.Fatal("continue must not set a limit marker")
+	}
+}
+
+func TestAgentExecutesToolOnce(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReply(`{"summary":"查询上海时间"}`),
+		chatReply(`{"action":"call_tool","tool_name":"get_current_time","arguments":{"timezone":"Asia/Shanghai"}}`),
+		chatReply(`{"action":"answer"}`),
+		chatReply(`{"answer":"上海现在是 18 点。"}`),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	result, err := agent.Run(context.Background(), "上海现在几点")
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	if len(result.ToolCalls) != 1 {
+		t.Fatalf("ToolCalls = %d, want 1", len(result.ToolCalls))
+	}
+	call := result.ToolCalls[0]
+	if call.ToolName != tool.NameGetCurrentTime {
+		t.Fatalf("ToolCall.ToolName = %q, want %q", call.ToolName, tool.NameGetCurrentTime)
+	}
+	if string(call.Arguments) != `{"timezone":"Asia/Shanghai"}` {
+		t.Fatalf("ToolCall.Arguments = %s, want the model-provided arguments", call.Arguments)
+	}
+
+	var output map[string]any
+	if err := json.Unmarshal(call.Output, &output); err != nil {
+		t.Fatalf("ToolCall.Output is not valid JSON: %v", err)
+	}
+	if output["timezone"] != "Asia/Shanghai" {
+		t.Fatalf("output timezone = %v, want Asia/Shanghai", output["timezone"])
+	}
+
+	// 分析 + 决策（call_tool）+ 决策（answer）+ 回答。
+	if got := upstream.count(); got != 4 {
+		t.Fatalf("model calls = %d, want 4", got)
+	}
+
+	// 工具之后的决策请求必须携带上一条工具结果，并且预算相应减少。
+	secondDecision := messagesOf(t, upstream.at(t, 2))
+	if !strings.Contains(secondDecision[1].Content, "工具还可执行 5 次") {
+		t.Fatalf("second decision = %q, want the budget to drop to 5 tool calls", secondDecision[1].Content)
+	}
+	if !strings.Contains(secondDecision[1].Content, "get_current_time") {
+		t.Fatalf("decision user message = %q, want the executed tool name", secondDecision[1].Content)
+	}
+	if !strings.Contains(secondDecision[1].Content, "Asia/Shanghai") {
+		t.Fatalf("decision user message = %q, want the tool output", secondDecision[1].Content)
+	}
+
+	// 最终回答也携带同一条工具结果。
+	finalMessages := messagesOf(t, upstream.at(t, 3))
+	if !strings.Contains(finalMessages[1].Content, tool.NameGetCurrentTime) {
+		t.Fatalf("answer user message = %q, want the tool name", finalMessages[1].Content)
+	}
+	if !strings.Contains(finalMessages[1].Content, "Asia/Shanghai") {
+		t.Fatalf("answer user message = %q, want the tool output", finalMessages[1].Content)
+	}
+}
+
+func TestAgentUnknownToolFails(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReply(`{"summary":"摘要"}`),
+		chatReply(`{"action":"call_tool","tool_name":"rm_rf","arguments":{}}`),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	result, err := agent.Run(context.Background(), "问题")
+	if err == nil {
+		t.Fatal("Run() error = nil, want an unknown-tool error")
+	}
+	stageErr := stageErrorOf(t, err)
+	if stageErr.Stage != StageTool || stageErr.Op != opExecute {
+		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageTool, opExecute)
+	}
+	if !errors.Is(err, tool.ErrUnknownTool) {
+		t.Fatalf("error = %v, want it to wrap tool.ErrUnknownTool", err)
+	}
+	if result.ToolCalls != nil {
+		t.Fatalf("ToolCalls = %+v, want nil: an unknown tool must not be recorded", result.ToolCalls)
+	}
+	if got := upstream.count(); got != 2 {
+		t.Fatalf("model calls = %d, want 2", got)
 	}
 }
 
 func TestAgentAnswerModelError(t *testing.T) {
 	upstream, client := newFakeUpstream(t,
 		chatReply(`{"summary":"摘要"}`),
-		reply{status: http.StatusUnauthorized, body: `{"error":"nope"}`},
+		chatReply(`{"action":"answer"}`),
+		reply{status: http.StatusInternalServerError, body: `{"error":"boom"}`},
 	)
 
 	agent, err := New(context.Background(), client)
@@ -305,14 +585,11 @@ func TestAgentAnswerModelError(t *testing.T) {
 	}
 
 	var apiErr *llm.Error
-	if !errors.As(err, &apiErr) {
-		t.Fatalf("error = %v, want it to wrap *llm.Error", err)
+	if !errors.As(err, &apiErr) || apiErr.Code != llm.CodeUpstream {
+		t.Fatalf("error = %v, want it to wrap an upstream *llm.Error", err)
 	}
-	if apiErr.Code != llm.CodeAuth {
-		t.Fatalf("llm code = %q, want %q", apiErr.Code, llm.CodeAuth)
-	}
-	if got := upstream.count(); got != 2 {
-		t.Fatalf("model calls = %d, want 2", got)
+	if got := upstream.count(); got != 3 {
+		t.Fatalf("model calls = %d, want 3", got)
 	}
 }
 
@@ -331,6 +608,7 @@ func TestAgentAnswerDecodeError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, client := newFakeUpstream(t,
 				chatReply(`{"summary":"摘要"}`),
+				chatReply(`{"action":"answer"}`),
 				chatReply(tt.content),
 			)
 
@@ -347,8 +625,8 @@ func TestAgentAnswerDecodeError(t *testing.T) {
 			if !errors.Is(err, tt.wantsErr) {
 				t.Fatalf("error = %v, want it to wrap %v", err, tt.wantsErr)
 			}
-			if got := upstream.count(); got != 2 {
-				t.Fatalf("model calls = %d, want 2", got)
+			if got := upstream.count(); got != 3 {
+				t.Fatalf("model calls = %d, want 3", got)
 			}
 		})
 	}
@@ -389,14 +667,15 @@ func TestAgentStopsAfterCancellationDuringFirstModel(t *testing.T) {
 	t.Cleanup(server.Close)
 	t.Cleanup(func() { close(release) })
 
+	// 这条用例验证取消，不验证超时：给足够的余量，避免卡顿时先触发超时。
 	client, err := llm.NewClient(llm.Config{
 		BaseURL: server.URL + "/v1",
 		APIKey:  testAPIKey,
 		Model:   "test-model",
-		Timeout: 5 * time.Second,
+		Timeout: 30 * time.Second,
 	})
 	if err != nil {
-		t.Fatalf("llm.NewClient() error = %v", err)
+		t.Fatalf("llm.NewClient() error = %v, want nil", err)
 	}
 
 	agent, err := New(context.Background(), client)
@@ -415,7 +694,7 @@ func TestAgentStopsAfterCancellationDuringFirstModel(t *testing.T) {
 
 	select {
 	case <-started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("the model was never called")
 	}
 	cancel()
@@ -424,7 +703,7 @@ func TestAgentStopsAfterCancellationDuringFirstModel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want it to wrap context.Canceled", err)
 	}
-	// 取消后不得执行回答阶段。
+	// 取消后不得进入决策与回答阶段。
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Fatalf("model calls = %d, want 1", got)
 	}
@@ -433,8 +712,10 @@ func TestAgentStopsAfterCancellationDuringFirstModel(t *testing.T) {
 func TestAgentReusesChainWithoutStateLeak(t *testing.T) {
 	upstream, client := newFakeUpstream(t,
 		chatReply(`{"summary":"第一次摘要"}`),
+		chatReply(`{"action":"answer"}`),
 		chatReply(`{"answer":"第一次答案"}`),
 		chatReply(`{"summary":"第二次摘要"}`),
+		chatReply(`{"action":"answer"}`),
 		chatReply(`{"answer":"第二次答案"}`),
 	)
 
@@ -459,24 +740,24 @@ func TestAgentReusesChainWithoutStateLeak(t *testing.T) {
 		t.Fatalf("second result = %+v", second)
 	}
 
-	// 第二次请求（索引 2）只能携带第二个问题，不能残留第一次的内容。
-	third := messagesOf(t, upstream.at(t, 2))
-	if strings.Contains(third[1].Content, "第一个问题") {
-		t.Fatal("second analysis request leaked the previous question")
+	// 第二次 Run 的三段请求都只能携带第二个问题与第二次摘要。
+	for _, index := range []int{3, 4, 5} {
+		messages := messagesOf(t, upstream.at(t, index))
+		if strings.Contains(messages[1].Content, "第一个问题") {
+			t.Fatalf("request %d leaked the previous question", index)
+		}
+		if strings.Contains(messages[1].Content, "第一次摘要") {
+			t.Fatalf("request %d leaked the previous summary", index)
+		}
 	}
-	if !strings.Contains(third[1].Content, "第二个问题") {
-		t.Fatalf("second analysis request = %q, want the new question", third[1].Content)
+	if !strings.Contains(messagesOf(t, upstream.at(t, 3))[1].Content, "第二个问题") {
+		t.Fatal("second analysis request missing the new question")
 	}
-
-	fourth := messagesOf(t, upstream.at(t, 3))
-	if strings.Contains(fourth[1].Content, "第一次摘要") {
-		t.Fatal("second answer request leaked the previous summary")
+	if !strings.Contains(messagesOf(t, upstream.at(t, 5))[1].Content, "第二次摘要") {
+		t.Fatal("second answer request missing the new summary")
 	}
-	if !strings.Contains(fourth[1].Content, "第二次摘要") {
-		t.Fatalf("second answer request = %q, want the new summary", fourth[1].Content)
-	}
-	if got := upstream.count(); got != 4 {
-		t.Fatalf("model calls = %d, want 4", got)
+	if got := upstream.count(); got != 6 {
+		t.Fatalf("model calls = %d, want 6", got)
 	}
 }
 
@@ -508,18 +789,24 @@ func TestAgentErrorsDoNotLeakModelContent(t *testing.T) {
 func TestAgentConcurrentRunsAreIsolated(t *testing.T) {
 	upstream, client := newFakeUpstream(t)
 
-	// 按 system 消息判断当前阶段，而不是按请求序号，避免并发下串号。
+	// 按 system 消息判断阶段，并回显本请求的问题，证明状态不跨 Run 污染。
 	upstream.responder = func(body []byte) reply {
 		var payload struct {
 			Messages []llm.Message `json:"messages"`
 		}
-		if err := json.Unmarshal(body, &payload); err != nil || len(payload.Messages) == 0 {
+		if err := json.Unmarshal(body, &payload); err != nil || len(payload.Messages) < 2 {
 			return reply{status: http.StatusBadRequest, body: `{"error":"bad request"}`}
 		}
-		if payload.Messages[0].Content == analysisSystemPrompt {
-			return chatReply(`{"summary":"并发摘要"}`)
+
+		system := payload.Messages[0].Content
+		switch {
+		case system == analysisSystemPrompt:
+			return chatReply(fmt.Sprintf(`{"summary":"摘要:%s"}`, payload.Messages[1].Content))
+		case strings.HasPrefix(system, decisionSystemPrefix):
+			return chatReply(`{"action":"answer"}`)
+		default:
+			return chatReply(fmt.Sprintf(`{"answer":"答案:%s"}`, questionFrom(payload.Messages[1].Content)))
 		}
-		return chatReply(`{"answer":"并发答案"}`)
 	}
 
 	agent, err := New(context.Background(), client)
@@ -536,13 +823,19 @@ func TestAgentConcurrentRunsAreIsolated(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 
-			result, err := agent.Run(context.Background(), fmt.Sprintf("问题 %d", i))
+			question := fmt.Sprintf("问题 %d", i)
+
+			result, err := agent.Run(context.Background(), question)
 			if err != nil {
 				errs <- err
 				return
 			}
-			if result.Analysis.Summary != "并发摘要" || result.Answer.Answer != "并发答案" {
-				errs <- fmt.Errorf("unexpected result: %+v", result)
+			if result.Analysis.Summary != "摘要:"+question {
+				errs <- fmt.Errorf("summary = %q, want %q", result.Analysis.Summary, "摘要:"+question)
+				return
+			}
+			if result.Answer.Answer != "答案:"+question {
+				errs <- fmt.Errorf("answer = %q, want %q", result.Answer.Answer, "答案:"+question)
 			}
 		}(i)
 	}
@@ -553,8 +846,201 @@ func TestAgentConcurrentRunsAreIsolated(t *testing.T) {
 		t.Errorf("concurrent Run() error = %v", err)
 	}
 
-	// 每次 Run 恰好两次调用，且并发下互不干扰。
-	if got, want := upstream.count(), goroutines*2; got != want {
+	// 每次 Run 三次调用（分析、决策、回答），并发下互不干扰。
+	if got, want := upstream.count(), goroutines*3; got != want {
 		t.Fatalf("model calls = %d, want %d", got, want)
+	}
+}
+
+// TestAgentEndToEndToolLoop 用一次真实 Run 串起整条新增链路：
+// 结构化决策解码 -> 运行时循环（continue + 两次工具）-> Executor 白名单与参数校验
+// -> 两个只读工具 -> 工具证据累积 -> 最终回答解析。
+func TestAgentEndToEndToolLoop(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReply(`{"summary":"先查时间再查文档"}`),
+		chatReply(`{"action":"continue"}`),
+		chatReply(`{"action":"call_tool","tool_name":"get_current_time","arguments":{"timezone":"Asia/Shanghai"}}`),
+		chatReply(`{"action":"call_tool","tool_name":"search_project_docs","arguments":{"query":"Eino"}}`),
+		chatReply(`{"action":"answer"}`),
+		chatReply(`{"answer":"上海现在 10 点，agent-v2 用 Go 与 Eino 构建。"}`),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	result, err := agent.Run(context.Background(), "现在几点，项目用什么技术栈")
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	// 分析 + continue + 两次工具 + answer + 回答 = 6 次模型调用。
+	if got := upstream.count(); got != 6 {
+		t.Fatalf("model calls = %d, want 6", got)
+	}
+
+	// 结果解析与记录。
+	if result.Analysis.Summary != "先查时间再查文档" {
+		t.Fatalf("Summary = %q", result.Analysis.Summary)
+	}
+	if result.Answer.Answer != "上海现在 10 点，agent-v2 用 Go 与 Eino 构建。" {
+		t.Fatalf("Answer = %q", result.Answer.Answer)
+	}
+	if len(result.ToolCalls) != 2 {
+		t.Fatalf("ToolCalls = %d, want 2", len(result.ToolCalls))
+	}
+
+	// 第一个工具：参数由模型给出，时区生效，时间是合法 RFC3339。
+	timeCall := result.ToolCalls[0]
+	if timeCall.ToolName != tool.NameGetCurrentTime {
+		t.Fatalf("ToolCalls[0].ToolName = %q", timeCall.ToolName)
+	}
+	if string(timeCall.Arguments) != `{"timezone":"Asia/Shanghai"}` {
+		t.Fatalf("ToolCalls[0].Arguments = %s", timeCall.Arguments)
+	}
+
+	var timeOutput struct {
+		Timezone    string `json:"timezone"`
+		CurrentTime string `json:"current_time"`
+	}
+	if err := json.Unmarshal(timeCall.Output, &timeOutput); err != nil {
+		t.Fatalf("time output is not valid JSON: %v", err)
+	}
+	if timeOutput.Timezone != "Asia/Shanghai" {
+		t.Fatalf("timezone = %q, want Asia/Shanghai", timeOutput.Timezone)
+	}
+	if _, err := time.Parse(time.RFC3339, timeOutput.CurrentTime); err != nil {
+		t.Fatalf("current_time = %q, want RFC3339: %v", timeOutput.CurrentTime, err)
+	}
+
+	// 第二个工具：命中内置语料。
+	searchCall := result.ToolCalls[1]
+	if searchCall.ToolName != tool.NameSearchProjectDocs {
+		t.Fatalf("ToolCalls[1].ToolName = %q", searchCall.ToolName)
+	}
+	var searchOutput struct {
+		Documents []struct {
+			ID string `json:"id"`
+		} `json:"documents"`
+		Truncated bool `json:"truncated"`
+	}
+	if err := json.Unmarshal(searchCall.Output, &searchOutput); err != nil {
+		t.Fatalf("search output is not valid JSON: %v", err)
+	}
+	if len(searchOutput.Documents) == 0 {
+		t.Fatal("search returned no documents")
+	}
+	if searchOutput.Truncated {
+		t.Fatal("truncated = true for the builtin corpus")
+	}
+
+	// 证据累积：第二次工具后的决策要看到第一个工具结果，最后一次决策要看到两条。
+	afterFirstTool := messagesOf(t, upstream.at(t, 3))[1].Content
+	if !strings.Contains(afterFirstTool, tool.NameGetCurrentTime) || !strings.Contains(afterFirstTool, "Asia/Shanghai") {
+		t.Fatalf("decision after first tool = %q, want the first tool evidence", afterFirstTool)
+	}
+	if strings.Contains(afterFirstTool, tool.NameSearchProjectDocs) {
+		t.Fatalf("decision after first tool = %q, must not contain the second tool yet", afterFirstTool)
+	}
+
+	lastDecision := messagesOf(t, upstream.at(t, 4))[1].Content
+	for _, want := range []string{tool.NameGetCurrentTime, tool.NameSearchProjectDocs, "agent-v2-overview"} {
+		if !strings.Contains(lastDecision, want) {
+			t.Fatalf("last decision = %q, want %q", lastDecision, want)
+		}
+	}
+
+	// 最终回答携带两条工具结果，且没有上限标记。
+	final := messagesOf(t, upstream.at(t, 5))[1].Content
+	for _, want := range []string{tool.NameGetCurrentTime, tool.NameSearchProjectDocs} {
+		if !strings.Contains(final, want) {
+			t.Fatalf("final message = %q, want %q", final, want)
+		}
+	}
+	for _, marker := range []string{"tool_call_limit_reached", "decision_limit_reached"} {
+		if strings.Contains(final, marker) {
+			t.Fatalf("final message = %q, must not contain %q", final, marker)
+		}
+	}
+
+	// 顺序与阶段也必须对得上。
+	wantStages := []Stage{StageAnalysis, StageToolDecision, StageToolDecision, StageToolDecision, StageToolDecision, StageAnswer}
+	for i, want := range wantStages {
+		if got := stageOf(t, upstream.at(t, i)); got != want {
+			t.Fatalf("call %d stage = %s, want %s", i, got, want)
+		}
+	}
+}
+
+// TestAgentRejectsAmbiguousDecision 确认 jsonstrict 的重复 key 保护在整条链上生效：
+// 歧义决策必须在解码阶段失败，绝不会执行工具。
+func TestAgentRejectsAmbiguousDecision(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReply(`{"summary":"歧义决策"}`),
+		chatReply(`{"action":"answer","action":"call_tool","tool_name":"get_current_time","arguments":{}}`),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	result, err := agent.Run(context.Background(), "问题")
+	if err == nil {
+		t.Fatal("Run() error = nil, want a decode error")
+	}
+
+	stageErr := stageErrorOf(t, err)
+	if stageErr.Stage != StageToolDecision || stageErr.Op != opDecode {
+		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageToolDecision, opDecode)
+	}
+	if !errors.Is(err, structuredoutput.ErrInvalidJSON) {
+		t.Fatalf("error = %v, want ErrInvalidJSON", err)
+	}
+	if !strings.Contains(err.Error(), "duplicate object key") {
+		t.Fatalf("error = %q, want it to report the duplicate key", err)
+	}
+	if result.ToolCalls != nil {
+		t.Fatalf("ToolCalls = %+v, want nil: an ambiguous decision must not execute tools", result.ToolCalls)
+	}
+	// 分析 + 一次决策，之后不再有调用。
+	if got := upstream.count(); got != 2 {
+		t.Fatalf("model calls = %d, want 2", got)
+	}
+}
+
+func TestAgentRejectsCaseVariantDecision(t *testing.T) {
+	// {"action":"answer","Action":"call_tool"} 曾会绕过重复 key 检查并真的执行工具。
+	upstream, client := newFakeUpstream(t,
+		chatReply(`{"summary":"大小写歧义"}`),
+		chatReply(`{"action":"answer","Action":"call_tool","tool_name":"get_current_time","arguments":{}}`),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	result, err := agent.Run(context.Background(), "问题")
+	if err == nil {
+		t.Fatal("Run() error = nil, want a decode error")
+	}
+
+	stageErr := stageErrorOf(t, err)
+	if stageErr.Stage != StageToolDecision || stageErr.Op != opDecode {
+		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageToolDecision, opDecode)
+	}
+	if !errors.Is(err, structuredoutput.ErrInvalidJSON) {
+		t.Fatalf("error = %v, want ErrInvalidJSON", err)
+	}
+	if !strings.Contains(err.Error(), "unknown object field") {
+		t.Fatalf("error = %q, want it to report the non-exact field name", err)
+	}
+	if result.ToolCalls != nil {
+		t.Fatalf("ToolCalls = %+v, want nil: the ambiguous decision must not execute tools", result.ToolCalls)
+	}
+	if got := upstream.count(); got != 2 {
+		t.Fatalf("model calls = %d, want 2", got)
 	}
 }

@@ -316,7 +316,144 @@ func TestDecodeUnknownFieldNameIsTruncated(t *testing.T) {
 	if got := len([]rune(err.Error())); got > maxErrorRunes {
 		t.Fatalf("error has %d runes, want at most %d: %.80q", got, maxErrorRunes, err)
 	}
-	if !strings.Contains(err.Error(), "unknown field") {
+	if !strings.Contains(err.Error(), "unknown object field") {
 		t.Fatalf("error = %q, want it to mention the unknown field", err)
+	}
+}
+
+func TestDecodeRejectsDuplicateKeys(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "conflicting action",
+			raw:  `{"action":"answer","action":"call_tool","tool_name":"get_current_time","arguments":{}}`,
+		},
+		{
+			name: "identical duplicate action",
+			raw:  `{"action":"answer","action":"answer"}`,
+		},
+		{
+			name: "duplicate summary",
+			raw:  `{"summary":"a","summary":"b"}`,
+		},
+		{
+			name: "nested duplicate in arguments",
+			raw:  `{"action":"call_tool","tool_name":"get_current_time","arguments":{"timezone":"UTC","timezone":"Asia/Shanghai"}}`,
+		},
+		{
+			name: "duplicate answer",
+			raw:  `{"answer":"a","answer":"b"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, decoder := range decoders() {
+				t.Run(decoder.name, func(t *testing.T) {
+					err := decoder.fn(tc.raw)
+					requireInvalidJSON(t, err)
+					if !strings.Contains(err.Error(), "duplicate object key") {
+						t.Fatalf("error = %q, want it to mention a duplicate object key", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDecodeContinueAction(t *testing.T) {
+	t.Run("continue without tool fields", func(t *testing.T) {
+		got, err := DecodeToolDecision(`{"action":"continue"}`)
+		if err != nil {
+			t.Fatalf("error = %v, want nil", err)
+		}
+		if got.Action != ActionContinue {
+			t.Fatalf("Action = %q, want %q", got.Action, ActionContinue)
+		}
+	})
+
+	t.Run("continue with null arguments", func(t *testing.T) {
+		if _, err := DecodeToolDecision(`{"action":"continue","arguments":null}`); err != nil {
+			t.Fatalf("error = %v, want nil", err)
+		}
+	})
+
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{name: "continue with tool_name", raw: `{"action":"continue","tool_name":"get_current_time"}`},
+		{name: "continue with empty object arguments", raw: `{"action":"continue","arguments":{}}`},
+		{name: "continue with string arguments", raw: `{"action":"continue","arguments":"x"}`},
+	}
+
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			_, err := DecodeToolDecision(tc.raw)
+			requireInvalidSemantics(t, err)
+		})
+	}
+}
+
+func TestDecodeRejectsDeeplyNestedJSON(t *testing.T) {
+	// jsonstrict 的嵌套上限是 32 层；这里构造 40 层，验证错误被归类为无效 JSON。
+	deep := strings.Repeat(`{"a":`, 40) + "1" + strings.Repeat("}", 40)
+
+	_, err := DecodeTaskAnalysis(deep)
+	requireInvalidJSON(t, err)
+	if !strings.Contains(err.Error(), "nested too deeply") {
+		t.Fatalf("error = %q, want it to mention the nesting limit", err)
+	}
+}
+
+func TestDecodeRejectsCaseVariantFields(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		fn   func(string) error
+	}{
+		{
+			name: "mixed action and Action",
+			raw:  `{"action":"answer","Action":"call_tool","tool_name":"get_current_time","arguments":{}}`,
+			fn:   func(raw string) error { _, err := DecodeToolDecision(raw); return err },
+		},
+		{
+			name: "only Action",
+			raw:  `{"Action":"call_tool"}`,
+			fn:   func(raw string) error { _, err := DecodeToolDecision(raw); return err },
+		},
+		{
+			name: "summary and Summary",
+			raw:  `{"summary":"a","Summary":"b"}`,
+			fn:   func(raw string) error { _, err := DecodeTaskAnalysis(raw); return err },
+		},
+		{
+			name: "answer and Answer",
+			raw:  `{"answer":"a","Answer":"b"}`,
+			fn:   func(raw string) error { _, err := DecodeFinalAnswer(raw); return err },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.fn(tc.raw)
+			requireInvalidJSON(t, err)
+			if !strings.Contains(err.Error(), "unknown object field") {
+				t.Fatalf("error = %q, want it to report the non-exact field name", err)
+			}
+		})
+	}
+}
+
+func TestDecodeAllowsCaseVariantNestedArguments(t *testing.T) {
+	// arguments 是工具自定义参数，外层 Schema 不校验其内部 key。
+	got, err := DecodeToolDecision(`{"action":"call_tool","tool_name":"get_current_time","arguments":{"TIMEZONE":"UTC"}}`)
+	if err != nil {
+		t.Fatalf("error = %v, want nil", err)
+	}
+	if string(got.Arguments) != `{"TIMEZONE":"UTC"}` {
+		t.Fatalf("Arguments = %s, want the raw nested object", got.Arguments)
 	}
 }

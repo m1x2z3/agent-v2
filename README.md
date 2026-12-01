@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 1 周第 1、2 阶段已完成并提交；第 3 阶段（Eino 结构化调用链）已实现，等待审查。**
+**第 1 周第 1、2、3 阶段已完成并提交；第 4 阶段（受控 ToolLoopRuntime 与只读工具）已实现、审查并提交。**
 
-当前有三个可执行入口：`cmd/server` 提供健康检查（**尚未接入模型**）、`cmd/llm-smoke` 验证单次模型调用、`cmd/agent-smoke` 跑一次两段结构化链路。没有数据库、RAG、工具执行或 Agent HTTP 入口。
+当前有三个可执行入口：`cmd/server` 提供健康检查（**尚未接入模型**）、`cmd/llm-smoke` 验证单次模型调用、`cmd/agent-smoke` 跑一次「分析 + 决策 + 回答」的结构化链路（含工具轨迹）。没有数据库、RAG 或 Agent HTTP 入口。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -125,56 +125,80 @@ $GO run ./cmd/llm-smoke -prompt "只回复两个字：成功"
 
 耗时用 `/usr/bin/time -p` 测量编译后二进制的端到端调用（不含构建）。记录中不含 API Key、Authorization Header 或完整 `.env`。
 
-## 结构化调用链
+## 结构化调用链与受控工具循环
 
-`internal/agent` 用 Eino `compose.Chain` 串联两次模型调用，把模型输出变成可校验的结构化数据：
+`internal/agent` 用 Eino `compose.Chain` 串联模型调用，在分析与回答之间插入一个有界决策循环：
 
 ```text
 Run(question)
-  -> prepareAnalysis -> llm.Client.Chat -> parseAnalysis   => TaskAnalysis
-  -> prepareAnswer   -> llm.Client.Chat -> parseAnswer     => FinalAnswer
-  -> Result{Analysis, Answer}
+  -> prepareAnalysis -> Chat -> parseAnalysis            => TaskAnalysis
+  -> ToolLoopRuntime.run                                  <= 有界决策循环
+       decision -> Chat -> DecodeToolDecision
+         answer   -> 退出循环
+         continue -> 不执行工具，下一轮决策
+         call_tool-> tool.Executor.Invoke -> 记录 -> 下一轮
+  -> prepareAnswer -> Chat -> parseAnswer                 => FinalAnswer
+  -> Result{Analysis, Answer, ToolCalls}
 ```
 
-- 成功一次 `Run` 恰好调用模型两次；分析阶段失败不会进入回答阶段。
-- 模型调用仍然只走 `internal/llm`，没有第二条 HTTP 路径。
-- 结构化输出由 `internal/structuredoutput` 严格解码：64 KiB 上限、只接受单个 JSON object、拒绝未知字段、仅做有限的代码围栏规范化（语言标记与内容之间允许没有换行，围栏外不得有其它文字）。
-- 失败分类：`ErrInvalidJSON` / `ErrInvalidSemantics` 区分 JSON 与语义问题；外层 `agent.StageError` 标注 `stage`（`analysis`/`answer`）与 `op`（`model`/`decode`），`errors.Is`/`errors.As` 可穿透到 `llm.Error` 与 Context 错误。
+**调用次数**：无工具成功路径恰好调用模型 **3 次**（分析 + 一次 answer 决策 + 回答）；每次工具调用后多一轮决策。上限是 **6 次工具、8 次决策、10 次模型调用**，达到后强制进入回答，不返回错误。
+
+**只读工具（`internal/tool`）**：
+
+| 工具 | 参数 | 输出 |
+| --- | --- | --- |
+| `get_current_time` | `{"timezone":"Asia/Shanghai"}`（可省略，默认 UTC；显式空值与非 IANA 的 `Local` 都判非法） | `{"timezone","current_time"}`，RFC3339 |
+| `search_project_docs` | `{"query":"Eino"}`（必填，≤200 字符） | 最多 3 条 `{"id","title","snippet"}`，按 `2×标题命中 + 正文命中` 排序，同分按 ID 升序 |
+
+可信执行边界：
+
+- 模型只能给出 `ToolDecision`（不可信意图），**执行权在 `Executor`**：名称精确匹配静态白名单，未知名称一律拒绝。
+- 工具参数**不假设**经过结构化解码，`Executor` 自己再做一次有界（≤8 KiB）、单 object、无重复 key、无未知字段的严格解码。
+- 单次调用 2 秒墙钟超时；输出必须是合法 JSON object 且 ≤4 KiB（`search_project_docs` 先结构化裁剪，仍超限才报错）。
+- 两个工具都是内存/本地时区操作：不写文件、不读磁盘、不访问网络。
+- 工具结果作为**不可信数据**进入后续 Prompt，最终回答之后没有任何工具执行路径。
+
+**结构化输出**由 `internal/structuredoutput` 严格解码：64 KiB 上限、只接受单个 JSON object、拒绝未知字段与重复 key、仅做有限的代码围栏规范化（语言标记与内容之间允许没有换行，围栏外不得有其它文字）。
+
+**失败分类**：`ErrInvalidJSON` / `ErrInvalidSemantics` 区分 JSON 与语义问题；外层 `agent.StageError` 标注 `stage`（`analysis`/`tool_decision`/`tool`/`answer`）与 `op`（`model`/`decode`/`execute`），`errors.Is`/`errors.As` 可穿透到 `llm.Error`、`tool.ErrUnknownTool`/`ErrInvalidArguments`/`ErrToolFailed` 与 Context 错误。
 
 | 类型 | 字段 | 规则 |
 | --- | --- | --- |
 | `TaskAnalysis` | `summary` | 必填、去空白后非空 |
 | `FinalAnswer` | `answer` | 必填、去空白后非空 |
-| `ToolDecision` | `action`、`tool_name`、`arguments` | `call_tool` 要求工具名非空且参数为 JSON object；`answer` 要求无工具名、参数为 null 或省略 |
-
-`ToolDecision` **只解码与校验，不执行任何工具**：它只代表不可信的模型意图，不构成授权事实。工具执行与 `ToolLoopRuntime` 属于后续阶段。
+| `ToolDecision` | `action`、`tool_name`、`arguments` | `call_tool` 要求工具名非空且参数为 JSON object；`answer` 与 `continue` 要求无工具名、参数为 null 或省略 |
 
 结构化解码的已知边界：
 
-- **重复 JSON 键采用 last-wins**（`encoding/json` 的行为），本阶段不检测。接入工具执行前（第 4 阶段）必须关闭或明确防护，避免出现歧义的 `action`。
-- **未知字段一律拒绝**：模型多写一个字段就会整条失败。这是「严格契约」的代价，靠提示词约束；如果真实模型长期多写字段，需要重新评估该契约。
+- **重复 JSON 键一律拒绝**（`internal/jsonstrict`），包括嵌套的 `arguments`，不会出现 last-wins 静默覆盖。
+- **未知字段一律拒绝**：模型多写一个字段就会整条失败。这是「严格契约」的代价，靠提示词约束。
 - 问题长度目前不设上限，输入校验留给 HTTP 入口阶段。
+- 调试提示：工具超时是 **2 秒墙钟时间**，在调试器里停在断点上会让它过期并返回 `context.DeadlineExceeded`；这是预期行为，用 Run 模式跑即可。
 
 手动验证：
 
 ```bash
+# 默认问题就会演示工具路径：输出第一行是 tool_calls[0]
 $GO run ./cmd/agent-smoke
-$GO run ./cmd/agent-smoke -question "用一句话解释什么是结构化输出"
+
+# 换成不需要工具的问题时，会看到 tool_calls: (none)
+$GO run ./cmd/agent-smoke -question "用一句话说明为什么结构化输出便于程序校验"
 ```
 
-### 真实两段链记录
+### 真实工具路径记录
 
-2026-11-30 重跑一次（换成答案会与摘要不同的题目），两段链路各调用一次模型，均成功（退出码 `0`，端到端 2.24s）：
+2026-12-01，真实模型的一次调用（退出码 `0`，端到端 2.62s，4 次模型调用）：
 
 ```text
-# question 是人工补记的输入：程序本身只打印 summary、answer 和 configured_model
-question: 用一句话说明结构化调用链里第二次模型调用与第一次的区别
-summary:  在结构化调用链中，第二次模型调用与第一次的区别在于：第一次模型调用直接生成最终答案，而第二次模型调用是在第一次结果基础上进行结构化解析或修正，以输出符合格式要求的 JSON 结果。
-answer:   第一次模型调用直接生成答案，第二次模型调用则在第一次结果基础上进行结构化解析或修正，以输出符合格式要求的 JSON。
+# question 是人工补记的输入：程序本身只打印 tool_calls、summary、answer 和 configured_model
+question: 请调用 get_current_time 查询 Asia/Shanghai 当前时间，再用一句话告诉我。
+tool_calls[0]: name=get_current_time arguments={"timezone":"Asia/Shanghai"} output={"timezone":"Asia/Shanghai","current_time":"2026-12-01T10:10:39+08:00"}
+summary: 查询 Asia/Shanghai 当前时间并用一句话告知
+answer: Asia/Shanghai 当前时间是 2026-12-01 10:10:39（UTC+08:00）。
 configured_model=deepseek-chat          # 配置值，不是上游返回值
 ```
 
-上面的 summary 与 answer 是本次模型的真实输出，两次调用的内容确实不同；question 为人工补记。记录中不含 API Key、Authorization Header 或完整 Prompt。
+工具确实执行了一次：参数由模型给出，时间来自工具而不是模型编造。记录中不含 API Key、Authorization Header 或完整 Prompt。
 
 ## 验证
 
@@ -215,4 +239,4 @@ $GO test ./internal/agent -run TestAgent -v
 
 ## 下一步
 
-审查[第 1 周第 3 阶段](z_docs/plan/week1-stage3-eino-structured-output.md)的实际实现；通过后进入第 4 阶段（`ToolLoopRuntime` 与受控工具），不提前展开 Agent HTTP 入口的详细设计。
+第 4 阶段已审查通过并提交，下一步是第 5 阶段（同步 Agent HTTP 入口 + request ID / run ID + 端到端演示）。不提前展开第 5 阶段之外的详细设计。

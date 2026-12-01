@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"agent-v2/internal/jsonstrict"
 )
 
 // maxRawBytes 是原始模型输出的上限（64 KiB）；代码围栏也计入这个限制。
@@ -76,10 +78,23 @@ func decodeInto[T any](raw string) (T, error) {
 		return zero, fmt.Errorf("%w: response must be a JSON object", ErrInvalidJSON)
 	}
 
+	// 标准库对重复 key 采用 last-wins，strict 边界必须先拒绝，
+	// 否则模型可以给出两个矛盾的 action。
+	if err := jsonstrict.Check([]byte(body)); err != nil {
+		return zero, fmt.Errorf("%w: %s", ErrInvalidJSON, strictReason(err))
+	}
+
+	var out T
+
+	// 顶层的 key 必须与结构体字段名精确匹配：标准库匹配字段时会大小写不敏感回退，
+	// 只靠 Check 与 DisallowUnknownFields 挡不住 {"action":...,"Action":...}。
+	if err := jsonstrict.CheckExactFields([]byte(body), &out); err != nil {
+		return zero, fmt.Errorf("%w: %s", ErrInvalidJSON, strictReason(err))
+	}
+
 	decoder := json.NewDecoder(strings.NewReader(body))
 	decoder.DisallowUnknownFields()
 
-	var out T
 	if err := decoder.Decode(&out); err != nil {
 		return zero, fmt.Errorf("%w: %s", ErrInvalidJSON, jsonReason(err))
 	}
@@ -141,26 +156,36 @@ func truncateRunes(text string, limit int) string {
 	return string(runes[:limit]) + "..."
 }
 
-// jsonReason 把 JSON 错误转成不含原始内容的安全原因。
+// strictReason 把 jsonstrict 的错误转成安全描述。
 //
-// 只暴露字段名、类型与位置，不回显字段值或响应片段。
+// 重复 key 只报 key 名（jsonstrict 已截断），不回显对应的值。
+func strictReason(err error) string {
+	if errors.Is(err, jsonstrict.ErrDuplicateKey) {
+		return strings.TrimPrefix(err.Error(), "jsonstrict: ")
+	}
+	if errors.Is(err, jsonstrict.ErrDepthExceeded) {
+		return "response is nested too deeply"
+	}
+	if errors.Is(err, jsonstrict.ErrTrailingData) {
+		return "response must contain exactly one JSON value"
+	}
+	if errors.Is(err, jsonstrict.ErrUnknownField) {
+		return strings.TrimPrefix(err.Error(), "jsonstrict: ")
+	}
+	return "response is not valid JSON"
+}
+
+// jsonReason 把解码错误转成不含原始内容的安全原因。
+//
+// 语法错误与字段名问题已经在 jsonstrict 阶段（Check / CheckExactFields）拦下，
+// 走到这里通常只剩字段类型不匹配，所以只暴露字段名，不回显字段值。
 func jsonReason(err error) string {
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) {
 		if typeErr.Field != "" {
-			return fmt.Sprintf("field %q has an unexpected JSON type", typeErr.Field)
+			return fmt.Sprintf("field %q has an unexpected JSON type", truncateRunes(typeErr.Field, maxFieldNameRunes))
 		}
 		return "a value has an unexpected JSON type"
-	}
-
-	var syntaxErr *json.SyntaxError
-	if errors.As(err, &syntaxErr) {
-		return fmt.Sprintf("response is not valid JSON near byte %d", syntaxErr.Offset)
-	}
-
-	if name, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
-		// 字段名同样来自模型输出，必须截断，避免把大段内容搬进错误文本。
-		return "unknown field " + truncateRunes(strings.Trim(name, `"`), maxFieldNameRunes)
 	}
 
 	return "response is not valid JSON"

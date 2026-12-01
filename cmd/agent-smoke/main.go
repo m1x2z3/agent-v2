@@ -1,7 +1,7 @@
-// Command agent-smoke 真实执行一次「分析 + 回答」两段结构化链路。
+// Command agent-smoke 真实执行一次「分析 + 决策 + 回答」的结构化链路。
 //
-// 它只做一件事：读配置、构造客户端与 Agent、发一个问题、打印结构化结果。
-// 不启动 HTTP 服务、不调用工具，也不是后续阶段的通用 CLI。
+// 它只做一件事：读配置、构造客户端与 Agent、发一个问题、打印结构化结果与
+// 工具执行轨迹。不启动 HTTP 服务，也不是后续阶段的通用 CLI。
 package main
 
 import (
@@ -21,7 +21,10 @@ import (
 )
 
 // defaultQuestion 是 smoke 默认问题。
-const defaultQuestion = "用一句话说明为什么结构化输出便于程序校验"
+//
+// 选一条会走工具路径的题：不带参数运行时就能直接看到 tool_calls 输出，
+// 也印证「时间来自工具而不是模型编造」。
+const defaultQuestion = "请调用 get_current_time 查询 Asia/Shanghai 当前时间，再用一句话告诉我。"
 
 func main() {
 	if err := run(); err != nil {
@@ -61,6 +64,16 @@ func run() error {
 	result, err := chain.Run(ctx, trimmed)
 	if err != nil {
 		return err
+	}
+
+	// 先打印工具轨迹：真实演示时能直接看到工具确实被执行过。
+	if len(result.ToolCalls) == 0 {
+		fmt.Println("tool_calls: (none)")
+	} else {
+		for i, call := range result.ToolCalls {
+			fmt.Printf("tool_calls[%d]: name=%s arguments=%s output=%s\n",
+				i, call.ToolName, string(call.Arguments), string(call.Output))
+		}
 	}
 
 	fmt.Printf("summary: %s\n", result.Analysis.Summary)

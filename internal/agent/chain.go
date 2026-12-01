@@ -1,4 +1,4 @@
-// Package agent 用 Eino Chain 组合一次「分析 + 回答」的两段模型调用。
+// Package agent 用 Eino Chain 组合一次「分析 + 决策 + 回答」的模型调用。
 //
 // 每个节点只做一件事：构造消息、调用现有 llm.Client、或严格解析结构化输出。
 // 中间结果通过显式 runState 在节点之间传递，不使用可变全局字段；模型调用只有
@@ -15,6 +15,7 @@ import (
 
 	"agent-v2/internal/llm"
 	"agent-v2/internal/structuredoutput"
+	"agent-v2/internal/tool"
 )
 
 // ErrEmptyQuestion 表示输入问题为空：本地校验失败，不发起模型调用。
@@ -26,14 +27,19 @@ type Stage string
 const (
 	// StageAnalysis 是分析阶段。
 	StageAnalysis Stage = "analysis"
+	// StageToolDecision 是决策阶段。
+	StageToolDecision Stage = "tool_decision"
+	// StageTool 是工具执行阶段。
+	StageTool Stage = "tool"
 	// StageAnswer 是回答阶段。
 	StageAnswer Stage = "answer"
 )
 
 // Op 取值。
 const (
-	opModel  = "model"
-	opDecode = "decode"
+	opModel   = "model"
+	opDecode  = "decode"
+	opExecute = "execute"
 )
 
 // StageError 给底层错误标注阶段与操作。
@@ -55,9 +61,12 @@ func (e *StageError) Error() string {
 func (e *StageError) Unwrap() error { return e.Err }
 
 // Result 是一次 Run 的结果。
+//
+// ToolCalls 只记录成功执行的工具；失败 Run 不返回部分 Result。
 type Result struct {
-	Analysis structuredoutput.TaskAnalysis
-	Answer   structuredoutput.FinalAnswer
+	Analysis  structuredoutput.TaskAnalysis
+	Answer    structuredoutput.FinalAnswer
+	ToolCalls []ToolCall
 }
 
 // Agent 是编译好的最小调用链，可被多次 Run 复用。
@@ -66,12 +75,21 @@ type Agent struct {
 }
 
 // runState 是节点之间显式传递的状态。
+//
+// 所有循环状态都是本次 Run 的副本，不保存在 Agent 或 Runtime 的可变字段里，
+// 因此同一个 Agent 可以并发复用。
 type runState struct {
 	question string
 	stage    Stage
 	messages []llm.Message
 	content  string
 	analysis structuredoutput.TaskAnalysis
+
+	// 决策循环状态。
+	toolCalls            []ToolCall
+	decisionCount        int
+	toolLimitReached     bool
+	decisionLimitReached bool
 }
 
 // New 编译调用链。client 为 nil 时直接返回错误，不编译链路、不发起任何网络请求。
@@ -80,10 +98,16 @@ func New(ctx context.Context, client *llm.Client) (*Agent, error) {
 		return nil, errors.New("agent: client must not be nil")
 	}
 
+	runtime, err := newToolLoopRuntime(client, tool.NewExecutor())
+	if err != nil {
+		return nil, err
+	}
+
 	run, err := compose.NewChain[string, Result]().
 		AppendLambda(compose.InvokableLambda(prepareAnalysis)).
 		AppendLambda(compose.InvokableLambda(callModel(client))).
 		AppendLambda(compose.InvokableLambda(parseAnalysis)).
+		AppendLambda(compose.InvokableLambda(runtime.run)).
 		AppendLambda(compose.InvokableLambda(prepareAnswer)).
 		AppendLambda(compose.InvokableLambda(callModel(client))).
 		AppendLambda(compose.InvokableLambda(parseAnswer)).
@@ -95,7 +119,10 @@ func New(ctx context.Context, client *llm.Client) (*Agent, error) {
 	return &Agent{run: run}, nil
 }
 
-// Run 执行一次「分析 + 回答」。成功时恰好调用模型两次。
+// Run 执行一次「分析 + 决策 + 回答」。
+//
+// 无工具成功路径最少调用模型三次（分析、一次 answer 决策、回答）；
+// 每次工具调用后还会多一轮决策，模型调用总数受 maxToolDecisions 约束。
 func (a *Agent) Run(ctx context.Context, question string) (Result, error) {
 	trimmed := strings.TrimSpace(question)
 	if trimmed == "" {
@@ -144,7 +171,13 @@ func parseAnalysis(_ context.Context, state runState) (runState, error) {
 // prepareAnswer 用问题与已解析的摘要构造回答阶段的消息。
 func prepareAnswer(_ context.Context, state runState) (runState, error) {
 	state.stage = StageAnswer
-	state.messages = answerMessages(state.question, state.analysis.Summary)
+	state.messages = answerMessages(
+		state.question,
+		state.analysis.Summary,
+		state.toolCalls,
+		state.toolLimitReached,
+		state.decisionLimitReached,
+	)
 	return state, nil
 }
 
@@ -159,5 +192,9 @@ func parseAnswer(_ context.Context, state runState) (Result, error) {
 	// state 是值传递，这一行在当前链路没有副作用，属于节点契约的一致性。
 	state.content = ""
 
-	return Result{Analysis: state.analysis, Answer: answer}, nil
+	return Result{
+		Analysis:  state.analysis,
+		Answer:    answer,
+		ToolCalls: cloneToolCalls(state.toolCalls),
+	}, nil
 }
