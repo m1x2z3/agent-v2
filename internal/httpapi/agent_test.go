@@ -1278,3 +1278,53 @@ func TestAgentCanceledDuringBodyReadWritesNoResponse(t *testing.T) {
 		t.Fatalf("log code = %v, want %s", lines[0]["code"], codeRequestCanceled)
 	}
 }
+
+func TestRequestIDFailureDoesNotWaitForUnreadBody(t *testing.T) {
+	// request ID 生成失败发生在方法/Content-Type 校验和读 deadline 之前，
+	// 必须同样对未消费 body 关闭连接，否则 500 会卡在 net/http 的自动 drain 上。
+	logger, _ := capturedLogger()
+	handler, err := NewHandler(nil, logger, time.Minute)
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v, want nil", err)
+	}
+	handler.newRequestID = func() (string, error) { return "", errors.New("random source failed") }
+
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+
+	conn, reader := dialRequest(t, server, "POST /agent HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"que")
+	t.Cleanup(func() { _ = conn.Close() })
+
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+
+	start := time.Now()
+	response, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("elapsed = %v, want the 500 without waiting for the body", elapsed)
+	}
+	if response.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", response.StatusCode)
+	}
+	if !response.Close {
+		t.Fatal("connection = keep-alive, want close when the body was not consumed")
+	}
+
+	var payload struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+		t.Fatalf("response body is not valid JSON: %v", err)
+	}
+	if payload.Error.Code != codeInternalError {
+		t.Fatalf("error code = %q, want %s", payload.Error.Code, codeInternalError)
+	}
+}

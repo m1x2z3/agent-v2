@@ -1132,3 +1132,54 @@ func TestChatDistinguishesSecondJSONFromGarbageTail(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidBaseURLDoesNotEchoCredentials(t *testing.T) {
+	const secret = "sk-week1-probe-secret"
+
+	cases := []struct {
+		name   string
+		base   string
+		secret string
+	}{
+		{
+			name:   "userinfo in malformed url",
+			base:   "https://user:" + secret + "@example.com/v1\x7f",
+			secret: secret,
+		},
+		{
+			name:   "query in malformed url",
+			base:   "https://example.com/v1?token=" + secret + "\x7f",
+			secret: secret,
+		},
+		{
+			name:   "path in malformed url",
+			base:   "https://example.com/" + secret + "\x7f",
+			secret: secret,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewClient(Config{
+				BaseURL: tc.base,
+				APIKey:  "sk-real-api-key",
+				Model:   "test-model",
+				Timeout: time.Second,
+			})
+			if err == nil {
+				t.Fatal("NewClient() error = nil, want an error")
+			}
+
+			text := err.Error()
+			if strings.Contains(text, tc.secret) {
+				t.Fatalf("error echoes the secret: %q", text)
+			}
+			if strings.Contains(text, "https://") {
+				t.Fatalf("error echoes the raw base URL: %q", text)
+			}
+			if !strings.Contains(text, "LLM_BASE_URL") {
+				t.Fatalf("error = %q, want it to mention LLM_BASE_URL", text)
+			}
+		})
+	}
+}

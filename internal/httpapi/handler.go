@@ -96,6 +96,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case agentPath:
 		h.serveAgent(w, r)
 	default:
+		closeUnreadBody(w, r)
 		writeJSON(w, http.StatusNotFound, errorResponse{
 			Error: errorDetail{Code: codeNotFound, Message: "route not found"},
 		})
@@ -104,6 +105,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // serveHealth 只表示 HTTP 进程可以响应，不检查模型或其它外部依赖。
 func (h *Handler) serveHealth(w http.ResponseWriter, r *http.Request) {
+	closeUnreadBody(w, r)
+
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		writeJSON(w, http.StatusMethodNotAllowed, errorResponse{
@@ -123,6 +126,18 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	// 响应头已经写出，这里的编码错误只可能是数据本身不可序列化，
 	// 本阶段的响应体都由本文件定义，不存在该情况。
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// closeUnreadBody 在请求声明了 body、但本路由不消费它时声明连接即将关闭。
+//
+// net/http 在 handler 返回后会尝试 drain 最多 256 KiB 的剩余 body 以便复用连接；
+// 这些路径没有读超时，慢速客户端会让已经生成的响应迟迟发不出去。显式
+// Connection: close 会让服务端跳过 drain，直接发送响应并关闭连接。
+// 没有 body 的请求（ContentLength == 0）不受影响，keep-alive 保持原样。
+func closeUnreadBody(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength != 0 {
+		w.Header().Set("Connection", "close")
+	}
 }
 
 // writeError 写出统一错误结构；requestID / runID 为空时不输出对应字段。

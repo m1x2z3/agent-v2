@@ -85,6 +85,9 @@ func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
 
 	requestID, err := h.newRequestID()
 	if err != nil {
+		// 该分支发生在方法/Content-Type 校验与读 deadline 之前：如果请求声明了
+		// body 但还没读，net/http 的自动 drain 会让这个 500 迟迟发不出去。
+		closeUnreadBody(w, r)
 		state.code = codeInternalError
 		writeError(w, http.StatusInternalServerError, "", "", codeInternalError, "could not generate request id")
 		return
@@ -94,12 +97,14 @@ func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
+		closeUnreadBody(w, r)
 		state.code = codeMethodNotAllowed
 		writeError(w, http.StatusMethodNotAllowed, requestID, "", codeMethodNotAllowed, "method not allowed")
 		return
 	}
 
 	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		closeUnreadBody(w, r)
 		state.code = codeUnsupportedMedia
 		writeError(w, http.StatusUnsupportedMediaType, requestID, "", codeUnsupportedMedia, "content type must be application/json")
 		return
@@ -122,8 +127,11 @@ func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
 	// MaxBytesReader 通过内部接口在写入方上做 requestTooLarge 标记，
 	// 必须传原始 ResponseWriter；recorder 会遮住该标记，导致服务端不知道
 	// 请求体超限、无法按原生方式关闭连接。
-	question, problem := decodeAgentQuestion(ctx, recorder.ResponseWriter, r)
+	question, bodyConsumed, problem := decodeAgentQuestion(ctx, recorder.ResponseWriter, r)
 	if problem != nil {
+		if !bodyConsumed {
+			closeUnreadBody(w, r)
+		}
 		state.code = problem.code
 		if problem.status == 0 {
 			// 读取期间客户端断开：没有响应接收方，不写虚构状态码。
@@ -271,62 +279,62 @@ type requestProblem struct {
 //
 // ctx 是本请求的总预算：读取期间客户端断开映射为「不写响应」，预算到期映射为
 // 504，两者都不应该变成 400。
-func decodeAgentQuestion(ctx context.Context, w http.ResponseWriter, r *http.Request) (string, *requestProblem) {
+func decodeAgentQuestion(ctx context.Context, w http.ResponseWriter, r *http.Request) (string, bool, *requestProblem) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAgentBodyBytes))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// 连接读超时会让 net/http 取消请求 Context，所以「已取消」不能直接
 			// 当成客户端断开：先看本请求自己的 deadline 是否已经过去。
 			if errors.Is(ctxErr, context.DeadlineExceeded) || requestDeadlinePassed(ctx) {
-				return "", &requestProblem{status: http.StatusGatewayTimeout, code: codeRequestTimeout, message: "the request timed out"}
+				return "", false, &requestProblem{status: http.StatusGatewayTimeout, code: codeRequestTimeout, message: "the request timed out"}
 			}
-			return "", &requestProblem{status: 0, code: codeRequestCanceled}
+			return "", false, &requestProblem{status: 0, code: codeRequestCanceled}
 		}
 
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			return "", &requestProblem{status: http.StatusRequestEntityTooLarge, code: codeRequestTooLarge, message: "request body is too large"}
+			return "", false, &requestProblem{status: http.StatusRequestEntityTooLarge, code: codeRequestTooLarge, message: "request body is too large"}
 		}
-		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "could not read request body"}
+		return "", false, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "could not read request body"}
 	}
 
 	if !utf8.Valid(body) {
-		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must be valid UTF-8"}
+		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must be valid UTF-8"}
 	}
 
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" || trimmed[0] != '{' {
-		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must be a JSON object"}
+		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must be a JSON object"}
 	}
 
 	// 重复 key 与大小写变体字段都不能进入模型：前者靠递归检查，后者靠精确字段名。
 	if err := jsonstrict.Check(body); err != nil {
-		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body is not valid JSON"}
+		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body is not valid JSON"}
 	}
 
 	var payload agentRequest
 	if err := jsonstrict.CheckExactFields(body, &payload); err != nil {
-		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body has an unknown field"}
+		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body has an unknown field"}
 	}
 
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&payload); err != nil {
-		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body is not valid JSON"}
+		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body is not valid JSON"}
 	}
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
-		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must contain exactly one JSON value"}
+		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must contain exactly one JSON value"}
 	}
 
 	question := strings.TrimSpace(payload.Question)
 	if question == "" {
-		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "question must not be empty"}
+		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "question must not be empty"}
 	}
 	if utf8.RuneCountInString(question) > maxQuestionRunes {
-		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "question is too long"}
+		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "question is too long"}
 	}
 
-	return question, nil
+	return question, true, nil
 }
 
 // requestDeadlinePassed 判断本请求的总预算是否已经用尽。

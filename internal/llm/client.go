@@ -328,7 +328,10 @@ func parseBaseURL(raw string) (base string, endpoint string, err error) {
 
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
-		return "", "", fmt.Errorf("llm: LLM_BASE_URL is not a valid URL: %w", err)
+		// url.Parse 的 *url.Error 会带完整原始 URL：操作者可能把凭据误写进
+		// BaseURL（userinfo、query 等），把该错误原样包出去会进启动日志与
+		// smoke 输出。这里只保留配置名与固定描述。
+		return "", "", errors.New("llm: LLM_BASE_URL is not a valid URL")
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", "", fmt.Errorf("llm: LLM_BASE_URL must use http or https, got %q", parsed.Scheme)
