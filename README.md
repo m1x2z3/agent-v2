@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 1 周第 1～5 阶段已完成、审查并提交，第 1 周闭环。**
+**第 2 周第 1 阶段（PostgreSQL 接入与核心表迁移）已实现，待审查。**
 
-当前有三个可执行入口：`cmd/server` 同时提供健康检查与同步 `POST /agent`（配置模型后真实走模型与只读工具）、`cmd/llm-smoke` 验证单次模型调用、`cmd/agent-smoke` 跑一次「分析 + 决策 + 回答」的结构化链路（含工具轨迹）。没有数据库、RAG、会话持久化或流式输出。
+当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查与同步 `POST /agent`；`cmd/llm-smoke` 验证单次模型调用，`cmd/agent-smoke` 跑一次「分析 + 决策 + 回答」的结构化链路。数据库里已有 `conversations`、`messages`、`agent_runs`、`tool_calls` 四组核心表，但尚未有 Repository 与业务写入：会话 API、Run 落库和查询属于第 2 周后续阶段。没有 RAG、流式输出或会话持久化接口。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -16,7 +16,23 @@
 
 ## 运行
 
-需要 Go 1.25.1。**必须从项目根目录启动**，否则找不到 `.env`：
+需要 Go 1.25.1 和可用的 PostgreSQL。**必须从项目根目录启动**，否则找不到 `.env`。
+
+先准备数据库（二选一）：
+
+```bash
+# 方式 A：Docker Compose
+docker compose up -d --wait postgres
+
+# 方式 B：Homebrew 原生 PostgreSQL（本机已验证）
+brew install postgresql@17
+brew services start postgresql@17
+createdb agent_v2
+# 然后在 .env 里设置：
+# DATABASE_URL=postgres://localhost:5432/agent_v2?sslmode=disable
+```
+
+启动服务（首次启动会自动建表）：
 
 ```bash
 GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
@@ -50,6 +66,16 @@ Content-Type: application/json
 | `HTTP_SHUTDOWN_TIMEOUT` | `10s` | 收到退出信号后等待在途请求结束的上限，必须大于 0 |
 | `AGENT_REQUEST_TIMEOUT` | `6m` | 单个 `POST /agent` 的整请求上限，必须大于 0 |
 
+数据库配置（只有 `cmd/server` 使用；两个 smoke 命令不连接数据库）：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgres://agent_v2:agent_v2_local@127.0.0.1:5432/agent_v2?sslmode=disable` | 连接串；连接或迁移失败会导致服务在监听端口前退出。真实 DSN 只放本地 `.env`，不提交 |
+| `DATABASE_TIMEOUT` | `10s` | 单次 Open / Migrate 超时，必须大于 0 |
+| `DATABASE_MAX_CONNS` | `10` | 连接池最大连接数，必须为正整数 |
+
+连接串不会出现在错误信息或日志里（`String`/`GoString` 只显示是否设置）。
+
 模型配置（`cmd/server`、`cmd/llm-smoke`、`cmd/agent-smoke` 都使用）：
 
 | 环境变量 | 默认值 | 说明 |
@@ -72,6 +98,46 @@ HTTP_ADDR=:18080 $GO run ./cmd/server
 ```
 
 Duration 解析失败或不大于 0 时，进程输出错误并以非零状态退出；错误只指出环境变量名，不回显配置值。
+
+## 数据库与迁移
+
+迁移文件在 `internal/store/migrations/`，通过 `//go:embed` 打进二进制，运行时不依赖工作目录。`cmd/server` 启动顺序：
+
+```text
+config.Load -> signal.NotifyContext -> buildAgent（可无 Key）
+  -> store.Open（Ping）
+  -> store.Migrate（首次建表，重复启动幂等）
+  -> ListenAndServe
+```
+
+行为约定：
+
+- 每个迁移文件在独立事务里执行；DDL 与版本记录要么全部提交，要么全部回滚。
+- 迁移事务使用固定 `pg_advisory_xact_lock`，两个进程同时启动时串行执行。
+- `schema_migrations` 记录 `version`、`name`、`sha256 checksum`；历史迁移被修改会直接报错，不会静默接受。
+- 数据库不可达、认证失败或迁移失败时，服务在监听端口前以非零状态退出；连接池在 HTTP 优雅退出之后才释放。
+- 没有 down migration；回滚靠新迁移。
+
+查看迁移状态：
+
+```bash
+psql agent_v2 -c 'select version, name, length(checksum) from schema_migrations;'
+psql agent_v2 -c '\dt'
+```
+
+真实 PostgreSQL 集成测试（默认跳过，避免普通测试依赖数据库）：
+
+```bash
+DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  env -u GOROOT $GO test -race -count=1 -v ./internal/store
+```
+
+集成测试只接受回环地址，每个测试使用唯一 schema，结束后只删除该 schema。
+
+已知限制：
+
+- 迁移只校验**文件**的 checksum，不检测库里已有表的结构漂移。表结构变更要新增迁移文件，不要手工改历史表或历史迁移。
+- 没有 down migration；回滚靠新迁移。
 
 ## HTTP 接口
 
@@ -304,6 +370,10 @@ $GO vet ./...
 $GO test -race ./...
 $GO build ./...
 $GO test ./internal/agent -run TestAgent -v
+
+# 需要真实 PostgreSQL；未设置 DATABASE_TEST_URL 时这组用例会 SKIP
+DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  $GO test -race -count=1 ./internal/store
 ```
 
 ## 推进顺序
@@ -332,4 +402,4 @@ $GO test ./internal/agent -run TestAgent -v
 
 ## 下一步
 
-第 1 周已闭环（健康检查 → 模型客户端 → 结构化调用链 → 受控工具循环 → 同步 HTTP 入口）。下一步是第 2 周：持久化与会话，先拟方案再实施；不提前展开后续阶段。
+第 2 周第 1 阶段（数据库接入 + 四张核心表 + 启动时迁移）已实现，待审查。其后是 Repository 与事务、会话/消息 API、`/agent` 落库与幂等、Run 查询与重启演示；不提前展开后续阶段。

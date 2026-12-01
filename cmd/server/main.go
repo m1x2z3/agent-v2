@@ -1,6 +1,7 @@
 // Command server 启动 agent-v2 的 HTTP 服务。
 //
-// 本阶段只提供健康检查，不连接模型、数据库或其他外部依赖。
+// 启动顺序：配置 -> 模型（可选）-> PostgreSQL 连接与迁移 -> HTTP 监听。
+// 数据库是必需依赖：连接或迁移失败时服务在监听端口前退出。
 package main
 
 import (
@@ -18,6 +19,7 @@ import (
 	"agent-v2/internal/config"
 	"agent-v2/internal/httpapi"
 	"agent-v2/internal/llm"
+	"agent-v2/internal/store"
 )
 
 func main() {
@@ -58,33 +60,65 @@ func buildAgent(cfg config.Config, logger *slog.Logger) (*agent.Agent, error) {
 // run 启动 HTTP 服务并阻塞，直到收到 SIGINT/SIGTERM 或监听失败。
 //
 // 返回 nil 表示按信号正常退出；返回错误表示配置、监听或优雅退出失败。
+// 启动顺序固定为：配置 -> 模型（可选）-> 数据库连接与迁移 -> HTTP 监听。
 func run(logger *slog.Logger) error {
+	// 配置：进程环境变量 > 项目根目录 .env > 代码默认值。
+	// 这一层只解析与校验，不建立任何连接；失败直接放弃启动。
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
 
+	// 信号上下文：SIGINT/SIGTERM 会取消后续启动步骤（连库、迁移），
+	// 也让下面的 select 进入优雅退出分支。defer stop 负责注销信号处理器。
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// 模型客户端：配置了 LLM_API_KEY 时构造一次（编译 Eino Chain），
+	// 未配置时返回 nil（不发起网络请求），/agent 会返回 503；
+	// 模型不可用不阻塞服务启动。
 	agentRunner, err := buildAgent(cfg, logger)
 	if err != nil {
 		return err
 	}
 
+	// 数据库连接：按 DATABASE_MAX_CONNS 建连接池，并用 DATABASE_TIMEOUT
+	// 做一次 Ping。失败即返回，服务不会进入监听状态；
+	// 错误只含固定描述，不回显 DSN、密码或原始解析错误。
+	storeDB, err := store.Open(ctx, cfg.Database)
+	if err != nil {
+		return err
+	}
+	// 连接池必须在 HTTP 优雅退出之后释放：先让在途请求结束，再 Close。
+	defer storeDB.Close()
+
+	// 迁移：首次启动创建 schema_migrations 与四张核心表；
+	// 重复启动按版本号与 checksum 跳过。失败同样在监听前返回。
+	if err := storeDB.Migrate(ctx); err != nil {
+		return err
+	}
+	logger.Info("database migrated")
+
+	// HTTP 处理链：NewHandler 校验 AGENT_REQUEST_TIMEOUT 必须大于 0；
+	// 该值同时约束请求体读取与 Agent 执行的总预算。
 	handler, err := httpapi.NewHandler(agentRunner, logger, cfg.AgentRequestTimeout)
 	if err != nil {
 		return err
 	}
 
 	server := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           handler,
+		// 监听地址（HTTP_ADDR），默认 :8080。
+		Addr: cfg.HTTPAddr,
+		// 复用上面的根 Handler：/health 与 POST /agent。
+		Handler: handler,
+		// 只等待请求头读完（HTTP_READ_HEADER_TIMEOUT，默认 5s），
+		// 防止慢速连接长期占住 goroutine；请求体读取由 /agent 的
+		// 连接读 deadline 单独约束（见 httpapi/agent.go）。
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		// 让 net/http 的内部错误（例如 handler panic）也走结构化日志，
 		// 否则会以标准库文本行写到 stderr，和其余日志格式不一致。
 		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
-
-	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	// 通道留一个缓冲位：Shutdown 之后 ListenAndServe 必然返回 http.ErrServerClosed，
 	// 退出路径上不必等待 goroutine 被调度。
@@ -98,18 +132,21 @@ func run(logger *slog.Logger) error {
 
 	select {
 	case err := <-serveErr:
-		// 监听失败（例如端口被占用）不进入优雅退出。
+		// 监听失败（例如端口被占用）不进入优雅退出；此时连接池由
+		// 前面的 defer 释放。
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
 		return fmt.Errorf("listen on %s: %w", cfg.HTTPAddr, err)
-	case <-signalCtx.Done():
+	case <-ctx.Done():
 	}
 
 	// 用 String() 输出 "10s" 这类可读形式；slog 的 JSON Handler 会把
 	// time.Duration 直接编码成纳秒整数。
 	logger.Info("shutdown signal received", "shutdown_timeout", cfg.ShutdownTimeout.String())
 
+	// 优雅退出上限（HTTP_SHUTDOWN_TIMEOUT，默认 10s）：在此时间内等待
+	// 在途 HTTP 请求完成；超时则返回错误，连接池仍由 defer 释放。
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 

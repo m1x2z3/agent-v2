@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"agent-v2/internal/llm"
+	"agent-v2/internal/store"
 )
 
 // 说明：Load 按进程当前工作目录查找 .env，并读取进程环境变量，
@@ -62,6 +63,7 @@ func clearConfigEnv(t *testing.T) {
 
 	for _, key := range []string{
 		envHTTPAddr, envHTTPReadHeaderTimeout, envHTTPShutdownTimeout, envAgentRequestTimeout,
+		envDatabaseURL, envDatabaseTimeout, envDatabaseMaxConns,
 		envLLMBaseURL, envLLMAPIKey, envLLMModel, envLLMTimeout,
 	} {
 		unsetEnv(t, key)
@@ -84,6 +86,11 @@ func defaultConfig() Config {
 		ReadHeaderTimeout:   5 * time.Second,
 		ShutdownTimeout:     10 * time.Second,
 		AgentRequestTimeout: 6 * time.Minute,
+		Database: store.Config{
+			DSN:      defaultDatabaseURL,
+			Timeout:  10 * time.Second,
+			MaxConns: 10,
+		},
 		LLM: llm.Config{
 			BaseURL: "https://api.deepseek.com/v1",
 			APIKey:  "",
@@ -547,4 +554,166 @@ func TestClearConfigEnvUnsetsAgentRequestTimeout(t *testing.T) {
 	if value, ok := os.LookupEnv(envAgentRequestTimeout); ok {
 		t.Fatalf("%s = %q, want it to be unset", envAgentRequestTimeout, value)
 	}
+}
+
+func TestDatabaseConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		useTempWorkdir(t)
+		clearConfigEnv(t)
+
+		got, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v, want nil", err)
+		}
+		want := store.Config{
+			DSN:      defaultDatabaseURL,
+			Timeout:  10 * time.Second,
+			MaxConns: 10,
+		}
+		if got.Database != want {
+			t.Fatalf("Database = %+v, want %+v", got.Database, want)
+		}
+	})
+
+	t.Run("environment overrides", func(t *testing.T) {
+		useTempWorkdir(t)
+		clearConfigEnv(t)
+		t.Setenv(envDatabaseURL, "postgres://127.0.0.1:5432/other?sslmode=disable")
+		t.Setenv(envDatabaseTimeout, "3s")
+		t.Setenv(envDatabaseMaxConns, "25")
+
+		got, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v, want nil", err)
+		}
+		want := store.Config{
+			DSN:      "postgres://127.0.0.1:5432/other?sslmode=disable",
+			Timeout:  3 * time.Second,
+			MaxConns: 25,
+		}
+		if got.Database != want {
+			t.Fatalf("Database = %+v, want %+v", got.Database, want)
+		}
+	})
+
+	t.Run("blank values fall back to defaults", func(t *testing.T) {
+		useTempWorkdir(t)
+		clearConfigEnv(t)
+		t.Setenv(envDatabaseURL, "   ")
+		t.Setenv(envDatabaseTimeout, "   ")
+		t.Setenv(envDatabaseMaxConns, "   ")
+
+		got, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v, want nil", err)
+		}
+		if got.Database.DSN != defaultDatabaseURL || got.Database.Timeout != 10*time.Second || got.Database.MaxConns != 10 {
+			t.Fatalf("Database = %+v, want the defaults", got.Database)
+		}
+	})
+
+	t.Run("invalid timeout", func(t *testing.T) {
+		for _, raw := range []string{"0s", "-1s", "abc"} {
+			useTempWorkdir(t)
+			clearConfigEnv(t)
+			t.Setenv(envDatabaseTimeout, raw)
+
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("Load() error = nil, want an error for %s=%q", envDatabaseTimeout, raw)
+			}
+			if !strings.Contains(err.Error(), envDatabaseTimeout) {
+				t.Fatalf("error = %q, want it to mention %s", err, envDatabaseTimeout)
+			}
+		}
+	})
+
+	t.Run("invalid max conns", func(t *testing.T) {
+		for _, raw := range []string{"abc", "0", "-1", "1.5", "2147483648"} {
+			useTempWorkdir(t)
+			clearConfigEnv(t)
+			t.Setenv(envDatabaseMaxConns, raw)
+
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("Load() error = nil, want an error for %s=%q", envDatabaseMaxConns, raw)
+			}
+			if !strings.Contains(err.Error(), envDatabaseMaxConns) {
+				t.Fatalf("error = %q, want it to mention %s", err, envDatabaseMaxConns)
+			}
+		}
+	})
+
+	t.Run("config does not echo the dsn", func(t *testing.T) {
+		useTempWorkdir(t)
+		clearConfigEnv(t)
+		const secret = "external_secret"
+		t.Setenv(envDatabaseURL, "postgres://user:"+secret+"@127.0.0.1:5432/other")
+
+		got, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v, want nil", err)
+		}
+
+		for _, rendered := range []string{
+			fmt.Sprintf("%v", got.Database),
+			fmt.Sprintf("%+v", got.Database),
+			fmt.Sprintf("%#v", got.Database),
+		} {
+			if strings.Contains(rendered, secret) {
+				t.Fatalf("rendered config = %q, want no secret", rendered)
+			}
+			if strings.Contains(rendered, "postgres://") {
+				t.Fatalf("rendered config = %q, want no raw DSN", rendered)
+			}
+		}
+	})
+}
+
+func TestDatabaseConfigDotenv(t *testing.T) {
+	t.Run("values come from .env", func(t *testing.T) {
+		dir := useTempWorkdir(t)
+		clearConfigEnv(t)
+		writeDotenv(t, dir, `
+DATABASE_URL=postgres://127.0.0.1:5432/from_dotenv?sslmode=disable
+DATABASE_TIMEOUT=7s
+DATABASE_MAX_CONNS=13
+`)
+
+		got, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v, want nil", err)
+		}
+		want := store.Config{
+			DSN:      "postgres://127.0.0.1:5432/from_dotenv?sslmode=disable",
+			Timeout:  7 * time.Second,
+			MaxConns: 13,
+		}
+		if got.Database != want {
+			t.Fatalf("Database = %+v, want %+v", got.Database, want)
+		}
+	})
+
+	t.Run("process environment wins over .env", func(t *testing.T) {
+		dir := useTempWorkdir(t)
+		clearConfigEnv(t)
+		writeDotenv(t, dir, `
+DATABASE_URL=postgres://127.0.0.1:5432/from_dotenv?sslmode=disable
+DATABASE_TIMEOUT=7s
+DATABASE_MAX_CONNS=13
+`)
+		t.Setenv(envDatabaseURL, "postgres://127.0.0.1:5432/from_env?sslmode=disable")
+
+		got, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v, want nil", err)
+		}
+		if got.Database.DSN != "postgres://127.0.0.1:5432/from_env?sslmode=disable" {
+			t.Fatalf("DSN = %q, want the process environment value", got.Database.DSN)
+		}
+		// 未被进程环境覆盖的项仍来自 .env。
+		if got.Database.Timeout != 7*time.Second || got.Database.MaxConns != 13 {
+			t.Fatalf("rest = %+v, want 7s/13 from .env", got.Database)
+		}
+	})
 }

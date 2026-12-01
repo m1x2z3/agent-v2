@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
 
 	"agent-v2/internal/llm"
+	"agent-v2/internal/store"
 )
 
 // 配置项的环境变量名。错误信息直接引用这些名字，保证与部署文档一致。
@@ -23,6 +25,10 @@ const (
 	envHTTPReadHeaderTimeout = "HTTP_READ_HEADER_TIMEOUT"
 	envHTTPShutdownTimeout   = "HTTP_SHUTDOWN_TIMEOUT"
 	envAgentRequestTimeout   = "AGENT_REQUEST_TIMEOUT"
+
+	envDatabaseURL      = "DATABASE_URL"
+	envDatabaseTimeout  = "DATABASE_TIMEOUT"
+	envDatabaseMaxConns = "DATABASE_MAX_CONNS"
 
 	envLLMBaseURL = "LLM_BASE_URL"
 	envLLMAPIKey  = "LLM_API_KEY"
@@ -44,6 +50,11 @@ const (
 	// 加上 6 次工具 × 2s 约为 5m12s，这里留出调度与本地处理的余量。
 	defaultAgentRequestTimeout = 6 * time.Minute
 
+	// 本地 Compose / Homebrew 示例值；真实 DSN 只放在 .env 或进程环境里。
+	defaultDatabaseURL      = "postgres://agent_v2:agent_v2_local@127.0.0.1:5432/agent_v2?sslmode=disable"
+	defaultDatabaseTimeout  = 10 * time.Second
+	defaultDatabaseMaxConns = 10
+
 	defaultLLMBaseURL = "https://api.deepseek.com/v1"
 	defaultLLMModel   = "deepseek-chat"
 	defaultLLMTimeout = 30 * time.Second
@@ -62,6 +73,9 @@ type Config struct {
 	ShutdownTimeout time.Duration
 	// AgentRequestTimeout 是单个 POST /agent 请求的整请求上限，必须大于 0。
 	AgentRequestTimeout time.Duration
+	// Database 是 PostgreSQL 连接配置。
+	// 依赖方向为 config -> store；store 不反向导入本包。
+	Database store.Config
 	// LLM 是模型客户端配置。APIKey 为空表示尚未配置模型，
 	// 是否可用由 llm.NewClient 在构造时判断。
 	LLM llm.Config
@@ -95,11 +109,26 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	databaseTimeout, err := durationValue(envDatabaseTimeout, dotenvValues, defaultDatabaseTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+
+	databaseMaxConns, err := int32Value(envDatabaseMaxConns, dotenvValues, defaultDatabaseMaxConns)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		HTTPAddr:            stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr),
 		ReadHeaderTimeout:   readHeaderTimeout,
 		ShutdownTimeout:     shutdownTimeout,
 		AgentRequestTimeout: agentRequestTimeout,
+		Database: store.Config{
+			DSN:      stringValue(envDatabaseURL, dotenvValues, defaultDatabaseURL),
+			Timeout:  databaseTimeout,
+			MaxConns: databaseMaxConns,
+		},
 		LLM: llm.Config{
 			BaseURL: stringValue(envLLMBaseURL, dotenvValues, defaultLLMBaseURL),
 			// 空 Key 是合法状态：服务照常启动，只是不能调用模型。
@@ -158,6 +187,25 @@ func stringValue(key string, dotenvValues map[string]string, fallback string) st
 		return fallback
 	}
 	return raw
+}
+
+// int32Value 解析 int32 配置项，未设置或为空时返回默认值。
+//
+// 解析失败、非正数或超出 int32 范围时返回错误，错误只指出环境变量名。
+func int32Value(key string, dotenvValues map[string]string, fallback int32) (int32, error) {
+	raw, ok := lookup(key, dotenvValues)
+	if !ok || raw == "" {
+		return fallback, nil
+	}
+
+	value, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("config: %s must be a 32-bit integer", key)
+	}
+	if value <= 0 {
+		return 0, fmt.Errorf("config: %s must be greater than 0", key)
+	}
+	return int32(value), nil
 }
 
 // durationValue 解析时间间隔配置项，未设置或为空时返回默认值。

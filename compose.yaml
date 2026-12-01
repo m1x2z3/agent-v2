@@ -1,0 +1,23 @@
+# 本地开发用 PostgreSQL 16。不包含 pgvector、Redis、API 容器或初始化 SQL。
+# 使用 Homebrew 原生 PostgreSQL 时不需要本文件。
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: agent_v2
+      POSTGRES_USER: agent_v2
+      POSTGRES_PASSWORD: agent_v2_local
+    # 只绑定回环地址，不对外暴露。
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent_v2 -d agent_v2"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      # 命名卷保存数据；普通 docker compose down 不会删除。
+      - agent_v2_pgdata:/var/lib/postgresql/data
+
+volumes:
+  agent_v2_pgdata:
