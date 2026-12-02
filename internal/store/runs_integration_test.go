@@ -575,3 +575,208 @@ func TestIntegrationStartRunRollsBackOnDuplicateMessageID(t *testing.T) {
 		t.Fatalf("updated_at = %v, want rollback to %v", after, before)
 	}
 }
+
+// insertRunFixture 直接插入一条终态/中间态 Run，供只读模型测试使用。
+func insertRunFixture(
+	t *testing.T,
+	st *Store,
+	conversationID, runID, status string,
+	assistantMessageID string,
+	errorCode string,
+	errorStage string,
+	errorOp string,
+) {
+	t.Helper()
+
+	tenantID := testLocalTenant
+
+	// 先写触发 Run 的 user 消息，满足外键。
+	if _, err := st.AppendMessage(context.Background(), AppendMessageParams{
+		TenantID:       tenantID,
+		ConversationID: conversationID,
+		ID:             "msg_" + runID,
+		Role:           MessageRoleUser,
+		Content:        "问题",
+	}); err != nil {
+		t.Fatalf("append fixture user message: %v", err)
+	}
+
+	var assistant any
+	if assistantMessageID != "" {
+		assistant = assistantMessageID
+	}
+	var code, stage, op any
+	if errorCode != "" {
+		code = errorCode
+	}
+	if errorStage != "" {
+		stage = errorStage
+	}
+	if errorOp != "" {
+		op = errorOp
+	}
+
+	if _, err := st.pool.Exec(context.Background(), `
+		insert into agent_runs
+			(tenant_id, id, conversation_id, user_message_id, assistant_message_id,
+			 request_id, idempotency_key, status, model, analysis_summary,
+			 error_code, error_stage, error_op,
+			 prompt_tokens, completion_tokens, total_tokens, finished_at)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,10,5,15,
+		        case when $8 = 'running' then null else now() end)`,
+		tenantID, runID, conversationID, "msg_"+runID, assistant,
+		"req_"+runID, "key_"+runID, status, "deepseek-chat", "摘要",
+		code, stage, op,
+	); err != nil {
+		t.Fatalf("insert run fixture: %v", err)
+	}
+}
+
+func TestIntegrationGetRunResultSucceeded(t *testing.T) {
+	st, _ := newIntegrationStore(t)
+	ctx := context.Background()
+	mustMigrate(t, st)
+	createTestConversation(t, st, testLocalTenant, "conv_get", "")
+
+	if _, err := st.AppendMessage(ctx, AppendMessageParams{
+		TenantID: testLocalTenant, ConversationID: "conv_get",
+		ID: "msg_answer", Role: MessageRoleAssistant, Content: "最终答案",
+	}); err != nil {
+		t.Fatalf("append assistant message: %v", err)
+	}
+
+	insertRunFixture(t, st, "conv_get", "run_get", "succeeded", "msg_answer", "", "", "")
+
+	for i, content := range []string{`{"a":1}`, `{"b":2}`} {
+		if _, err := st.pool.Exec(ctx, `
+			insert into tool_calls (tenant_id, run_id, id, sequence, tool_name, arguments, output)
+			values ($1,$2,$3,$4,$5,$6,$6)`,
+			testLocalTenant, "run_get", fmt.Sprintf("tool_%d", i+1), i+1,
+			"get_current_time", content,
+		); err != nil {
+			t.Fatalf("insert tool call: %v", err)
+		}
+	}
+
+	result, err := st.GetRunResult(ctx, testLocalTenant, "run_get")
+	if err != nil {
+		t.Fatalf("GetRunResult() error = %v, want nil", err)
+	}
+	if result.Answer != "最终答案" {
+		t.Fatalf("Answer = %q, want the assistant message", result.Answer)
+	}
+	if result.Run.Status != RunStatusSucceeded || result.Run.AssistantMessageID != "msg_answer" {
+		t.Fatalf("Run = %+v", result.Run)
+	}
+	if result.Run.AnalysisSummary != "摘要" || result.Run.Model != "deepseek-chat" {
+		t.Fatalf("summary/model = %+v", result.Run)
+	}
+	if result.Run.TokenUsage == nil || *result.Run.TokenUsage != (TokenUsage{10, 5, 15}) {
+		t.Fatalf("TokenUsage = %+v, want {10 5 15}", result.Run.TokenUsage)
+	}
+	if result.Run.FinishedAt == nil {
+		t.Fatal("FinishedAt = nil, want a timestamp")
+	}
+	if len(result.ToolCalls) != 2 || result.ToolCalls[0].Sequence != 1 || result.ToolCalls[1].Sequence != 2 {
+		t.Fatalf("ToolCalls = %+v, want ordered 1,2", result.ToolCalls)
+	}
+	if result.ToolCalls[0].ToolName != "get_current_time" {
+		t.Fatalf("ToolName = %q", result.ToolCalls[0].ToolName)
+	}
+
+	// 返回的 RawMessage 不能与数据库/后续查询共享底层数组。
+	if len(result.ToolCalls[0].Arguments) == 0 {
+		t.Fatal("ToolCall arguments are empty")
+	}
+	result.ToolCalls[0].Arguments[0] = 'X'
+
+	again, err := st.GetRunResult(ctx, testLocalTenant, "run_get")
+	if err != nil {
+		t.Fatalf("second GetRunResult() error = %v", err)
+	}
+	if again.ToolCalls[0].Arguments[0] == 'X' {
+		t.Fatal("ToolCall arguments share the same underlying array")
+	}
+}
+
+func TestIntegrationGetRunResultTerminalStates(t *testing.T) {
+	st, _ := newIntegrationStore(t)
+	ctx := context.Background()
+	mustMigrate(t, st)
+	createTestConversation(t, st, testLocalTenant, "conv_terminal", "")
+
+	insertRunFixture(t, st, "conv_terminal", "run_failed", "failed", "", "AGENT_FAILED", "analysis", "model")
+	insertRunFixture(t, st, "conv_terminal", "run_canceled", "canceled", "", "REQUEST_CANCELED", "", "")
+
+	for _, tc := range []struct {
+		runID     string
+		wantCode  string
+		wantStage string
+	}{
+		{"run_failed", "AGENT_FAILED", "analysis"},
+		{"run_canceled", "REQUEST_CANCELED", ""},
+	} {
+		t.Run(tc.runID, func(t *testing.T) {
+			result, err := st.GetRunResult(ctx, testLocalTenant, tc.runID)
+			if err != nil {
+				t.Fatalf("GetRunResult() error = %v", err)
+			}
+			if result.Answer != "" || len(result.ToolCalls) != 0 {
+				t.Fatalf("Answer/ToolCalls = %q/%d, want empty", result.Answer, len(result.ToolCalls))
+			}
+			if result.Run.ErrorCode != tc.wantCode || result.Run.ErrorStage != tc.wantStage {
+				t.Fatalf("error fields = %+v, want code=%q stage=%q", result.Run, tc.wantCode, tc.wantStage)
+			}
+			if result.Run.FinishedAt == nil {
+				t.Fatal("FinishedAt = nil for a terminal run")
+			}
+		})
+	}
+}
+
+func TestIntegrationGetRunResultRunningAndCrossTenant(t *testing.T) {
+	st, _ := newIntegrationStore(t)
+	ctx := context.Background()
+	mustMigrate(t, st)
+	createTestConversation(t, st, testLocalTenant, "conv_running", "")
+
+	run, _, err := st.StartRun(ctx, startRunParams("conv_running", "k1", "问题"))
+	if err != nil {
+		t.Fatalf("StartRun() error = %v", err)
+	}
+
+	result, err := st.GetRunResult(ctx, testLocalTenant, run.ID)
+	if err != nil {
+		t.Fatalf("GetRunResult(running) error = %v", err)
+	}
+	if result.Answer != "" || len(result.ToolCalls) != 0 || result.Run.TokenUsage != nil {
+		t.Fatalf("running result = %+v, want empty answer/tools/usage", result)
+	}
+
+	if _, err := st.GetRunResult(ctx, "other", run.ID); !errors.Is(err, ErrRunNotFound) {
+		t.Fatalf("cross tenant error = %v, want ErrRunNotFound", err)
+	}
+	if _, err := st.GetRunResult(ctx, testLocalTenant, "run_missing"); !errors.Is(err, ErrRunNotFound) {
+		t.Fatalf("missing run error = %v, want ErrRunNotFound", err)
+	}
+}
+
+func TestIntegrationGetRunResultPartialTokensFail(t *testing.T) {
+	st, _ := newIntegrationStore(t)
+	ctx := context.Background()
+	mustMigrate(t, st)
+	createTestConversation(t, st, testLocalTenant, "conv_tokens", "")
+
+	insertRunFixture(t, st, "conv_tokens", "run_partial", "running", "", "", "", "")
+	if _, err := st.pool.Exec(ctx,
+		`update agent_runs
+		 set prompt_tokens = 1, completion_tokens = null, total_tokens = null
+		 where tenant_id=$1 and id=$2`,
+		testLocalTenant, "run_partial"); err != nil {
+		t.Fatalf("update partial tokens: %v", err)
+	}
+
+	if _, err := st.GetRunResult(ctx, testLocalTenant, "run_partial"); err == nil {
+		t.Fatal("GetRunResult() error = nil, want an inconsistent token error")
+	}
+}

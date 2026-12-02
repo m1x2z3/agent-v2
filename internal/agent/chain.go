@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/cloudwego/eino/compose"
@@ -63,10 +64,13 @@ func (e *StageError) Unwrap() error { return e.Err }
 // Result 是一次 Run 的结果。
 //
 // ToolCalls 只记录成功执行的工具；失败 Run 不返回部分 Result。
+// Usage 汇总本次 Run 内所有成功模型调用的计量；任意一次缺少 usage 时为 nil，
+// 不把部分调用拼成看似完整的总量。
 type Result struct {
 	Analysis  structuredoutput.TaskAnalysis
 	Answer    structuredoutput.FinalAnswer
 	ToolCalls []ToolCall
+	Usage     *llm.Usage
 }
 
 // Agent 是编译好的最小调用链，可被多次 Run 复用。
@@ -90,6 +94,60 @@ type runState struct {
 	decisionCount        int
 	toolLimitReached     bool
 	decisionLimitReached bool
+
+	// 本次 Run 的 token 计量累计。usageMissing 一旦为 true，
+	// 最终 Result.Usage 就返回 nil。
+	usage        llm.Usage
+	usageCalls   int
+	usageMissing bool
+}
+
+// 累计 token 计量的稳定错误。
+var (
+	errUsageOverflow = errors.New("agent: token usage overflow")
+	errUsageInvalid  = errors.New("agent: token usage must not be negative")
+)
+
+// addUsage 记录一次成功模型调用的计量。
+//
+// 缺失 usage 时只做标记，不累加；累加前检查非负与 int64 溢出。
+// 所有调用都在同一个 runState 副本上累计，因此 Agent 可以并发复用。
+func addUsage(state *runState, usage *llm.Usage) error {
+	state.usageCalls++
+	if usage == nil {
+		state.usageMissing = true
+		return nil
+	}
+	if usage.PromptTokens < 0 || usage.CompletionTokens < 0 || usage.TotalTokens < 0 {
+		return errUsageInvalid
+	}
+
+	totals := []struct {
+		current *int64
+		delta   int64
+	}{
+		{&state.usage.PromptTokens, usage.PromptTokens},
+		{&state.usage.CompletionTokens, usage.CompletionTokens},
+		{&state.usage.TotalTokens, usage.TotalTokens},
+	}
+	for _, total := range totals {
+		if total.delta > math.MaxInt64-*total.current {
+			return errUsageOverflow
+		}
+	}
+	for _, total := range totals {
+		*total.current += total.delta
+	}
+	return nil
+}
+
+// finalUsage 返回本次 Run 的汇总计量；一次调用都没有或任一次缺失时为 nil。
+func finalUsage(state runState) *llm.Usage {
+	if state.usageCalls == 0 || state.usageMissing {
+		return nil
+	}
+	usage := state.usage
+	return &usage
 }
 
 // New 编译调用链。client 为 nil 时直接返回错误，不编译链路、不发起任何网络请求。
@@ -149,6 +207,9 @@ func callModel(client *llm.Client) func(context.Context, runState) (runState, er
 			// 保留 *llm.Error 与 Context 错误的判断能力。
 			return state, &StageError{Stage: state.stage, Op: opModel, Err: err}
 		}
+		if err := addUsage(&state, reply.Usage); err != nil {
+			return state, &StageError{Stage: state.stage, Op: opModel, Err: err}
+		}
 
 		state.content = reply.Content
 		state.messages = nil
@@ -196,5 +257,6 @@ func parseAnswer(_ context.Context, state runState) (Result, error) {
 		Analysis:  state.analysis,
 		Answer:    answer,
 		ToolCalls: cloneToolCalls(state.toolCalls),
+		Usage:     finalUsage(state),
 	}, nil
 }

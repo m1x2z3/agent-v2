@@ -154,3 +154,49 @@ func TestIsIdempotencyConflict(t *testing.T) {
 		})
 	}
 }
+
+func TestGetRunResultRejectsInvalidInput(t *testing.T) {
+	cases := map[string]struct {
+		tenant string
+		run    string
+	}{
+		"empty tenant":        {"", "run_1"},
+		"blank tenant":        {"   ", "run_1"},
+		"nul tenant":          {"a\x00b", "run_1"},
+		"invalid utf8 tenant": {"\xff", "run_1"},
+		"empty run":           {"local", ""},
+		"blank run":           {"local", "   "},
+		"nul run":             {"local", "run\x001"},
+		"invalid utf8 run":    {"local", "\xff"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := noPoolRunStore().GetRunResult(context.Background(), tc.tenant, tc.run)
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("error = %v, want ErrInvalidInput", err)
+			}
+		})
+	}
+}
+
+func TestGetRunResultHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := noPoolRunStore().GetRunResult(ctx, "local", "run_1")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+}
+
+func TestGetRunResultErrorsDoNotLeakValues(t *testing.T) {
+	const secret = "run-secret"
+	_, err := noPoolRunStore().GetRunResult(context.Background(), "local", secret+"\x00")
+	if err == nil {
+		t.Fatal("GetRunResult() error = nil, want ErrInvalidInput")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaks the run id: %v", err)
+	}
+}

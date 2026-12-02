@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,6 +17,13 @@ type RunStatus string
 
 // RunStatusRunning 表示 Run 已创建、尚未执行完成。
 const RunStatusRunning RunStatus = "running"
+
+// 其余终态由第 4 阶段的收尾流程写入。
+const (
+	RunStatusSucceeded RunStatus = "succeeded"
+	RunStatusFailed    RunStatus = "failed"
+	RunStatusCanceled  RunStatus = "canceled"
+)
 
 // StartRunParams 是创建 Run 的入参。
 //
@@ -32,19 +40,58 @@ type StartRunParams struct {
 	Question       string
 }
 
-// Run 是本阶段可见的 Run 字段。
+// Run 是 Run 的只读模型；收尾字段在未成功/未结束时保持零值。
 type Run struct {
-	ID             string
-	ConversationID string
-	UserMessageID  string
-	RequestID      string
-	Status         RunStatus
-	Model          string
-	CreatedAt      time.Time
+	ID                 string
+	ConversationID     string
+	UserMessageID      string
+	AssistantMessageID string
+	RequestID          string
+	Status             RunStatus
+	Model              string
+	AnalysisSummary    string
+	ErrorCode          string
+	ErrorStage         string
+	ErrorOp            string
+	TokenUsage         *TokenUsage
+	CreatedAt          time.Time
+	FinishedAt         *time.Time
+}
+
+// TokenUsage 是一次 Run 的汇总 token 计量。
+//
+// 数据库三列必须同时有值或同时为 NULL；GetRunResult 遇到部分 NULL 会返回
+// 安全错误，不拼出貌似完整的总量。
+type TokenUsage struct {
+	PromptTokens     int64
+	CompletionTokens int64
+	TotalTokens      int64
+}
+
+// ToolCall 是一次成功执行的工具调用。
+//
+// Arguments/Output 是 JSON object 的原始字节；GetRunResult 返回前会复制，
+// 不与调用方或其他查询共享底层数组。
+type ToolCall struct {
+	ID        string
+	Sequence  int
+	ToolName  string
+	Arguments json.RawMessage
+	Output    json.RawMessage
+}
+
+// RunResult 是重放所需的完整 Run 结果。
+type RunResult struct {
+	Run       Run
+	Answer    string
+	ToolCalls []ToolCall
 }
 
 // ErrIdempotencyConflict 表示同 tenant 下幂等键已存在，但会话或问题不同。
 var ErrIdempotencyConflict = errors.New("store: idempotency key conflict")
+
+// ErrRunNotFound 表示 Run 不存在，或不属于当前 tenant。
+var ErrRunNotFound = errors.New("store: run not found")
 
 // 幂等唯一约束名：只有该约束冲突才允许按「已存在」重查。
 const idempotencyUniqueConstraint = "agent_runs_idempotency_unique"
@@ -277,4 +324,148 @@ func validIdempotencyKey(key string) bool {
 		}
 	}
 	return true
+}
+
+// GetRunResult 读取一次 Run 的完整结果，供幂等重放使用。
+//
+// succeeded 才加载 assistant 内容与工具记录；running/failed/canceled 不伪造
+// Answer 或工具。不存在或跨 tenant 返回 ErrRunNotFound。
+func (s *Store) GetRunResult(ctx context.Context, tenantID, runID string) (RunResult, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	runID = strings.TrimSpace(runID)
+
+	if tenantID == "" || !validText(tenantID) {
+		return RunResult{}, invalidInput("tenant_id")
+	}
+	if runID == "" || !validText(runID) {
+		return RunResult{}, invalidInput("run_id")
+	}
+	if err := ctx.Err(); err != nil {
+		return RunResult{}, fmt.Errorf("store: get run: %w", err)
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	if s.pool == nil {
+		return RunResult{}, errors.New("store: get run failed")
+	}
+
+	// 三列 token 先扫描到指针，用于区分「全部 NULL」与「部分 NULL」。
+	var promptTokens, completionTokens, totalTokens *int64
+	var status string
+	var result RunResult
+	var answer string
+
+	err := s.pool.QueryRow(opCtx, `
+		select r.id, r.conversation_id, r.user_message_id,
+		       coalesce(r.assistant_message_id, ''),
+		       r.request_id, r.status, r.model,
+		       coalesce(r.analysis_summary, ''),
+		       coalesce(r.error_code, ''),
+		       coalesce(r.error_stage, ''),
+		       coalesce(r.error_op, ''),
+		       r.prompt_tokens, r.completion_tokens, r.total_tokens,
+		       r.created_at, r.finished_at,
+		       coalesce(m.content, '')
+		from agent_runs r
+		left join messages m
+		  on m.tenant_id = r.tenant_id
+		 and m.conversation_id = r.conversation_id
+		 and m.id = r.assistant_message_id
+		where r.tenant_id = $1 and r.id = $2`,
+		tenantID, runID,
+	).Scan(
+		&result.Run.ID, &result.Run.ConversationID, &result.Run.UserMessageID,
+		&result.Run.AssistantMessageID,
+		&result.Run.RequestID, &status, &result.Run.Model,
+		&result.Run.AnalysisSummary,
+		&result.Run.ErrorCode, &result.Run.ErrorStage, &result.Run.ErrorOp,
+		&promptTokens, &completionTokens, &totalTokens,
+		&result.Run.CreatedAt, &result.Run.FinishedAt,
+		&answer,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RunResult{}, ErrRunNotFound
+	}
+	if err != nil {
+		return RunResult{}, storeOpError(opCtx, "get run")
+	}
+
+	result.Run.Status = RunStatus(status)
+
+	// token 三列必须同时有值或同时为 NULL。
+	nonNull := 0
+	for _, value := range []*int64{promptTokens, completionTokens, totalTokens} {
+		if value != nil {
+			nonNull++
+		}
+	}
+	switch nonNull {
+	case 0:
+		result.Run.TokenUsage = nil
+	case 3:
+		result.Run.TokenUsage = &TokenUsage{
+			PromptTokens:     *promptTokens,
+			CompletionTokens: *completionTokens,
+			TotalTokens:      *totalTokens,
+		}
+	default:
+		return RunResult{}, errors.New("store: get run failed")
+	}
+
+	result.Answer = answer
+	if result.Run.Status != RunStatusSucceeded {
+		return result, nil
+	}
+
+	toolCalls, err := loadToolCalls(opCtx, s.pool, tenantID, runID)
+	if err != nil {
+		return RunResult{}, err
+	}
+	result.ToolCalls = toolCalls
+	return result, nil
+}
+
+// loadToolCalls 读取一次 Run 的工具记录，并按 sequence 升序返回。
+func loadToolCalls(ctx context.Context, q interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}, tenantID, runID string) ([]ToolCall, error) {
+	rows, err := q.Query(ctx, `
+		select id, sequence, tool_name, arguments, output
+		from tool_calls
+		where tenant_id = $1 and run_id = $2
+		order by sequence`,
+		tenantID, runID,
+	)
+	if err != nil {
+		return nil, storeOpError(ctx, "get run")
+	}
+	defer rows.Close()
+
+	var calls []ToolCall
+	for rows.Next() {
+		var call ToolCall
+		var arguments, output []byte
+		if err := rows.Scan(&call.ID, &call.Sequence, &call.ToolName, &arguments, &output); err != nil {
+			return nil, storeOpError(ctx, "get run")
+		}
+		call.Arguments = cloneRaw(arguments)
+		call.Output = cloneRaw(output)
+		calls = append(calls, call)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, storeOpError(ctx, "get run")
+	}
+	return calls, nil
+}
+
+// cloneRaw 复制 JSON 原始字节，避免查询结果与调用方共享底层数组。
+func cloneRaw(raw []byte) json.RawMessage {
+	if raw == nil {
+		return nil
+	}
+	cloned := make(json.RawMessage, len(raw))
+	copy(cloned, raw)
+	return cloned
 }

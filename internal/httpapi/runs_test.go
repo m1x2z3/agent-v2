@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"agent-v2/internal/agent"
 	"agent-v2/internal/store"
 )
 
+// newRunTestHandler 构造没有 Agent 的 handler，用于校验类用例。
 func newRunTestHandler(t *testing.T, fake *fakeConversationStore) *Handler {
 	t.Helper()
 
@@ -21,6 +23,53 @@ func newRunTestHandler(t *testing.T, fake *fakeConversationStore) *Handler {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
 	return handler
+}
+
+// newExecutingRunHandler 构造带 Agent 的 handler。
+//
+// 默认回复依次完成「分析 -> 决策 answer -> 最终回答」，每个响应都带 usage。
+func newExecutingRunHandler(t *testing.T, fake *fakeConversationStore, replies ...string) (*Handler, *fakeModel) {
+	t.Helper()
+
+	if len(replies) == 0 {
+		replies = []string{
+			`{"summary":"任务摘要"}`,
+			`{"action":"answer"}`,
+			`{"answer":"最终答案"}`,
+		}
+	}
+	return newExecutingRunHandlerWithConfig(t, fake, handlerTestConfig(time.Minute), replies...)
+}
+
+// newExecutingRunHandlerWithConfig 允许指定运行参数，用于超时/取消用例。
+func newExecutingRunHandlerWithConfig(
+	t *testing.T,
+	fake *fakeConversationStore,
+	config HandlerConfig,
+	replies ...string,
+) (*Handler, *fakeModel) {
+	t.Helper()
+
+	if len(replies) == 0 {
+		replies = []string{
+			`{"summary":"任务摘要"}`,
+			`{"action":"answer"}`,
+			`{"answer":"最终答案"}`,
+		}
+	}
+
+	model, client := newFakeModel(t, replies...)
+	model.withUsage = true
+
+	runner, err := agent.New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("agent.New() error = %v, want nil", err)
+	}
+	handler, err := NewHandler(runner, fake, discardLogger(), config)
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v, want nil", err)
+	}
+	return handler, model
 }
 
 // postRun 发送创建 Run 请求；key 为空时不设置幂等键头。
@@ -37,6 +86,7 @@ func postRun(t *testing.T, handler *Handler, path, key, body string) *httptest.R
 	return rec
 }
 
+// decodeRunResponse 解码响应体。
 func decodeRunResponse(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
 
@@ -47,9 +97,9 @@ func decodeRunResponse(t *testing.T, rec *httptest.ResponseRecorder) map[string]
 	return payload
 }
 
-func TestCreateRunSuccess(t *testing.T) {
+func TestCreateRunExecutesAndPersists(t *testing.T) {
 	fake := newFakeConversationStore()
-	handler := newRunTestHandler(t, fake)
+	handler, model := newExecutingRunHandler(t, fake)
 
 	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"  分析构建失败  "}`)
 	if rec.Code != http.StatusCreated {
@@ -57,49 +107,103 @@ func TestCreateRunSuccess(t *testing.T) {
 	}
 
 	payload := decodeRunResponse(t, rec)
-	if payload["created"] != true {
-		t.Fatalf("created = %v, want true", payload["created"])
-	}
-	if payload["status"] != "running" || payload["conversation_id"] != "conv_1" {
+	if payload["created"] != true || payload["status"] != "succeeded" {
 		t.Fatalf("payload = %+v", payload)
 	}
-	if !strings.HasPrefix(payload["run_id"].(string), "run_") || !strings.HasPrefix(payload["user_message_id"].(string), "msg_") {
-		t.Fatalf("run/message id prefixes missing: %+v", payload)
+	if payload["answer"] != "最终答案" || payload["analysis_summary"] != "任务摘要" {
+		t.Fatalf("answer/summary = %v/%v", payload["answer"], payload["analysis_summary"])
 	}
-	if payload["request_id"] != payload["original_request_id"] {
-		t.Fatalf("request_id=%v original=%v, want equal on first create", payload["request_id"], payload["original_request_id"])
+	if payload["tool_calls"] == nil {
+		t.Fatal("tool_calls must be an array, not omitted")
 	}
-	if rec.Header().Get(requestIDHeader) != payload["request_id"] {
-		t.Fatalf("X-Request-ID mismatch: header=%q body=%v", rec.Header().Get(requestIDHeader), payload["request_id"])
+	if tools, ok := payload["tool_calls"].([]any); !ok || len(tools) != 0 {
+		t.Fatalf("tool_calls = %v, want empty array", payload["tool_calls"])
 	}
-	if payload["model"] != "deepseek-chat" {
-		t.Fatalf("model = %v, want config model", payload["model"])
+	if model.calls != 3 {
+		t.Fatalf("model calls = %d, want 3", model.calls)
 	}
 
-	params, ok := fake.lastStarted()
-	if !ok {
-		t.Fatal("StartRun was not called")
+	started, ok := fake.lastStarted()
+	if !ok || started.TenantID != localTenantID || started.Question != "分析构建失败" {
+		t.Fatalf("start params = %+v", started)
 	}
-	if params.TenantID != localTenantID || params.ConversationID != "conv_1" ||
-		params.IdempotencyKey != "run-key-1" || params.Question != "分析构建失败" ||
-		params.Model != "deepseek-chat" {
-		t.Fatalf("params = %+v", params)
+
+	finishParams, ok := fake.lastFinish()
+	if !ok {
+		t.Fatal("FinishRun was not called")
+	}
+	if finishParams.TenantID != localTenantID || finishParams.RunID != started.RunID {
+		t.Fatalf("finish params = %+v", finishParams)
+	}
+	if finishParams.Answer != "最终答案" || finishParams.AnalysisSummary != "任务摘要" {
+		t.Fatalf("finish answer/summary = %q/%q", finishParams.Answer, finishParams.AnalysisSummary)
+	}
+	if finishParams.AssistantMessageID == "" || !strings.HasPrefix(finishParams.AssistantMessageID, "msg_") {
+		t.Fatalf("assistant id = %q", finishParams.AssistantMessageID)
+	}
+	wantUsage := store.TokenUsage{PromptTokens: 30, CompletionTokens: 15, TotalTokens: 45}
+	if finishParams.TokenUsage == nil || *finishParams.TokenUsage != wantUsage {
+		t.Fatalf("token usage = %+v, want aggregated {30 15 45}", finishParams.TokenUsage)
 	}
 }
 
-func TestCreateRunReplaysExistingRun(t *testing.T) {
+func TestCreateRunPersistsToolCalls(t *testing.T) {
+	fake := newFakeConversationStore()
+	handler, model := newExecutingRunHandler(t, fake,
+		`{"summary":"任务摘要"}`,
+		`{"action":"call_tool","tool_name":"get_current_time","arguments":{}}`,
+		`{"action":"answer"}`,
+		`{"answer":"最终答案"}`,
+	)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"现在几点"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body = %s", rec.Code, rec.Body.String())
+	}
+
+	finishParams, ok := fake.lastFinish()
+	if !ok {
+		t.Fatal("FinishRun was not called")
+	}
+	if len(finishParams.ToolCalls) != 1 || finishParams.ToolCalls[0].ToolName != "get_current_time" {
+		t.Fatalf("tool calls = %+v", finishParams.ToolCalls)
+	}
+
+	payload := decodeRunResponse(t, rec)
+	tools, ok := payload["tool_calls"].([]any)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("response tool_calls = %v", payload["tool_calls"])
+	}
+	if model.calls != 4 {
+		t.Fatalf("model calls = %d, want 4", model.calls)
+	}
+}
+
+func TestCreateRunReplaySucceeded(t *testing.T) {
 	fake := newFakeConversationStore()
 	original := store.Run{
-		ID:             "run_original",
-		ConversationID: "conv_1",
-		UserMessageID:  "msg_original",
-		RequestID:      "req_original",
-		Status:         store.RunStatusRunning,
-		Model:          "original-model",
-		CreatedAt:      conversationTestTime,
+		ID:                 "run_original",
+		ConversationID:     "conv_1",
+		UserMessageID:      "msg_user",
+		AssistantMessageID: "msg_answer",
+		RequestID:          "req_original",
+		Status:             store.RunStatusSucceeded,
+		Model:              "original-model",
+		AnalysisSummary:    "旧摘要",
+		TokenUsage:         &store.TokenUsage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3},
+		CreatedAt:          conversationTestTime,
+		FinishedAt:         &conversationTestTime,
 	}
 	fake.startReplay = &original
-	handler := newRunTestHandler(t, fake)
+	fake.getResult = store.RunResult{
+		Run:    original,
+		Answer: "旧答案",
+		ToolCalls: []store.ToolCall{
+			{ID: "tool_1", Sequence: 1, ToolName: "get_current_time", Arguments: []byte(`{}`), Output: []byte(`{}`)},
+		},
+	}
+
+	handler, model := newExecutingRunHandler(t, fake)
 
 	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"分析构建失败"}`)
 	if rec.Code != http.StatusOK {
@@ -107,15 +211,429 @@ func TestCreateRunReplaysExistingRun(t *testing.T) {
 	}
 
 	payload := decodeRunResponse(t, rec)
-	if payload["created"] != false {
-		t.Fatalf("created = %v, want false", payload["created"])
+	if payload["created"] != false || payload["status"] != "succeeded" || payload["answer"] != "旧答案" {
+		t.Fatalf("payload = %+v", payload)
 	}
-	if payload["run_id"] != "run_original" || payload["user_message_id"] != "msg_original" ||
-		payload["original_request_id"] != "req_original" || payload["model"] != "original-model" {
-		t.Fatalf("payload = %+v, want original values", payload)
+	if payload["run_id"] != "run_original" || payload["original_request_id"] != "req_original" {
+		t.Fatalf("ids = %+v", payload)
 	}
 	if payload["request_id"] == payload["original_request_id"] {
-		t.Fatal("request_id must be the current attempt, not the original")
+		t.Fatal("request_id must be the current attempt")
+	}
+	if tools, ok := payload["tool_calls"].([]any); !ok || len(tools) != 1 {
+		t.Fatalf("tool_calls = %v", payload["tool_calls"])
+	}
+	if model.calls != 0 || fake.finishCount() != 0 || fake.failCount() != 0 {
+		t.Fatalf("replay must not execute: model=%d finish=%d fail=%d", model.calls, fake.finishCount(), fake.failCount())
+	}
+}
+
+func TestCreateRunReplayRunning(t *testing.T) {
+	fake := newFakeConversationStore()
+	original := store.Run{
+		ID:             "run_running",
+		ConversationID: "conv_1",
+		UserMessageID:  "msg_user",
+		RequestID:      "req_original",
+		Status:         store.RunStatusRunning,
+		Model:          "deepseek-chat",
+		CreatedAt:      conversationTestTime,
+	}
+	fake.startReplay = &original
+
+	handler, model := newExecutingRunHandler(t, fake)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"分析构建失败"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+	}
+
+	payload := decodeRunResponse(t, rec)
+	errBody, ok := payload["error"].(map[string]any)
+	if !ok || errBody["code"] != codeRunInProgress {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if fake.getResultCount() != 0 || model.calls != 0 {
+		t.Fatalf("running replay must not read result or call model: get=%d model=%d", fake.getResultCount(), model.calls)
+	}
+}
+
+func TestCreateRunReplayFailed(t *testing.T) {
+	fake := newFakeConversationStore()
+	original := store.Run{
+		ID:             "run_failed",
+		ConversationID: "conv_1",
+		UserMessageID:  "msg_user",
+		RequestID:      "req_original",
+		Status:         store.RunStatusFailed,
+		Model:          "deepseek-chat",
+		ErrorCode:      "LLM_RATE_LIMITED",
+		CreatedAt:      conversationTestTime,
+		FinishedAt:     &conversationTestTime,
+	}
+	fake.startReplay = &original
+	fake.getResult = store.RunResult{Run: original}
+
+	handler, model := newExecutingRunHandler(t, fake)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"分析构建失败"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+
+	payload := decodeRunResponse(t, rec)
+	if payload["status"] != "failed" || payload["error_code"] != "LLM_RATE_LIMITED" {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if answer, ok := payload["answer"]; ok && answer != "" {
+		t.Fatalf("answer = %v, want omitted/empty", answer)
+	}
+	if model.calls != 0 {
+		t.Fatalf("model calls = %d, want 0", model.calls)
+	}
+}
+
+func TestCreateRunReplayPersistenceError(t *testing.T) {
+	fake := newFakeConversationStore()
+	original := store.Run{
+		ID:             "run_done",
+		ConversationID: "conv_1",
+		UserMessageID:  "msg_user",
+		RequestID:      "req_original",
+		Status:         store.RunStatusSucceeded,
+		Model:          "deepseek-chat",
+		CreatedAt:      conversationTestTime,
+	}
+	fake.startReplay = &original
+	fake.getResultErr = errors.New("boom")
+
+	handler, _ := newExecutingRunHandler(t, fake)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+
+	payload := decodeRunResponse(t, rec)
+	errBody, ok := payload["error"].(map[string]any)
+	if !ok || errBody["code"] != codeRunPersistenceFailed {
+		t.Fatalf("payload = %+v", payload)
+	}
+}
+
+func TestCreateRunWithoutModel(t *testing.T) {
+	fake := newFakeConversationStore()
+	handler := newRunTestHandler(t, fake)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if fake.startCount() != 0 || fake.getResultCount() != 0 {
+		t.Fatalf("store calls = start:%d get:%d, want 0", fake.startCount(), fake.getResultCount())
+	}
+}
+
+func TestCreateRunAgentFailure(t *testing.T) {
+	fake := newFakeConversationStore()
+	model, client := newFakeModel(t, `{"summary":"任务摘要"}`)
+	model.withUsage = true
+	model.statuses = []int{http.StatusOK, http.StatusInternalServerError}
+
+	runner, err := agent.New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	handler, err := NewHandler(runner, fake, discardLogger(), handlerTestConfig(time.Minute))
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502; body = %s", rec.Code, rec.Body.String())
+	}
+
+	failParams, ok := fake.lastFail()
+	if !ok || failParams.Status != store.RunStatusFailed || failParams.ErrorCode != codeAgentFailed {
+		t.Fatalf("fail params = %+v", failParams)
+	}
+	if failParams.ErrorStage != string(agent.StageToolDecision) || failParams.ErrorOp != "model" {
+		t.Fatalf("stage/op = %s/%s", failParams.ErrorStage, failParams.ErrorOp)
+	}
+
+	payload := decodeRunResponse(t, rec)
+	errBody, ok := payload["error"].(map[string]any)
+	if !ok || errBody["code"] != codeAgentFailed {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if payload["request_id"] == "" {
+		t.Fatal("error response must carry request_id")
+	}
+}
+
+func TestCreateRunRateLimited(t *testing.T) {
+	fake := newFakeConversationStore()
+	model, client := newFakeModel(t, `{"summary":"摘要"}`)
+	model.withUsage = true
+	model.statuses = []int{http.StatusOK, http.StatusTooManyRequests}
+
+	runner, err := agent.New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	handler, err := NewHandler(runner, fake, discardLogger(), handlerTestConfig(time.Minute))
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429; body = %s", rec.Code, rec.Body.String())
+	}
+
+	failParams, ok := fake.lastFail()
+	if !ok || failParams.Status != store.RunStatusFailed || failParams.ErrorCode != codeRateLimited {
+		t.Fatalf("fail params = %+v", failParams)
+	}
+}
+
+func TestCreateRunTimeout(t *testing.T) {
+	fake := newFakeConversationStore()
+	handler, model := newExecutingRunHandlerWithConfig(t, fake, handlerTestConfig(50*time.Millisecond))
+	model.responder = func([]byte) (int, string) {
+		time.Sleep(200 * time.Millisecond)
+		return http.StatusOK, `{"summary":"摘要"}`
+	}
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504; body = %s", rec.Code, rec.Body.String())
+	}
+
+	failParams, ok := fake.lastFail()
+	if !ok || failParams.Status != store.RunStatusFailed || failParams.ErrorCode != codeRequestTimeout {
+		t.Fatalf("fail params = %+v", failParams)
+	}
+}
+
+func TestCreateRunCancelWritesNoResponse(t *testing.T) {
+	fake := newFakeConversationStore()
+	handler, model := newExecutingRunHandlerWithConfig(t, fake, handlerTestConfig(time.Minute))
+
+	block := make(chan struct{})
+	model.responder = func([]byte) (int, string) {
+		<-block
+		return http.StatusOK, `{"summary":"摘要"}`
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/conversations/conv_1/runs", strings.NewReader(`{"question":"x"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(idempotencyKeyHeader, "run-key-1")
+	req = req.WithContext(ctx)
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		handler.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for model.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if model.callCount() == 0 {
+		close(block)
+		cancel()
+		<-done
+		t.Fatal("model was not called")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(block)
+		t.Fatal("handler did not return after cancel")
+	}
+	close(block)
+
+	if rec.Body.Len() != 0 {
+		t.Fatalf("body = %q, want empty", rec.Body.String())
+	}
+
+	failParams, ok := fake.lastFail()
+	if !ok || failParams.Status != store.RunStatusCanceled || failParams.ErrorCode != codeRequestCanceled {
+		t.Fatalf("fail params = %+v", failParams)
+	}
+	if failParams.ErrorStage != string(agent.StageAnalysis) || failParams.ErrorOp != "model" {
+		t.Fatalf("canceled stage/op = %q/%q, want analysis/model", failParams.ErrorStage, failParams.ErrorOp)
+	}
+	if failCtx := fake.lastFailContext(); failCtx == nil || failCtx.Err() != nil {
+		t.Fatalf("fail context must be detached from the canceled request: %v", failCtx)
+	}
+}
+
+func TestCreateRunFinishFailure(t *testing.T) {
+	fake := newFakeConversationStore()
+	fake.finishErr = errors.New("boom")
+	handler, _ := newExecutingRunHandler(t, fake)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body = %s", rec.Code, rec.Body.String())
+	}
+
+	payload := decodeRunResponse(t, rec)
+	errBody, ok := payload["error"].(map[string]any)
+	if !ok || errBody["code"] != codeRunPersistenceFailed {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if fail, ok := payload["answer"]; ok && fail != "" {
+		t.Fatalf("answer = %v, want none", fail)
+	}
+	if fake.failCount() != 0 {
+		t.Fatalf("FailRun calls = %d, want 0 (no automatic second completion)", fake.failCount())
+	}
+}
+
+func TestCreateRunFailPersistenceFailure(t *testing.T) {
+	fake := newFakeConversationStore()
+	fake.failErr = errors.New("boom")
+	handler, _ := newExecutingRunHandler(t, fake,
+		`{"summary":"摘要"}`,
+		`{"action":"answer"}`,
+	)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+
+	payload := decodeRunResponse(t, rec)
+	errBody, ok := payload["error"].(map[string]any)
+	if !ok || errBody["code"] != codeRunPersistenceFailed {
+		t.Fatalf("payload = %+v", payload)
+	}
+}
+
+func TestCreateRunIDGenerationFailures(t *testing.T) {
+	cases := map[string]func(*Handler){
+		"run id":            func(h *Handler) { h.newRunID = func() (string, error) { return "", errors.New("boom") } },
+		"user message id":   func(h *Handler) { h.newMessageID = func() (string, error) { return "", errors.New("boom") } },
+		"assistant message": func(h *Handler) { h.newMessageID = func() (string, error) { return "", errors.New("boom") } },
+	}
+
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			fake := newFakeConversationStore()
+			handler, model := newExecutingRunHandler(t, fake)
+			mutate(handler)
+
+			rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500", rec.Code)
+			}
+			if fake.startCount() != 0 || model.calls != 0 {
+				t.Fatalf("start=%d model=%d, want 0", fake.startCount(), model.calls)
+			}
+		})
+	}
+}
+
+func TestCreateRunStoreErrorsAreMapped(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{"invalid input", store.ErrInvalidInput, http.StatusBadRequest, codeInvalidRequest},
+		{"not found", store.ErrConversationNotFound, http.StatusNotFound, codeConversationNotFound},
+		{"conflict", store.ErrIdempotencyConflict, http.StatusConflict, codeIdempotencyConflict},
+		{"deadline", context.DeadlineExceeded, http.StatusGatewayTimeout, codeRequestTimeout},
+		{"other", errors.New("boom"), http.StatusInternalServerError, codeInternalError},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeConversationStore()
+			fake.startErr = tc.err
+			handler, model := newExecutingRunHandler(t, fake)
+
+			rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if model.calls != 0 {
+				t.Fatalf("model calls = %d, want 0", model.calls)
+			}
+
+			payload := decodeRunResponse(t, rec)
+			errBody, ok := payload["error"].(map[string]any)
+			if !ok || errBody["code"] != tc.wantCode {
+				t.Fatalf("payload = %+v", payload)
+			}
+		})
+	}
+}
+
+func TestCreateRunUsesAgentDeadline(t *testing.T) {
+	fake := newFakeConversationStore()
+	config := handlerTestConfig(2 * time.Second)
+	handler, _ := newExecutingRunHandlerWithConfig(t, fake, config)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body = %s", rec.Code, rec.Body.String())
+	}
+
+	ctx := fake.lastStartContext()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("StartRun context has no deadline")
+	}
+	if remaining := time.Until(deadline); remaining > 2*time.Second {
+		t.Fatalf("deadline = %v, want the agent request timeout", remaining)
+	}
+}
+
+func TestCreateRunLogsOriginalRunID(t *testing.T) {
+	logger, buffer := capturedLogger()
+	fake := newFakeConversationStore()
+	model, client := newFakeModel(t,
+		`{"summary":"摘要"}`, `{"action":"answer"}`, `{"answer":"最终答案"}`)
+	model.withUsage = true
+	runner, err := agent.New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	handler, err := NewHandler(runner, fake, logger, handlerTestConfig(time.Minute))
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "secret-key-1", `{"question":"机密问题"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rec.Code)
+	}
+
+	rendered := buffer.String()
+	for _, forbidden := range []string{"secret-key-1", "机密问题"} {
+		if strings.Contains(rendered, forbidden) {
+			t.Fatalf("log leaks %q: %s", forbidden, rendered)
+		}
+	}
+
+	lines := logLines(t, buffer)
+	if len(lines) != 1 || lines[0]["msg"] != "run request" {
+		t.Fatalf("log = %+v", lines)
+	}
+	payload := decodeRunResponse(t, rec)
+	if lines[0]["run_id"] != payload["run_id"] {
+		t.Fatalf("logged run_id = %v, want %v", lines[0]["run_id"], payload["run_id"])
 	}
 }
 
@@ -135,7 +653,6 @@ func TestCreateRunRejectsInvalidIdempotencyKey(t *testing.T) {
 			fake := newFakeConversationStore()
 			handler := newRunTestHandler(t, fake)
 
-			// 空 key 表示不发送请求头；显式发送空白值也走同一路径。
 			rec := postRun(t, handler, "/conversations/conv_1/runs", key, `{"question":"x"}`)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400", rec.Code)
@@ -154,7 +671,7 @@ func TestCreateRunAcceptsBoundaryKeys(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			fake := newFakeConversationStore()
-			handler := newRunTestHandler(t, fake)
+			handler, _ := newExecutingRunHandler(t, fake)
 
 			rec := postRun(t, handler, "/conversations/conv_1/runs", key, `{"question":"x"}`)
 			if rec.Code != http.StatusCreated {
@@ -199,7 +716,7 @@ func TestCreateRunRejectsInvalidQuestion(t *testing.T) {
 
 func TestCreateRunQuestionBoundaries(t *testing.T) {
 	fake := newFakeConversationStore()
-	handler := newRunTestHandler(t, fake)
+	handler, _ := newExecutingRunHandler(t, fake)
 
 	ok := strings.Repeat("问", 4000)
 	if rec := postRun(t, handler, "/conversations/conv_1/runs", "k1", `{"question":"`+ok+`"}`); rec.Code != http.StatusCreated {
@@ -217,106 +734,10 @@ func TestCreateRunQuestionBoundaries(t *testing.T) {
 	}
 }
 
-func TestCreateRunStoreErrorsAreMapped(t *testing.T) {
-	cases := []struct {
-		name       string
-		err        error
-		wantStatus int
-		wantCode   string
-	}{
-		{"invalid input", store.ErrInvalidInput, http.StatusBadRequest, codeInvalidRequest},
-		{"not found", store.ErrConversationNotFound, http.StatusNotFound, codeConversationNotFound},
-		{"conflict", store.ErrIdempotencyConflict, http.StatusConflict, codeIdempotencyConflict},
-		{"deadline", context.DeadlineExceeded, http.StatusGatewayTimeout, codeRequestTimeout},
-		{"other", errors.New("boom"), http.StatusInternalServerError, codeInternalError},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := newFakeConversationStore()
-			fake.startErr = tc.err
-			handler := newRunTestHandler(t, fake)
-
-			rec := postRun(t, handler, "/conversations/conv_1/runs", "k1", `{"question":"x"}`)
-			if rec.Code != tc.wantStatus {
-				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
-			}
-
-			payload := decodeRunResponse(t, rec)
-			errBody, ok := payload["error"].(map[string]any)
-			if !ok {
-				t.Fatalf("payload = %+v, want an error object", payload)
-			}
-			if errBody["code"] != tc.wantCode {
-				t.Fatalf("code = %v, want %q", errBody["code"], tc.wantCode)
-			}
-		})
-	}
-}
-
-func TestCreateRunCancelWritesNoResponse(t *testing.T) {
-	fake := newFakeConversationStore()
-	fake.startErr = context.Canceled
-	handler := newRunTestHandler(t, fake)
-
-	rec := postRun(t, handler, "/conversations/conv_1/runs", "k1", `{"question":"x"}`)
-	if rec.Body.Len() != 0 {
-		t.Fatalf("body = %q, want empty", rec.Body.String())
-	}
-	if rec.Header().Get(requestIDHeader) == "" {
-		t.Fatal("X-Request-ID should still be set")
-	}
-}
-
-func TestCreateRunIDGenerationFailures(t *testing.T) {
-	t.Run("request id", func(t *testing.T) {
-		fake := newFakeConversationStore()
-		handler := newRunTestHandler(t, fake)
-		handler.newRequestID = func() (string, error) { return "", errors.New("random source failed") }
-
-		rec := postRun(t, handler, "/conversations/conv_1/runs", "k1", `{"question":"x"}`)
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want 500", rec.Code)
-		}
-		if fake.startCount() != 0 {
-			t.Fatalf("StartRun calls = %d, want 0", fake.startCount())
-		}
-	})
-
-	t.Run("run id", func(t *testing.T) {
-		fake := newFakeConversationStore()
-		handler := newRunTestHandler(t, fake)
-		handler.newRunID = func() (string, error) { return "", errors.New("random source failed") }
-
-		rec := postRun(t, handler, "/conversations/conv_1/runs", "k1", `{"question":"x"}`)
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want 500", rec.Code)
-		}
-		if fake.startCount() != 0 {
-			t.Fatalf("StartRun calls = %d, want 0", fake.startCount())
-		}
-	})
-
-	t.Run("message id", func(t *testing.T) {
-		fake := newFakeConversationStore()
-		handler := newRunTestHandler(t, fake)
-		handler.newMessageID = func() (string, error) { return "", errors.New("random source failed") }
-
-		rec := postRun(t, handler, "/conversations/conv_1/runs", "k1", `{"question":"x"}`)
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want 500", rec.Code)
-		}
-		if fake.startCount() != 0 {
-			t.Fatalf("StartRun calls = %d, want 0", fake.startCount())
-		}
-	})
-}
-
 func TestRunRouteMatching(t *testing.T) {
 	fake := newFakeConversationStore()
 	handler := newRunTestHandler(t, fake)
 
-	// 非法路径全部 404，且不调用 Store。
 	invalid := []string{
 		"/conversations//runs",
 		"/conversations/conv_1/runs/",
@@ -347,7 +768,7 @@ func TestRunRouteMatching(t *testing.T) {
 		t.Fatalf("wrong content type: status = %d, want 415", recCt.Code)
 	}
 
-	// 资源路径上的错误方法：405 + Allow。
+	// 错误方法：405 + Allow。
 	req := httptest.NewRequest(http.MethodGet, "/conversations/conv_1/runs", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -358,75 +779,6 @@ func TestRunRouteMatching(t *testing.T) {
 		t.Fatalf("Allow = %q, want POST", rec.Header().Get("Allow"))
 	}
 
-	if fake.startCount() != 0 {
-		t.Fatalf("StartRun calls = %d, want 0", fake.startCount())
-	}
-}
-
-func TestCreateRunUsesPersistenceDeadline(t *testing.T) {
-	fake := newFakeConversationStore()
-	handler := newRunTestHandler(t, fake)
-
-	postRun(t, handler, "/conversations/conv_1/runs", "k1", `{"question":"x"}`)
-
-	ctx := fake.lastStartContext()
-	if ctx == nil {
-		t.Fatal("StartRun did not receive a context")
-	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		t.Fatal("StartRun context has no deadline")
-	}
-	if time.Until(deadline) > time.Minute {
-		t.Fatalf("deadline = %v, want the persistence timeout", deadline)
-	}
-}
-
-func TestCreateRunLogsOriginalRunID(t *testing.T) {
-	logger, buffer := capturedLogger()
-	fake := newFakeConversationStore()
-	handler, err := NewHandler(nil, fake, logger, handlerTestConfig(time.Minute))
-	if err != nil {
-		t.Fatalf("NewHandler() error = %v", err)
-	}
-
-	rec := postRun(t, handler, "/conversations/conv_1/runs", "secret-key-1", `{"question":"机密问题"}`)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want 201", rec.Code)
-	}
-
-	lines := logLines(t, buffer)
-	if len(lines) != 1 {
-		t.Fatalf("log lines = %d, want 1", len(lines))
-	}
-	if lines[0]["msg"] != "run request" {
-		t.Fatalf("msg = %v, want run request", lines[0]["msg"])
-	}
-	payload := decodeRunResponse(t, rec)
-	if lines[0]["run_id"] != payload["run_id"] {
-		t.Fatalf("logged run_id = %v, want %v", lines[0]["run_id"], payload["run_id"])
-	}
-	rendered := buffer.String()
-	for _, forbidden := range []string{"secret-key-1", "机密问题"} {
-		if strings.Contains(rendered, forbidden) {
-			t.Fatalf("log leaks %q: %s", forbidden, rendered)
-		}
-	}
-}
-
-func TestAgentDoesNotCreateRuns(t *testing.T) {
-	fake := newFakeConversationStore()
-	handler := newRunTestHandler(t, fake)
-
-	req := httptest.NewRequest(http.MethodPost, agentPath, strings.NewReader(`{"question":"hi"}`))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	// 无模型时 503，但无论如何都不应创建 Run。
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503", rec.Code)
-	}
 	if fake.startCount() != 0 {
 		t.Fatalf("StartRun calls = %d, want 0", fake.startCount())
 	}
@@ -474,5 +826,221 @@ func TestRunEarlyResponsesDoNotWaitForUnreadBody(t *testing.T) {
 	}
 	if response.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("status = %d, want 415", response.StatusCode)
+	}
+}
+
+func TestAgentDoesNotCreateRuns(t *testing.T) {
+	fake := newFakeConversationStore()
+	handler := newRunTestHandler(t, fake)
+
+	req := httptest.NewRequest(http.MethodPost, agentPath, strings.NewReader(`{"question":"hi"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if fake.startCount() != 0 || fake.getResultCount() != 0 {
+		t.Fatalf("store calls = start:%d get:%d, want 0", fake.startCount(), fake.getResultCount())
+	}
+}
+
+func TestCreateRunAssistantIDGenerationFailure(t *testing.T) {
+	fake := newFakeConversationStore()
+	handler, model := newExecutingRunHandler(t, fake)
+
+	calls := 0
+	handler.newMessageID = func() (string, error) {
+		calls++
+		if calls == 2 {
+			return "", errors.New("boom")
+		}
+		return "msg_candidate", nil
+	}
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if fake.startCount() != 0 || model.calls != 0 {
+		t.Fatalf("start=%d model=%d, want 0", fake.startCount(), model.calls)
+	}
+}
+
+func TestCreateRunStartRunCancelWritesNoResponse(t *testing.T) {
+	fake := newFakeConversationStore()
+	fake.startErr = context.Canceled
+	handler, _ := newExecutingRunHandler(t, fake)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Body.Len() != 0 {
+		t.Fatalf("body = %q, want empty", rec.Body.String())
+	}
+	if fake.finishCount() != 0 || fake.failCount() != 0 {
+		t.Fatalf("finish=%d fail=%d, want 0", fake.finishCount(), fake.failCount())
+	}
+}
+
+func TestCreateRunReplayReadCancelWritesNoResponse(t *testing.T) {
+	fake := newFakeConversationStore()
+	original := store.Run{
+		ID:             "run_done",
+		ConversationID: "conv_1",
+		UserMessageID:  "msg_user",
+		RequestID:      "req_original",
+		Status:         store.RunStatusSucceeded,
+		Model:          "deepseek-chat",
+		CreatedAt:      conversationTestTime,
+	}
+	fake.startReplay = &original
+	fake.getResultErr = context.Canceled
+	handler, _ := newExecutingRunHandler(t, fake)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Body.Len() != 0 {
+		t.Fatalf("body = %q, want empty", rec.Body.String())
+	}
+}
+
+func TestCreateRunReplayReadDeadline(t *testing.T) {
+	fake := newFakeConversationStore()
+	original := store.Run{
+		ID:             "run_done",
+		ConversationID: "conv_1",
+		UserMessageID:  "msg_user",
+		RequestID:      "req_original",
+		Status:         store.RunStatusSucceeded,
+		Model:          "deepseek-chat",
+		CreatedAt:      conversationTestTime,
+	}
+	fake.startReplay = &original
+	fake.getResultErr = context.DeadlineExceeded
+	handler, _ := newExecutingRunHandler(t, fake)
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504", rec.Code)
+	}
+}
+
+func TestCreateRunCancelPersistenceFailure(t *testing.T) {
+	fake := newFakeConversationStore()
+	fake.failErr = errors.New("boom")
+	handler, model := newExecutingRunHandlerWithConfig(t, fake, handlerTestConfig(time.Minute))
+
+	block := make(chan struct{})
+	model.responder = func([]byte) (int, string) {
+		<-block
+		return http.StatusOK, `{"summary":"摘要"}`
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/conversations/conv_1/runs", strings.NewReader(`{"question":"x"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(idempotencyKeyHeader, "run-key-1")
+	req = req.WithContext(ctx)
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		handler.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for model.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(block)
+		t.Fatal("handler did not return after cancel")
+	}
+	close(block)
+
+	if rec.Body.Len() != 0 {
+		t.Fatalf("body = %q, want empty", rec.Body.String())
+	}
+	if fake.failCount() != 1 {
+		t.Fatalf("FailRun calls = %d, want 1", fake.failCount())
+	}
+}
+
+func TestCreateRunWithoutUsageKeepsTokensNull(t *testing.T) {
+	fake := newFakeConversationStore()
+	model, client := newFakeModel(t,
+		`{"summary":"摘要"}`, `{"action":"answer"}`, `{"answer":"最终答案"}`)
+	// 不使用 usage：Result.Usage 为 nil，FinishRun 收到 nil TokenUsage。
+	runner, err := agent.New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	handler, err := NewHandler(runner, fake, discardLogger(), handlerTestConfig(time.Minute))
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+	_ = model
+
+	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rec.Code)
+	}
+
+	finishParams, ok := fake.lastFinish()
+	if !ok || finishParams.TokenUsage != nil {
+		t.Fatalf("finish token usage = %+v, want nil", finishParams.TokenUsage)
+	}
+	payload := decodeRunResponse(t, rec)
+	if _, exists := payload["token_usage"]; exists {
+		t.Fatalf("token_usage = %v, want omitted", payload["token_usage"])
+	}
+}
+
+func TestCreateRunNormalizesAnswerAndSummary(t *testing.T) {
+	fake := newFakeConversationStore()
+	handler, _ := newExecutingRunHandler(t, fake,
+		`{"summary":"  任务摘要  "}`,
+		`{"action":"answer"}`,
+		`{"answer":"  最终答案  "}`,
+	)
+
+	first := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
+	if first.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", first.Code)
+	}
+	firstPayload := decodeRunResponse(t, first)
+	if firstPayload["answer"] != "最终答案" || firstPayload["analysis_summary"] != "任务摘要" {
+		t.Fatalf("first payload not normalized: %+v", firstPayload)
+	}
+
+	finishParams, ok := fake.lastFinish()
+	if !ok || finishParams.Answer != "最终答案" || finishParams.AnalysisSummary != "任务摘要" {
+		t.Fatalf("finish params = %+v, want normalized text", finishParams)
+	}
+
+	// 用与落库相同的文本模拟重放，断言 200 与首次完全一致。
+	original := store.Run{
+		ID:              "run_original",
+		ConversationID:  "conv_1",
+		UserMessageID:   "msg_user",
+		RequestID:       "req_original",
+		Status:          store.RunStatusSucceeded,
+		Model:           "deepseek-chat",
+		AnalysisSummary: "任务摘要",
+		CreatedAt:       conversationTestTime,
+	}
+	fake.startReplay = &original
+	fake.getResult = store.RunResult{Run: original, Answer: "最终答案"}
+
+	second := postRun(t, handler, "/conversations/conv_1/runs", "run-key-2", `{"question":"x"}`)
+	if second.Code != http.StatusOK {
+		t.Fatalf("replay status = %d, want 200", second.Code)
+	}
+	secondPayload := decodeRunResponse(t, second)
+	if secondPayload["answer"] != firstPayload["answer"] || secondPayload["analysis_summary"] != firstPayload["analysis_summary"] {
+		t.Fatalf("replay mismatch: first=%+v second=%+v", firstPayload, secondPayload)
 	}
 }

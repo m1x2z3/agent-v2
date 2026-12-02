@@ -47,6 +47,19 @@ type fakeConversationStore struct {
 	startCtx    context.Context
 	startErr    error
 	startReplay *store.Run
+
+	finishCalls  []store.FinishRunParams
+	finishErr    error
+	finishResult *store.Run
+
+	failCalls  []store.FailRunParams
+	failCtx    context.Context
+	failErr    error
+	failResult *store.Run
+
+	getResultCalls int
+	getResultErr   error
+	getResult      store.RunResult
 }
 
 func newFakeConversationStore() *fakeConversationStore {
@@ -143,6 +156,112 @@ func (f *fakeConversationStore) lastStartContext() context.Context {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.startCtx
+}
+
+func (f *fakeConversationStore) FinishRun(_ context.Context, params store.FinishRunParams) (store.Run, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.finishCalls = append(f.finishCalls, params)
+	if f.finishErr != nil {
+		return store.Run{}, f.finishErr
+	}
+	if f.finishResult != nil {
+		return *f.finishResult, nil
+	}
+	return store.Run{
+		ID:                 params.RunID,
+		ConversationID:     "conv_1",
+		UserMessageID:      "msg_user",
+		AssistantMessageID: params.AssistantMessageID,
+		RequestID:          "req_1",
+		Status:             store.RunStatusSucceeded,
+		Model:              "deepseek-chat",
+		AnalysisSummary:    params.AnalysisSummary,
+		TokenUsage:         params.TokenUsage,
+		CreatedAt:          conversationTestTime,
+		FinishedAt:         &conversationTestTime,
+	}, nil
+}
+
+func (f *fakeConversationStore) FailRun(ctx context.Context, params store.FailRunParams) (store.Run, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.failCalls = append(f.failCalls, params)
+	f.failCtx = ctx
+	if f.failErr != nil {
+		return store.Run{}, f.failErr
+	}
+	if f.failResult != nil {
+		return *f.failResult, nil
+	}
+	return store.Run{
+		ID:             params.RunID,
+		ConversationID: "conv_1",
+		UserMessageID:  "msg_user",
+		RequestID:      "req_1",
+		Status:         params.Status,
+		Model:          "deepseek-chat",
+		ErrorCode:      params.ErrorCode,
+		ErrorStage:     params.ErrorStage,
+		ErrorOp:        params.ErrorOp,
+		CreatedAt:      conversationTestTime,
+		FinishedAt:     &conversationTestTime,
+	}, nil
+}
+
+func (f *fakeConversationStore) GetRunResult(_ context.Context, _, _ string) (store.RunResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.getResultCalls++
+	if f.getResultErr != nil {
+		return store.RunResult{}, f.getResultErr
+	}
+	return f.getResult, nil
+}
+
+func (f *fakeConversationStore) finishCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.finishCalls)
+}
+
+func (f *fakeConversationStore) failCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.failCalls)
+}
+
+func (f *fakeConversationStore) lastFinish() (store.FinishRunParams, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.finishCalls) == 0 {
+		return store.FinishRunParams{}, false
+	}
+	return f.finishCalls[len(f.finishCalls)-1], true
+}
+
+func (f *fakeConversationStore) lastFail() (store.FailRunParams, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.failCalls) == 0 {
+		return store.FailRunParams{}, false
+	}
+	return f.failCalls[len(f.failCalls)-1], true
+}
+
+func (f *fakeConversationStore) lastFailContext() context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failCtx
+}
+
+func (f *fakeConversationStore) getResultCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getResultCalls
 }
 
 func (f *fakeConversationStore) counts() (created, appended int) {

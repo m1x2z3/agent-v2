@@ -35,11 +35,12 @@ func main() {
 // buildAgent 在配置了 API Key 时构造一次 Agent。
 //
 // 未配置模型时返回 nil（不调用 llm.NewClient、不发起网络请求），
-// 服务仍可启动，/health 返回 200、/agent 返回 503。
+// 服务仍可启动，/health 返回 200，/agent 与 POST /conversations/{id}/runs
+// 返回 503 MODEL_NOT_CONFIGURED。
 func buildAgent(cfg config.Config, logger *slog.Logger) (*agent.Agent, error) {
 	if strings.TrimSpace(cfg.LLM.APIKey) == "" {
 		logger.Info("model is not configured",
-			"effect", "POST /agent returns 503 MODEL_NOT_CONFIGURED",
+			"effect", "POST /agent and POST /conversations/{id}/runs return 503 MODEL_NOT_CONFIGURED",
 			"health", "GET /health still returns 200")
 		return nil, nil
 	}

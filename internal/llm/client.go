@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -50,13 +51,21 @@ type Message struct {
 	Content string `json:"content"`
 }
 
+// Usage 是一次成功调用的 token 计量。
+type Usage struct {
+	PromptTokens     int64
+	CompletionTokens int64
+	TotalTokens      int64
+}
+
 // Reply 是一次成功调用的结果。
 //
-// 只暴露调用方当前真正需要的字段：Content 是模型文本，Model 是上游回报的模型名。
-// ID、FinishReason、Usage 等扩展字段等出现真实消费方时再加，本阶段不解析、不保存。
+// Content 是模型文本，Model 是上游回报的模型名；Usage 为 nil 表示上游未提供
+// 计量，调用方不能把它当成 0。
 type Reply struct {
 	Content string
 	Model   string
+	Usage   *Usage
 }
 
 // Config 是客户端配置。NewClient 保存的是副本，构造后修改传入值不影响客户端。
@@ -104,6 +113,14 @@ type chatCompletionResponse struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
+	Usage *usageWire `json:"usage"`
+}
+
+// usageWire 用指针区分「字段缺省」与「值为 0」。
+type usageWire struct {
+	PromptTokens     *int64 `json:"prompt_tokens"`
+	CompletionTokens *int64 `json:"completion_tokens"`
+	TotalTokens      *int64 `json:"total_tokens"`
 }
 
 // NewClient 校验配置并构造客户端。构造过程不发起任何网络请求。
@@ -252,9 +269,44 @@ func parseSuccessResponse(status int, body []byte) (Reply, error) {
 			"response has no content", nil)
 	}
 
+	usage, err := parseUsage(status, wire.Usage)
+	if err != nil {
+		return Reply{}, err
+	}
+
 	return Reply{
 		Content: first.Message.Content,
 		Model:   wire.Model,
+		Usage:   usage,
+	}, nil
+}
+
+// parseUsage 校验可选的 usage。
+//
+// 缺省时为 nil；一旦出现就要求三项齐全、非负且 total 等于两项之和，
+// 避免把不完整的计量拼成看似可信的总量。
+func parseUsage(status int, wire *usageWire) (*Usage, error) {
+	if wire == nil {
+		return nil, nil
+	}
+	if wire.PromptTokens == nil || wire.CompletionTokens == nil || wire.TotalTokens == nil {
+		return nil, newError(CodeInvalidResponse, status, "response usage is incomplete", nil)
+	}
+
+	prompt := *wire.PromptTokens
+	completion := *wire.CompletionTokens
+	total := *wire.TotalTokens
+	if prompt < 0 || completion < 0 || total < 0 {
+		return nil, newError(CodeInvalidResponse, status, "response usage must not be negative", nil)
+	}
+	if prompt > math.MaxInt64-completion || prompt+completion != total {
+		return nil, newError(CodeInvalidResponse, status, "response usage total does not match", nil)
+	}
+
+	return &Usage{
+		PromptTokens:     prompt,
+		CompletionTokens: completion,
+		TotalTokens:      total,
 	}, nil
 }
 

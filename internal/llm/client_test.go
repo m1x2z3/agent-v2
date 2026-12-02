@@ -433,16 +433,16 @@ func replyFields() []string {
 	return names
 }
 
-func TestReplyExposesOnlyContentAndModel(t *testing.T) {
+func TestReplyExposesOnlyContentModelAndUsage(t *testing.T) {
 	requireReplyFields(t)
 }
 
-// requireReplyFields 断言 Reply 只有 Content 与 Model 两个字段。
+// requireReplyFields 断言 Reply 只有 Content、Model、Usage 三个字段。
 func requireReplyFields(t *testing.T) {
 	t.Helper()
 
 	got := replyFields()
-	want := []string{"Content", "Model"}
+	want := []string{"Content", "Model", "Usage"}
 
 	if len(got) != len(want) {
 		t.Fatalf("Reply fields = %v, want exactly %v", got, want)
@@ -619,6 +619,11 @@ func TestChatRejectsInvalidResponses(t *testing.T) {
 		{name: "blank content", body: `{"choices":[{"message":{"content":"   "}}]}`},
 		{name: "content wrong type", body: `{"choices":[{"message":{"content":123}}]}`},
 		{name: "oversized body", body: oversized},
+		{name: "usage incomplete", body: `{"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":1}}`},
+		{name: "usage negative", body: `{"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":-1,"completion_tokens":1,"total_tokens":0}}`},
+		{name: "usage total mismatch", body: `{"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":20}}`},
+		{name: "usage non-integer", body: `{"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":1.5,"completion_tokens":1,"total_tokens":2}}`},
+		{name: "usage string", body: `{"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":"10","completion_tokens":5,"total_tokens":15}}`},
 	}
 
 	for _, tt := range tests {
@@ -1181,5 +1186,53 @@ func TestInvalidBaseURLDoesNotEchoCredentials(t *testing.T) {
 				t.Fatalf("error = %q, want it to mention LLM_BASE_URL", text)
 			}
 		})
+	}
+}
+
+// TestChatParsesUsage 校验成功响应里的 usage 被原样解析。
+func TestChatParsesUsage(t *testing.T) {
+	body := `{"model":"m","choices":[{"message":{"content":"回答"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+	client, _ := newUpstream(t, http.StatusOK, body)
+
+	got, err := client.Chat(context.Background(), []Message{{Role: RoleUser, Content: "x"}})
+	if err != nil {
+		t.Fatalf("Chat() error = %v, want nil", err)
+	}
+	if got.Usage == nil {
+		t.Fatal("Usage = nil, want the parsed usage")
+	}
+	if got.Usage.PromptTokens != 10 || got.Usage.CompletionTokens != 5 || got.Usage.TotalTokens != 15 {
+		t.Fatalf("Usage = %+v, want {10 5 15}", *got.Usage)
+	}
+}
+
+// TestChatAcceptsZeroUsage 校验 0 是合法计量，不能被当成缺失。
+func TestChatAcceptsZeroUsage(t *testing.T) {
+	body := `{"model":"m","choices":[{"message":{"content":"回答"}}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`
+	client, _ := newUpstream(t, http.StatusOK, body)
+
+	got, err := client.Chat(context.Background(), []Message{{Role: RoleUser, Content: "x"}})
+	if err != nil {
+		t.Fatalf("Chat() error = %v, want nil", err)
+	}
+	if got.Usage == nil {
+		t.Fatal("Usage = nil, want zero usage")
+	}
+	if *got.Usage != (Usage{}) {
+		t.Fatalf("Usage = %+v, want zero", *got.Usage)
+	}
+}
+
+// TestChatWithoutUsageReturnsNil 校验缺少 usage 时不伪造 0。
+func TestChatWithoutUsageReturnsNil(t *testing.T) {
+	body := `{"model":"m","choices":[{"message":{"content":"回答"}}]}`
+	client, _ := newUpstream(t, http.StatusOK, body)
+
+	got, err := client.Chat(context.Background(), []Message{{Role: RoleUser, Content: "x"}})
+	if err != nil {
+		t.Fatalf("Chat() error = %v, want nil", err)
+	}
+	if got.Usage != nil {
+		t.Fatalf("Usage = %+v, want nil", *got.Usage)
 	}
 }

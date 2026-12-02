@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -123,6 +124,33 @@ func chatReply(content string) reply {
 		panic(err)
 	}
 	return reply{status: http.StatusOK, body: string(payload)}
+}
+
+// chatReplyWithUsage 构造一条带 usage 的成功响应。
+func chatReplyWithUsage(content string, prompt, completion int64) reply {
+	payload, err := json.Marshal(map[string]any{
+		"model": "test-model",
+		"choices": []map[string]any{
+			{"message": map[string]any{"role": "assistant", "content": content}},
+		},
+		"usage": map[string]any{
+			"prompt_tokens":     prompt,
+			"completion_tokens": completion,
+			"total_tokens":      prompt + completion,
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return reply{status: http.StatusOK, body: string(payload)}
+}
+
+// toolReplyWithUsage 构造一条带 usage 的工具决策响应。
+func toolReplyWithUsage(name, arguments string, prompt, completion int64) reply {
+	return chatReplyWithUsage(
+		fmt.Sprintf(`{"action":"call_tool","tool_name":%q,"arguments":%s}`, name, arguments),
+		prompt, completion,
+	)
 }
 
 // messagesOf 解出请求体里的 messages。
@@ -1042,5 +1070,187 @@ func TestAgentRejectsCaseVariantDecision(t *testing.T) {
 	}
 	if got := upstream.count(); got != 2 {
 		t.Fatalf("model calls = %d, want 2", got)
+	}
+}
+
+func TestAgentAggregatesUsageAcrossModelCalls(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReplyWithUsage(`{"summary":"摘要"}`, 10, 5),
+		chatReplyWithUsage(`{"action":"answer"}`, 20, 10),
+		chatReplyWithUsage(`{"answer":"最终答案"}`, 30, 20),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	result, err := agent.Run(context.Background(), "问题")
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if got := upstream.count(); got != 3 {
+		t.Fatalf("model calls = %d, want 3", got)
+	}
+	if result.Usage == nil {
+		t.Fatal("Usage = nil, want the aggregated usage")
+	}
+	want := llm.Usage{PromptTokens: 60, CompletionTokens: 35, TotalTokens: 95}
+	if *result.Usage != want {
+		t.Fatalf("Usage = %+v, want %+v", *result.Usage, want)
+	}
+}
+
+func TestAgentAggregatesUsageWithToolCalls(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReplyWithUsage(`{"summary":"摘要"}`, 10, 5),
+		toolReplyWithUsage(tool.NameGetCurrentTime, `{}`, 20, 10),
+		chatReplyWithUsage(`{"action":"answer"}`, 30, 15),
+		chatReplyWithUsage(`{"answer":"最终答案"}`, 40, 20),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	result, err := agent.Run(context.Background(), "问题")
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if got := upstream.count(); got != 4 {
+		t.Fatalf("model calls = %d, want 4", got)
+	}
+	if len(result.ToolCalls) != 1 {
+		t.Fatalf("ToolCalls = %d, want 1", len(result.ToolCalls))
+	}
+	if result.Usage == nil {
+		t.Fatal("Usage = nil, want the aggregated usage")
+	}
+	want := llm.Usage{PromptTokens: 100, CompletionTokens: 50, TotalTokens: 150}
+	if *result.Usage != want {
+		t.Fatalf("Usage = %+v, want %+v", *result.Usage, want)
+	}
+}
+
+func TestAgentMissingUsageReturnsNil(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReplyWithUsage(`{"summary":"摘要"}`, 10, 5),
+		chatReply(`{"action":"answer"}`), // 缺少 usage
+		chatReplyWithUsage(`{"answer":"最终答案"}`, 30, 20),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	result, err := agent.Run(context.Background(), "问题")
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if got := upstream.count(); got != 3 {
+		t.Fatalf("model calls = %d, want 3", got)
+	}
+	if result.Usage != nil {
+		t.Fatalf("Usage = %+v, want nil when any call lacks usage", *result.Usage)
+	}
+}
+
+func TestAgentUsageOverflowFails(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReplyWithUsage(`{"summary":"摘要"}`, math.MaxInt64, 0),
+		chatReplyWithUsage(`{"action":"answer"}`, 1, 0),
+	)
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	_, err = agent.Run(context.Background(), "问题")
+	stageErr := stageErrorOf(t, err)
+	if stageErr.Stage != StageToolDecision || stageErr.Op != opModel {
+		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageToolDecision, opModel)
+	}
+	if !errors.Is(err, errUsageOverflow) {
+		t.Fatalf("error = %v, want errUsageOverflow", err)
+	}
+	if got := upstream.count(); got != 2 {
+		t.Fatalf("model calls = %d, want 2", got)
+	}
+}
+
+func TestAgentConcurrentUsageIsolation(t *testing.T) {
+	upstream, client := newFakeUpstream(t)
+
+	// 每个 Run 的三次调用都按问题里的数字给出 usage，串值会立刻暴露。
+	upstream.responder = func(body []byte) reply {
+		var payload struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil || len(payload.Messages) < 2 {
+			return reply{status: http.StatusBadRequest, body: `{"error":"bad request"}`}
+		}
+
+		system := payload.Messages[0].Content
+		var question string
+		if system == analysisSystemPrompt {
+			question = payload.Messages[1].Content
+		} else {
+			question = questionFrom(payload.Messages[1].Content)
+		}
+
+		var index int64
+		if _, err := fmt.Sscanf(question, "问题 %d", &index); err != nil {
+			return reply{status: http.StatusBadRequest, body: `{"error":"bad question"}`}
+		}
+
+		switch {
+		case system == analysisSystemPrompt:
+			return chatReplyWithUsage(fmt.Sprintf(`{"summary":"摘要:%s"}`, question), index, index)
+		case strings.HasPrefix(system, decisionSystemPrefix):
+			return chatReplyWithUsage(`{"action":"answer"}`, index, index)
+		default:
+			return chatReplyWithUsage(fmt.Sprintf(`{"answer":"答案:%s"}`, question), index, index)
+		}
+	}
+
+	agent, err := New(context.Background(), client)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	const goroutines = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+
+			question := fmt.Sprintf("问题 %d", i)
+			result, err := agent.Run(context.Background(), question)
+			if err != nil {
+				errs <- err
+				return
+			}
+
+			want := llm.Usage{
+				PromptTokens:     3 * int64(i),
+				CompletionTokens: 3 * int64(i),
+				TotalTokens:      6 * int64(i),
+			}
+			if result.Usage == nil || *result.Usage != want {
+				errs <- fmt.Errorf("question %q usage = %+v, want %+v", question, result.Usage, want)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("concurrent Run() error = %v", err)
 	}
 }

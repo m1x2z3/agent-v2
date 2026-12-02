@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 2 周第 3 阶段（Run 创建与幂等）已实现，待审查。**
+**第 2 周第 4 阶段（Agent 执行与 Run 收尾）已审查通过。**
 
-当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 running Run，支持幂等重放）。Run 只创建、不执行：Agent 调用、assistant 消息、工具记录、token 与终态属于第 4 阶段。没有 RAG、流式输出或 GET 查询接口。
+当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。`/agent` 仍是无状态临时执行，不写数据库。没有 RAG、流式输出或 GET 查询接口。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -138,16 +138,16 @@ psql agent_v2 -c '\dt'
 - 会话/消息写请求使用 `DATABASE_TIMEOUT`（默认 10s）作为整请求上限，与 `/agent` 的 6m 独立。
 - 目前没有 GET 查询接口；重启后的数据用 SQL 验证，查询 API 属于后续阶段。
 
-### 创建 Run（幂等）
+### 创建 Run（同步执行 + 幂等）
 
 ```bash
 curl -i -X POST http://127.0.0.1:8080/conversations/<conversation_id>/runs \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: review-run-1' \
-  --data '{"question":"分析最近的构建失败"}'
+  --data '{"question":"现在几点"}'
 ```
 
-首次返回 `201`，同一幂等键重放返回 `200`：
+首次成功返回 `201`，同一幂等键重放返回 `200`：
 
 ```json
 {
@@ -155,22 +155,31 @@ curl -i -X POST http://127.0.0.1:8080/conversations/<conversation_id>/runs \
   "original_request_id": "req_original",
   "run_id": "run_original",
   "conversation_id": "conv_...",
-  "user_message_id": "msg_original",
-  "status": "running",
+  "user_message_id": "msg_user",
+  "assistant_message_id": "msg_answer",
+  "status": "succeeded",
   "model": "deepseek-chat",
   "created": true,
-  "created_at": "..."
+  "answer": "最终答案",
+  "analysis_summary": "任务摘要",
+  "tool_calls": [
+    {"tool_name": "get_current_time", "arguments": {}, "output": {"timezone": "UTC", "current_time": "..."}}
+  ],
+  "token_usage": {"prompt_tokens": 30, "completion_tokens": 15, "total_tokens": 45},
+  "created_at": "...",
+  "finished_at": "..."
 }
 ```
 
 规则：
 
-- 一个事务内写入 user 消息与 running Run；任一步失败都不留半条数据。
-- `Idempotency-Key` **必填**：1~128 字节可见 ASCII。同租户同键、同会话、同问题视为重试，返回原 Run（`created=false`），不新增消息、不覆盖原 request ID。
+- 一个事务写入 user 消息与 running Run；执行结束后第二个事务写入 assistant 消息、`tool_calls`、`analysis_summary`、token 与终态。任一步失败都不留半条数据。
+- `Idempotency-Key` **必填**：1~128 字节可见 ASCII。同租户同键、同会话、同问题视为重试：已结束的 Run 直接返回存储结果（不调用模型），仍 `running` 的返回 `409 RUN_IN_PROGRESS`。
 - 同键但换会话或换问题 → `409 IDEMPOTENCY_CONFLICT`；不同键复用 request ID → 安全失败（500），事务回滚。
-- 同会话并发使用不同键时 `sequence` 连续；同键并发只创建一条。
-- 本阶段创建的 Run 会一直保持 `running`；执行与收尾在第 4 阶段实现，不宣称异步任务或重启自动执行。
-- 新接口使用 `DATABASE_TIMEOUT` 作为整请求上限，不需要 LLM Key，也不调用模型。
+- 无 LLM Key 时在创建之前返回 `503 MODEL_NOT_CONFIGURED`，不写任何记录。
+- 模型失败/超时会先把 Run 收尾为 `failed` 再返回：限流 `429`、超时 `504`、其他 Agent 失败 `502`；客户端取消时 Run 落为 `canceled`，不写响应。
+- 收尾持久化失败返回 `500 RUN_PERSISTENCE_FAILED`，Run 可能停留在 `running`（已知限制，不会自动重试或补偿）。
+- 新接口使用 `AGENT_REQUEST_TIMEOUT` 作为整请求上限，数据库操作仍使用 `DATABASE_TIMEOUT`。
 
 真实 PostgreSQL 集成测试（默认跳过，避免普通测试依赖数据库）：
 
@@ -472,4 +481,4 @@ psql agent_v2 -c "select id, title, updated_at from conversations order by creat
 
 ## 下一步
 
-第 2 周第 3 阶段（Run 创建与幂等）已实现，待审查。其后是 Agent 执行与 Run 收尾（assistant 消息、工具、token）、查询 API 与重启演示；不提前展开后续阶段。
+第 2 周第 4 阶段（Agent 执行与 Run 收尾）已审查通过。其后是查询 API（会话/消息/Run）与完整重启演示；不提前展开后续阶段。

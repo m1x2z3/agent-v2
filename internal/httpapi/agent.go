@@ -288,34 +288,96 @@ func isJSONContentType(raw string) bool {
 //
 // 必须传入本次请求的 Context：工具自身有 2 秒预算，它的 DeadlineExceeded 只代表
 // 工具失败，不代表整请求超时。只有请求 Context 自己到期才映射 504。
-func classifyAgentError(ctx context.Context, err error) (int, string, string) {
-	// 请求级结束优先：客户端取消不写响应，请求预算到期才是整请求 504。
+// agentFailure 是 /agent 与 runs 共享的失败分类结果。
+//
+// Status 为 0 表示客户端已取消：不写响应，只记录日志。
+type agentFailure struct {
+	Status  int
+	Code    string
+	Message string
+	Stage   string
+	Op      string
+}
+
+// classifyAgentFailure 把 Agent 错误映射为稳定的 HTTP 状态、code 与 Stage/Op。
+//
+// 请求级结束优先：客户端取消不写响应，请求预算到期才是整请求 504。
+func classifyAgentFailure(ctx context.Context, err error) agentFailure {
+	failure := agentFailure{
+		Status:  http.StatusBadGateway,
+		Code:    codeAgentFailed,
+		Message: "agent request failed",
+	}
+
+	var stageErr *agent.StageError
+	if errors.As(err, &stageErr) {
+		failure.Stage = string(stageErr.Stage)
+		failure.Op = stageErr.Op
+	}
+
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if errors.Is(ctxErr, context.Canceled) {
-			return 0, codeRequestCanceled, ""
+			return agentFailure{
+				Status: 0,
+				Code:   codeRequestCanceled,
+				Stage:  failure.Stage,
+				Op:     failure.Op,
+			}
 		}
-		return http.StatusGatewayTimeout, codeRequestTimeout, "the request timed out"
+		return agentFailure{
+			Status:  http.StatusGatewayTimeout,
+			Code:    codeRequestTimeout,
+			Message: "the request timed out",
+			Stage:   failure.Stage,
+			Op:      failure.Op,
+		}
 	}
 
 	if errors.Is(err, context.Canceled) {
-		return 0, codeRequestCanceled, ""
+		return agentFailure{
+			Status: 0,
+			Code:   codeRequestCanceled,
+			Stage:  failure.Stage,
+			Op:     failure.Op,
+		}
 	}
 
 	var llmErr *llm.Error
 	if errors.As(err, &llmErr) {
 		switch llmErr.Code {
 		case llm.CodeCanceled:
-			return 0, codeRequestCanceled, ""
+			return agentFailure{
+				Status: 0,
+				Code:   codeRequestCanceled,
+				Stage:  failure.Stage,
+				Op:     failure.Op,
+			}
 		case llm.CodeTimeout:
-			return http.StatusGatewayTimeout, codeRequestTimeout, "the model request timed out"
+			return agentFailure{
+				Status:  http.StatusGatewayTimeout,
+				Code:    codeRequestTimeout,
+				Message: "the model request timed out",
+				Stage:   failure.Stage,
+				Op:      failure.Op,
+			}
 		case llm.CodeRateLimited:
-			return http.StatusTooManyRequests, codeRateLimited, "the model rate limited the request"
+			return agentFailure{
+				Status:  http.StatusTooManyRequests,
+				Code:    codeRateLimited,
+				Message: "the model rate limited the request",
+				Stage:   failure.Stage,
+				Op:      failure.Op,
+			}
 		}
 	}
 
-	// 走到这里请求预算仍然存活：残留的 DeadlineExceeded 只可能来自工具自身预算，
-	// 属于工具失败，不能冒充整请求超时。
-	return http.StatusBadGateway, codeAgentFailed, "agent request failed"
+	return failure
+}
+
+// classifyAgentError 保留原有签名，供 /agent 使用。
+func classifyAgentError(ctx context.Context, err error) (int, string, string) {
+	failure := classifyAgentFailure(ctx, err)
+	return failure.Status, failure.Code, failure.Message
 }
 
 // toToolCalls 把 Agent 的工具轨迹映射成响应 DTO；没有工具时返回空切片而不是 nil，

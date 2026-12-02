@@ -69,6 +69,9 @@ type persistenceStore interface {
 	CreateConversation(context.Context, store.CreateConversationParams) (store.Conversation, error)
 	AppendMessage(context.Context, store.AppendMessageParams) (store.Message, error)
 	StartRun(context.Context, store.StartRunParams) (store.Run, bool, error)
+	FinishRun(context.Context, store.FinishRunParams) (store.Run, error)
+	FailRun(context.Context, store.FailRunParams) (store.Run, error)
+	GetRunResult(context.Context, string, string) (store.RunResult, error)
 }
 
 // HandlerConfig 收敛持续增长的运行参数。

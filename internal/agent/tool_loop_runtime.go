@@ -83,6 +83,9 @@ func (r *ToolLoopRuntime) run(ctx context.Context, state runState) (runState, er
 		if err != nil {
 			return state, &StageError{Stage: StageToolDecision, Op: opModel, Err: err}
 		}
+		if err := addUsage(&state, reply.Usage); err != nil {
+			return state, &StageError{Stage: StageToolDecision, Op: opModel, Err: err}
+		}
 		state.decisionCount++
 
 		decision, err := structuredoutput.DecodeToolDecision(reply.Content)

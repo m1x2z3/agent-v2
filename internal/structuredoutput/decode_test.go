@@ -242,6 +242,7 @@ func TestDecodeFinalAnswer(t *testing.T) {
 		{name: "missing answer", raw: `{}`},
 		{name: "empty answer", raw: `{"answer":""}`},
 		{name: "blank answer", raw: `{"answer":"  "}`},
+		{name: "answer with NUL", raw: `{"answer":"a\u0000b"}`},
 	} {
 		t.Run("invalid/"+tt.name, func(t *testing.T) {
 			_, err := DecodeFinalAnswer(tt.raw)

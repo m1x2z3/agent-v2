@@ -39,6 +39,8 @@ type fakeModel struct {
 	statuses []int
 	// responder 非 nil 时按请求内容决定 (状态码, content)，用于并发场景。
 	responder func(body []byte) (int, string)
+	// withUsage 为 true 时每个响应都带 usage（10/5/15）。
+	withUsage bool
 }
 
 func newFakeModel(t *testing.T, replies ...string) (*fakeModel, *llm.Client) {
@@ -60,18 +62,25 @@ func newFakeModel(t *testing.T, replies ...string) (*fakeModel, *llm.Client) {
 			status = model.statuses[index]
 		}
 		responder := model.responder
+		modelWithUsage := model.withUsage
 		model.mu.Unlock()
 
 		if responder != nil {
 			status, reply = responder(body)
 		}
 
-		payload, err := json.Marshal(map[string]any{
+		response := map[string]any{
 			"model": "test-model",
 			"choices": []map[string]any{
 				{"message": map[string]any{"role": "assistant", "content": reply}},
 			},
-		})
+		}
+		if modelWithUsage {
+			response["usage"] = map[string]any{
+				"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+			}
+		}
+		payload, err := json.Marshal(response)
 		if err != nil {
 			panic(err)
 		}
@@ -1327,5 +1336,37 @@ func TestRequestIDFailureDoesNotWaitForUnreadBody(t *testing.T) {
 	}
 	if payload.Error.Code != codeInternalError {
 		t.Fatalf("error code = %q, want %s", payload.Error.Code, codeInternalError)
+	}
+}
+
+func TestClassifyAgentFailurePreservesStageOnCancel(t *testing.T) {
+	canceled := &agent.StageError{Stage: agent.StageToolDecision, Op: "model", Err: context.Canceled}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// 分支 1：请求 Context 已取消。
+	f := classifyAgentFailure(ctx, canceled)
+	if f.Status != 0 || f.Code != codeRequestCanceled || f.Stage != string(agent.StageToolDecision) || f.Op != "model" {
+		t.Fatalf("ctx-canceled failure = %+v, want canceled with stage/op", f)
+	}
+
+	// 分支 2：Context 存活，错误链包含 context.Canceled。
+	f = classifyAgentFailure(context.Background(), canceled)
+	if f.Status != 0 || f.Code != codeRequestCanceled || f.Stage != string(agent.StageToolDecision) || f.Op != "model" {
+		t.Fatalf("wrapped-canceled failure = %+v, want canceled with stage/op", f)
+	}
+
+	// 分支 3：LLM 返回 canceled。
+	llmCanceled := &agent.StageError{Stage: agent.StageAnalysis, Op: "model", Err: &llm.Error{Code: llm.CodeCanceled}}
+	f = classifyAgentFailure(context.Background(), llmCanceled)
+	if f.Status != 0 || f.Code != codeRequestCanceled || f.Stage != string(agent.StageAnalysis) || f.Op != "model" {
+		t.Fatalf("llm-canceled failure = %+v, want canceled with stage/op", f)
+	}
+
+	// 没有 StageError 的普通取消：Stage/Op 允许为空，不伪造。
+	f = classifyAgentFailure(context.Background(), context.Canceled)
+	if f.Status != 0 || f.Code != codeRequestCanceled || f.Stage != "" || f.Op != "" {
+		t.Fatalf("plain-canceled failure = %+v, want empty stage/op", f)
 	}
 }

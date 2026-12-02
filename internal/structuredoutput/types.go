@@ -30,6 +30,9 @@ func (t TaskAnalysis) validate() error {
 	if strings.TrimSpace(t.Summary) == "" {
 		return fmt.Errorf("%w: summary must not be empty", ErrInvalidSemantics)
 	}
+	if strings.ContainsRune(t.Summary, 0) {
+		return fmt.Errorf("%w: summary must not contain NUL", ErrInvalidSemantics)
+	}
 	return nil
 }
 
@@ -95,6 +98,9 @@ type FinalAnswer struct {
 func (a FinalAnswer) validate() error {
 	if strings.TrimSpace(a.Answer) == "" {
 		return fmt.Errorf("%w: answer must not be empty", ErrInvalidSemantics)
+	}
+	if strings.ContainsRune(a.Answer, 0) {
+		return fmt.Errorf("%w: answer must not contain NUL", ErrInvalidSemantics)
 	}
 	return nil
 }
