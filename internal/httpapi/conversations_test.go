@@ -18,6 +18,15 @@ import (
 
 var conversationTestTime = time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 
+// handlerTestConfig 返回测试用运行参数。
+func handlerTestConfig(agentTimeout time.Duration) HandlerConfig {
+	return HandlerConfig{
+		AgentRequestTimeout: agentTimeout,
+		PersistenceTimeout:  time.Minute,
+		RunModel:            "deepseek-chat",
+	}
+}
+
 // fakeConversationStore 是 HTTP 层用的确定性 Fake，只实现窄接口的两个方法。
 type fakeConversationStore struct {
 	mu sync.Mutex
@@ -32,6 +41,12 @@ type fakeConversationStore struct {
 
 	createResult *store.Conversation
 	appendResult *store.Message
+
+	startCalls  int
+	started     []store.StartRunParams
+	startCtx    context.Context
+	startErr    error
+	startReplay *store.Run
 }
 
 func newFakeConversationStore() *fakeConversationStore {
@@ -80,6 +95,56 @@ func (f *fakeConversationStore) AppendMessage(_ context.Context, params store.Ap
 	}, nil
 }
 
+func (f *fakeConversationStore) StartRun(ctx context.Context, params store.StartRunParams) (store.Run, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.startCalls++
+	f.started = append(f.started, params)
+	f.startCtx = ctx
+
+	if f.startErr != nil {
+		return store.Run{}, false, f.startErr
+	}
+	if f.startReplay != nil {
+		return *f.startReplay, false, nil
+	}
+
+	return store.Run{
+		ID:             params.RunID,
+		ConversationID: params.ConversationID,
+		UserMessageID:  params.UserMessageID,
+		RequestID:      params.RequestID,
+		Status:         store.RunStatusRunning,
+		Model:          params.Model,
+		CreatedAt:      conversationTestTime,
+	}, true, nil
+}
+
+// startCount 返回 StartRun 调用次数。
+func (f *fakeConversationStore) startCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.startCalls
+}
+
+// lastStarted 返回最后一次 StartRun 参数。
+func (f *fakeConversationStore) lastStarted() (store.StartRunParams, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.started) == 0 {
+		return store.StartRunParams{}, false
+	}
+	return f.started[len(f.started)-1], true
+}
+
+// lastStartContext 返回 StartRun 收到的 Context。
+func (f *fakeConversationStore) lastStartContext() context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.startCtx
+}
+
 func (f *fakeConversationStore) counts() (created, appended int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -107,7 +172,7 @@ func (f *fakeConversationStore) lastAppended() (store.AppendMessageParams, bool)
 func newConversationTestHandler(t *testing.T, fake *fakeConversationStore) *Handler {
 	t.Helper()
 
-	handler, err := NewHandler(nil, fake, discardLogger(), time.Minute, time.Minute)
+	handler, err := NewHandler(nil, fake, discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -494,10 +559,10 @@ func TestConversationIDGenerationFailures(t *testing.T) {
 }
 
 func TestNewHandlerRejectsBadConversationDependencies(t *testing.T) {
-	if _, err := NewHandler(nil, nil, discardLogger(), time.Minute, time.Minute); err == nil {
+	if _, err := NewHandler(nil, nil, discardLogger(), handlerTestConfig(time.Minute)); err == nil {
 		t.Fatal("NewHandler(nil store) error = nil, want an error")
 	}
-	if _, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), time.Minute, 0); err == nil {
+	if _, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: 0, RunModel: "deepseek-chat"}); err == nil {
 		t.Fatal("NewHandler(zero persistence timeout) error = nil, want an error")
 	}
 }
@@ -595,7 +660,7 @@ func TestAppendMessageMapsStoreNotFound(t *testing.T) {
 func TestConversationRequestWritesOneEndLog(t *testing.T) {
 	logger, buffer := capturedLogger()
 	fake := newFakeConversationStore()
-	handler, err := NewHandler(nil, fake, logger, time.Minute, time.Minute)
+	handler, err := NewHandler(nil, fake, logger, handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v", err)
 	}
@@ -623,7 +688,7 @@ func TestConversationRequestWritesOneEndLog(t *testing.T) {
 func TestConversationCancelDuringBodyReadWritesNoResponse(t *testing.T) {
 	logger, buffer := capturedLogger()
 	fake := newFakeConversationStore()
-	handler, err := NewHandler(nil, fake, logger, time.Minute, time.Minute)
+	handler, err := NewHandler(nil, fake, logger, handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v", err)
 	}

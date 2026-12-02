@@ -128,27 +128,9 @@ func (s *Store) CreateConversation(ctx context.Context, params CreateConversatio
 // 事务顺序固定：UPDATE 会话（存在性检查 + 行锁 + 更新时间）-> 读取最大序号
 // -> 插入消息。任一步失败整体回滚，不会留下已更新的 updated_at。
 func (s *Store) AppendMessage(ctx context.Context, params AppendMessageParams) (Message, error) {
-	tenantID := strings.TrimSpace(params.TenantID)
-	conversationID := strings.TrimSpace(params.ConversationID)
-	id := strings.TrimSpace(params.ID)
-	content := strings.TrimSpace(params.Content)
-
-	if tenantID == "" || !validText(tenantID) {
-		return Message{}, invalidInput("tenant_id")
-	}
-	if conversationID == "" || !validText(conversationID) {
-		return Message{}, invalidInput("conversation_id")
-	}
-	if id == "" || !validText(id) {
-		return Message{}, invalidInput("id")
-	}
-	switch params.Role {
-	case MessageRoleUser, MessageRoleAssistant:
-	default:
-		return Message{}, invalidInput("role")
-	}
-	if content == "" || !validText(content) {
-		return Message{}, invalidInput("content")
+	params, err := validateAppendMessage(params)
+	if err != nil {
+		return Message{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
@@ -167,9 +149,64 @@ func (s *Store) AppendMessage(ctx context.Context, params AppendMessageParams) (
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(opCtx)) }()
 
+	message, err := appendMessageTx(opCtx, tx, params)
+	if err != nil {
+		return Message{}, err
+	}
+
+	if err := tx.Commit(opCtx); err != nil {
+		return Message{}, storeOpError(opCtx, "append message")
+	}
+	return message, nil
+}
+
+// validateAppendMessage 校验并规范化消息入参。
+func validateAppendMessage(params AppendMessageParams) (AppendMessageParams, error) {
+	params.TenantID = strings.TrimSpace(params.TenantID)
+	params.ConversationID = strings.TrimSpace(params.ConversationID)
+	params.ID = strings.TrimSpace(params.ID)
+	params.Content = strings.TrimSpace(params.Content)
+
+	if params.TenantID == "" || !validText(params.TenantID) {
+		return params, invalidInput("tenant_id")
+	}
+	if params.ConversationID == "" || !validText(params.ConversationID) {
+		return params, invalidInput("conversation_id")
+	}
+	if params.ID == "" || !validText(params.ID) {
+		return params, invalidInput("id")
+	}
+	switch params.Role {
+	case MessageRoleUser, MessageRoleAssistant:
+	default:
+		return params, invalidInput("role")
+	}
+	if params.Content == "" || !validText(params.Content) {
+		return params, invalidInput("content")
+	}
+	return params, nil
+}
+
+// appendMessageTx 在调用方事务里追加一条消息：
+// 更新并锁定会话 -> 分配 sequence -> 插入消息。
+//
+// 只有本包内的公开写方法可以调用，不向 HTTP 暴露事务。
+func appendMessageTx(ctx context.Context, tx pgx.Tx, params AppendMessageParams) (Message, error) {
+	tenantID := strings.TrimSpace(params.TenantID)
+	conversationID := strings.TrimSpace(params.ConversationID)
+	id := strings.TrimSpace(params.ID)
+	content := strings.TrimSpace(params.Content)
+
+	message := Message{
+		ID:             id,
+		ConversationID: conversationID,
+		Role:           params.Role,
+		Content:        content,
+	}
+
 	// 更新父行同时完成存在性检查与会话行锁：并发追加在这里串行。
 	var lockedID string
-	err = tx.QueryRow(opCtx, `
+	err := tx.QueryRow(ctx, `
 		update conversations
 		set updated_at = now()
 		where tenant_id = $1 and id = $2
@@ -180,37 +217,27 @@ func (s *Store) AppendMessage(ctx context.Context, params AppendMessageParams) (
 		return Message{}, ErrConversationNotFound
 	}
 	if err != nil {
-		return Message{}, storeOpError(opCtx, "append message")
+		return Message{}, storeOpError(ctx, "append message")
 	}
 
 	var sequence int64
-	if err := tx.QueryRow(opCtx, `
+	if err := tx.QueryRow(ctx, `
 		select coalesce(max(sequence), 0) + 1
 		from messages
 		where tenant_id = $1 and conversation_id = $2`,
 		tenantID, conversationID,
 	).Scan(&sequence); err != nil {
-		return Message{}, storeOpError(opCtx, "append message")
+		return Message{}, storeOpError(ctx, "append message")
 	}
+	message.Sequence = sequence
 
-	message := Message{
-		ID:             id,
-		ConversationID: conversationID,
-		Sequence:       sequence,
-		Role:           params.Role,
-		Content:        content,
-	}
-	if err := tx.QueryRow(opCtx, `
+	if err := tx.QueryRow(ctx, `
 		insert into messages (tenant_id, conversation_id, id, sequence, role, content)
 		values ($1, $2, $3, $4, $5, $6)
 		returning created_at`,
 		tenantID, conversationID, id, sequence, string(params.Role), content,
 	).Scan(&message.CreatedAt); err != nil {
-		return Message{}, storeOpError(opCtx, "append message")
-	}
-
-	if err := tx.Commit(opCtx); err != nil {
-		return Message{}, storeOpError(opCtx, "append message")
+		return Message{}, storeOpError(ctx, "append message")
 	}
 
 	return message, nil

@@ -61,27 +61,36 @@ type errorDetail struct {
 	Message string `json:"message"`
 }
 
-// conversationStore 是 HTTP 层需要的最小持久化能力。
+// persistenceStore 是 HTTP 层需要的最小持久化能力。
 //
-// 只包含本阶段真实调用的两个方法，不是通用 DB interface；
+// 只包含真实调用的三个方法，不是通用 DB interface；
 // *store.Store 在生产中满足它，HTTP 单测使用确定性 Fake。
-type conversationStore interface {
+type persistenceStore interface {
 	CreateConversation(context.Context, store.CreateConversationParams) (store.Conversation, error)
 	AppendMessage(context.Context, store.AppendMessageParams) (store.Message, error)
+	StartRun(context.Context, store.StartRunParams) (store.Run, bool, error)
+}
+
+// HandlerConfig 收敛持续增长的运行参数。
+type HandlerConfig struct {
+	// AgentRequestTimeout 是 POST /agent 的整请求上限。
+	AgentRequestTimeout time.Duration
+	// PersistenceTimeout 是会话/消息/Run 写接口的整请求上限。
+	PersistenceTimeout time.Duration
+	// RunModel 是创建 Run 时写入数据库的模型名，来自服务端配置。
+	RunModel string
 }
 
 // Handler 是服务的根 Handler。
 type Handler struct {
 	// agent 为 nil 表示模型未配置：只影响 POST /agent，不影响健康检查。
 	agent *agent.Agent
-	// conversations 是会话与消息的持久化入口，构造时保证非 nil。
-	conversations conversationStore
+	// store 是会话/消息/Run 的持久化入口，构造时保证非 nil。
+	store persistenceStore
 	// logger 用于每个请求的结束日志，构造时保证非 nil。
 	logger *slog.Logger
-	// requestTimeout 是单个 Agent 请求的整请求上限，构造时保证大于 0。
-	requestTimeout time.Duration
-	// persistenceTimeout 是会话/消息写接口的整请求上限，构造时保证大于 0。
-	persistenceTimeout time.Duration
+	// config 是请求超时与 Run 模型等运行参数。
+	config HandlerConfig
 
 	// ID 生成函数私有化，仅同包测试替换，用于确定性覆盖随机源失败。
 	newRequestID      func() (string, error)
@@ -97,34 +106,36 @@ type Handler struct {
 // 不隐藏第二个默认值。
 func NewHandler(
 	agentRunner *agent.Agent,
-	conversations conversationStore,
+	persistence persistenceStore,
 	logger *slog.Logger,
-	requestTimeout time.Duration,
-	persistenceTimeout time.Duration,
+	config HandlerConfig,
 ) (*Handler, error) {
-	if conversations == nil {
-		return nil, errors.New("httpapi: conversation store must not be nil")
+	if persistence == nil {
+		return nil, errors.New("httpapi: persistence store must not be nil")
 	}
-	if requestTimeout <= 0 {
-		return nil, errors.New("httpapi: request timeout must be greater than 0")
+	if config.AgentRequestTimeout <= 0 {
+		return nil, errors.New("httpapi: agent request timeout must be greater than 0")
 	}
-	if persistenceTimeout <= 0 {
+	if config.PersistenceTimeout <= 0 {
 		return nil, errors.New("httpapi: persistence timeout must be greater than 0")
+	}
+	config.RunModel = strings.TrimSpace(config.RunModel)
+	if config.RunModel == "" || !validText(config.RunModel) {
+		return nil, errors.New("httpapi: run model must be a non-empty valid text")
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return &Handler{
-		agent:              agentRunner,
-		conversations:      conversations,
-		logger:             logger,
-		requestTimeout:     requestTimeout,
-		persistenceTimeout: persistenceTimeout,
-		newRequestID:       newRequestID,
-		newRunID:           newRunID,
-		newConversationID:  newConversationID,
-		newMessageID:       newMessageID,
+		agent:             agentRunner,
+		store:             persistence,
+		logger:            logger,
+		config:            config,
+		newRequestID:      newRequestID,
+		newRunID:          newRunID,
+		newConversationID: newConversationID,
+		newMessageID:      newMessageID,
 	}, nil
 }
 
@@ -285,10 +296,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveAgent(w, r)
 	case r.URL.Path == conversationsPath:
 		h.serveCreateConversation(w, r)
-	case matchesMessagePath(r.URL.Path):
-		conversationID, _ := messagePathID(r.URL.Path)
-		h.serveCreateMessage(w, r, conversationID)
 	default:
+		if conversationID, resource, ok := conversationSubresourcePath(r.URL.Path); ok {
+			switch resource {
+			case conversationMessagesResource:
+				h.serveCreateMessage(w, r, conversationID)
+			case conversationRunsResource:
+				h.serveCreateRun(w, r, conversationID)
+			}
+			return
+		}
 		closeUnreadBody(w, r)
 		writeJSON(w, http.StatusNotFound, errorResponse{
 			Error: errorDetail{Code: codeNotFound, Message: "route not found"},

@@ -69,7 +69,7 @@ type agentResponse struct {
 // → 模型是否配置 → run ID → 调用 Agent。这样同一个非法请求不会因为是否配置
 // 模型而得到不同结果。
 func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.beginJSONRequest(w, r, requestOptions{timeout: h.requestTimeout, msg: "agent request"})
+	scope, ok := h.beginJSONRequest(w, r, requestOptions{timeout: h.config.AgentRequestTimeout, msg: "agent request"})
 	defer scope.finish()
 	if !ok {
 		return

@@ -25,7 +25,7 @@ type errorPayload struct {
 func doRequest(t *testing.T, method, path string) *httptest.ResponseRecorder {
 	t.Helper()
 
-	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), time.Minute, time.Minute)
+	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -179,7 +179,7 @@ func dialRequest(t *testing.T, server *httptest.Server, request string) (net.Con
 func TestEarlyResponsesDoNotWaitForUnreadBody(t *testing.T) {
 	// 这些路由不读 body，但客户端声明了 body 却只发了一部分。net/http 默认会
 	// 尝试 drain 剩余 body 再复用连接；没有读超时就会把响应一直卡住。
-	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), time.Minute, time.Minute)
+	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -244,7 +244,7 @@ func TestEarlyResponsesDoNotWaitForUnreadBody(t *testing.T) {
 
 func TestHealthKeepsConnectionAliveWithoutBody(t *testing.T) {
 	// 没有 body 的正常请求不应被关闭连接，keep-alive 必须保持。
-	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), time.Minute, time.Minute)
+	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}

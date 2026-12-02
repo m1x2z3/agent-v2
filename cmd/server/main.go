@@ -101,7 +101,11 @@ func run(logger *slog.Logger) error {
 
 	// HTTP 处理链：NewHandler 校验 AGENT_REQUEST_TIMEOUT 必须大于 0；
 	// 该值同时约束请求体读取与 Agent 执行的总预算。
-	handler, err := httpapi.NewHandler(agentRunner, storeDB, logger, cfg.AgentRequestTimeout, cfg.Database.Timeout)
+	handler, err := httpapi.NewHandler(agentRunner, storeDB, logger, httpapi.HandlerConfig{
+		AgentRequestTimeout: cfg.AgentRequestTimeout,
+		PersistenceTimeout:  cfg.Database.Timeout,
+		RunModel:            cfg.LLM.Model,
+	})
 	if err != nil {
 		return err
 	}

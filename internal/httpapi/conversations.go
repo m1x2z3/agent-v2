@@ -58,35 +58,39 @@ type appendMessageResponse struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
-// messagePathID 解析 /conversations/<id>/messages，要求恰好两段且 ID 非空。
-func messagePathID(path string) (string, bool) {
-	prefix := conversationsPath + "/"
-	if !strings.HasPrefix(path, prefix) {
-		return "", false
-	}
-
-	rest := strings.TrimPrefix(path, prefix)
-	if !strings.HasSuffix(rest, messagesSuffix) {
-		return "", false
-	}
-
-	id := strings.TrimSuffix(rest, messagesSuffix)
-	if id == "" || strings.Contains(id, "/") || !validText(id) {
-		return "", false
-	}
-	return id, true
-}
-
 // validText 判断字符串能否作为 PostgreSQL text 保存：
 // 必须是合法 UTF-8，且不能包含 NUL（text 不允许 0x00）。
 func validText(value string) bool {
 	return utf8.ValidString(value) && !strings.ContainsRune(value, 0)
 }
 
-// matchesMessagePath 判断路径是否命中追加消息路由（不区分方法）。
-func matchesMessagePath(path string) bool {
-	_, ok := messagePathID(path)
-	return ok
+// 会话子资源名。只允许这两个固定值，避免把任意路径当成资源。
+const (
+	conversationMessagesResource = "messages"
+	conversationRunsResource     = "runs"
+)
+
+// conversationSubresourcePath 解析 /conversations/<id>/<resource>。
+//
+// 只接受 messages 与 runs；空 ID、额外斜杠、尾斜杠、非法 UTF-8/NUL 的 ID
+// 一律视为未匹配路由（404）。
+func conversationSubresourcePath(path string) (conversationID, resource string, ok bool) {
+	prefix := conversationsPath + "/"
+	if !strings.HasPrefix(path, prefix) {
+		return "", "", false
+	}
+
+	rest := strings.TrimPrefix(path, prefix)
+	id, tail, found := strings.Cut(rest, "/")
+	if !found || id == "" || strings.Contains(tail, "/") || !validText(id) {
+		return "", "", false
+	}
+
+	switch tail {
+	case conversationMessagesResource, conversationRunsResource:
+		return id, tail, true
+	}
+	return "", "", false
 }
 
 // title 解析可选的 title：缺省为空；出现时必须是 string，拒绝 null 与其他类型。
@@ -154,7 +158,7 @@ func invalidType(field string) *requestProblem {
 
 // serveCreateConversation 处理 POST /conversations。
 func (h *Handler) serveCreateConversation(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.beginJSONRequest(w, r, requestOptions{timeout: h.persistenceTimeout, msg: "conversation request"})
+	scope, ok := h.beginJSONRequest(w, r, requestOptions{timeout: h.config.PersistenceTimeout, msg: "conversation request"})
 	defer scope.finish()
 	if !ok {
 		return
@@ -186,7 +190,7 @@ func (h *Handler) serveCreateConversation(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	conversation, err := h.conversations.CreateConversation(ctx, store.CreateConversationParams{
+	conversation, err := h.store.CreateConversation(ctx, store.CreateConversationParams{
 		TenantID: localTenantID,
 		ID:       conversationID,
 		Title:    title,
@@ -209,7 +213,7 @@ func (h *Handler) serveCreateConversation(w http.ResponseWriter, r *http.Request
 //
 // conversationID 由路由层解析并传入：未命中该模式时路由层直接 404。
 func (h *Handler) serveCreateMessage(w http.ResponseWriter, r *http.Request, conversationID string) {
-	scope, ok := h.beginJSONRequest(w, r, requestOptions{timeout: h.persistenceTimeout, msg: "conversation request"})
+	scope, ok := h.beginJSONRequest(w, r, requestOptions{timeout: h.config.PersistenceTimeout, msg: "conversation request"})
 	defer scope.finish()
 	if !ok {
 		return
@@ -241,7 +245,7 @@ func (h *Handler) serveCreateMessage(w http.ResponseWriter, r *http.Request, con
 		return
 	}
 
-	message, err := h.conversations.AppendMessage(ctx, store.AppendMessageParams{
+	message, err := h.store.AppendMessage(ctx, store.AppendMessageParams{
 		TenantID:       localTenantID,
 		ConversationID: conversationID,
 		ID:             messageID,

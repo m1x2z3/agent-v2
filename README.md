@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 2 周第 2 阶段（会话与消息持久化）已实现，待审查。**
+**第 2 周第 3 阶段（Run 创建与幂等）已实现，待审查。**
 
-当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及两个写接口：`POST /conversations`（建会话）与 `POST /conversations/{id}/messages`（追加用户消息）。会话与消息真实写入数据库，同会话的 `sequence` 连续；`agent_runs` 与 `tool_calls` 的写入、Run 幂等和查询 API 属于后续阶段。没有 RAG、流式输出或 GET 查询接口。
+当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 running Run，支持幂等重放）。Run 只创建、不执行：Agent 调用、assistant 消息、工具记录、token 与终态属于第 4 阶段。没有 RAG、流式输出或 GET 查询接口。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -137,6 +137,40 @@ psql agent_v2 -c '\dt'
 - 两个写接口都**不是幂等操作**：客户端重试会创建第二个会话或第二条消息；Run 幂等属于后续阶段。
 - 会话/消息写请求使用 `DATABASE_TIMEOUT`（默认 10s）作为整请求上限，与 `/agent` 的 6m 独立。
 - 目前没有 GET 查询接口；重启后的数据用 SQL 验证，查询 API 属于后续阶段。
+
+### 创建 Run（幂等）
+
+```bash
+curl -i -X POST http://127.0.0.1:8080/conversations/<conversation_id>/runs \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: review-run-1' \
+  --data '{"question":"分析最近的构建失败"}'
+```
+
+首次返回 `201`，同一幂等键重放返回 `200`：
+
+```json
+{
+  "request_id": "req_current",
+  "original_request_id": "req_original",
+  "run_id": "run_original",
+  "conversation_id": "conv_...",
+  "user_message_id": "msg_original",
+  "status": "running",
+  "model": "deepseek-chat",
+  "created": true,
+  "created_at": "..."
+}
+```
+
+规则：
+
+- 一个事务内写入 user 消息与 running Run；任一步失败都不留半条数据。
+- `Idempotency-Key` **必填**：1~128 字节可见 ASCII。同租户同键、同会话、同问题视为重试，返回原 Run（`created=false`），不新增消息、不覆盖原 request ID。
+- 同键但换会话或换问题 → `409 IDEMPOTENCY_CONFLICT`；不同键复用 request ID → 安全失败（500），事务回滚。
+- 同会话并发使用不同键时 `sequence` 连续；同键并发只创建一条。
+- 本阶段创建的 Run 会一直保持 `running`；执行与收尾在第 4 阶段实现，不宣称异步任务或重启自动执行。
+- 新接口使用 `DATABASE_TIMEOUT` 作为整请求上限，不需要 LLM Key，也不调用模型。
 
 真实 PostgreSQL 集成测试（默认跳过，避免普通测试依赖数据库）：
 
@@ -438,4 +472,4 @@ psql agent_v2 -c "select id, title, updated_at from conversations order by creat
 
 ## 下一步
 
-第 2 周第 2 阶段（会话与消息持久化 + 两个写接口）已实现，待审查。其后是 Run 创建与幂等、`/agent` 落库、查询 API 与重启演示；不提前展开后续阶段。
+第 2 周第 3 阶段（Run 创建与幂等）已实现，待审查。其后是 Agent 执行与 Run 收尾（assistant 消息、工具、token）、查询 API 与重启演示；不提前展开后续阶段。
