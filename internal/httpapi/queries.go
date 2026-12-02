@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"agent-v2/internal/store"
@@ -44,44 +43,6 @@ type runsResponse struct {
 	RequestID      string            `json:"request_id"`
 	ConversationID string            `json:"conversation_id"`
 	Runs           []queryRunSummary `json:"runs"`
-}
-
-func queryDetailPath(path, collection string) (string, bool) {
-	id, found := strings.CutPrefix(path, collection+"/")
-	return id, found && id != "" && !strings.Contains(id, "/") && validText(id)
-}
-
-// 查询不读取 body，也不设置连接读 deadline；有声明的 body 在早返回时关闭连接。
-func (h *Handler) beginQueryRequest(w http.ResponseWriter, r *http.Request, msg, allow string) (*requestScope, bool) {
-	scope := &requestScope{
-		handler: h, recorder: &statusRecorder{ResponseWriter: w},
-		state: &requestLog{msg: msg}, start: time.Now(),
-	}
-	scope.recorder.Header().Set("Cache-Control", "no-store")
-	requestID, err := h.newRequestID()
-	if err != nil {
-		closeUnreadBody(scope.recorder, r)
-		scope.state.code = codeInternalError
-		writeError(scope.recorder, http.StatusInternalServerError, "", "", codeInternalError, "could not generate request id")
-		return scope, false
-	}
-	scope.requestID = requestID
-	scope.state.requestID = requestID
-	scope.recorder.Header().Set(requestIDHeader, requestID)
-	if r.Method != http.MethodGet {
-		closeUnreadBody(scope.recorder, r)
-		scope.recorder.Header().Set("Allow", allow)
-		scope.state.code = codeMethodNotAllowed
-		writeError(scope.recorder, http.StatusMethodNotAllowed, requestID, "", codeMethodNotAllowed, "method not allowed")
-		return scope, false
-	}
-	if r.ContentLength != 0 {
-		closeUnreadBody(scope.recorder, r)
-		scope.writeQueryError(store.ErrInvalidInput)
-		return scope, false
-	}
-	scope.ctx, scope.cancel = context.WithTimeout(r.Context(), h.config.PersistenceTimeout)
-	return scope, true
 }
 
 // 仅处理当前两个列表的数字参数；详情调用时不开放任何参数。

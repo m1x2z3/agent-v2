@@ -1,25 +1,12 @@
 package httpapi
 
 import (
-	"bufio"
-	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 )
-
-const wantContentType = "application/json"
-
-// errorPayload 用于断言错误响应的稳定结构。
-type errorPayload struct {
-	Error struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
-}
 
 // serve 直接调用 Handler，不监听真实端口、不访问网络。
 func doRequest(t *testing.T, method, path string) *httptest.ResponseRecorder {
@@ -33,36 +20,6 @@ func doRequest(t *testing.T, method, path string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 	return rec
-}
-
-func requireContentType(t *testing.T, rec *httptest.ResponseRecorder) {
-	t.Helper()
-
-	if got := rec.Header().Get("Content-Type"); got != wantContentType {
-		t.Fatalf("Content-Type = %q, want %q", got, wantContentType)
-	}
-}
-
-func requireErrorCode(t *testing.T, rec *httptest.ResponseRecorder, wantCode string) {
-	t.Helper()
-
-	var payload errorPayload
-	decode(t, rec, &payload)
-
-	if payload.Error.Code != wantCode {
-		t.Fatalf("error code = %q, want %q", payload.Error.Code, wantCode)
-	}
-	if payload.Error.Message == "" {
-		t.Fatal("error message is empty, want a readable message")
-	}
-}
-
-func decode(t *testing.T, rec *httptest.ResponseRecorder, target any) {
-	t.Helper()
-
-	if err := json.Unmarshal(rec.Body.Bytes(), target); err != nil {
-		t.Fatalf("response body is not valid JSON: %v (body = %q)", err, rec.Body.String())
-	}
 }
 
 func TestGetHealthReturnsOK(t *testing.T) {
@@ -160,20 +117,6 @@ func TestAllResponsesAreJSONObjects(t *testing.T) {
 			}
 		})
 	}
-}
-
-// dialRequest 建立一条真实 TCP 连接并发送原始请求文本。
-func dialRequest(t *testing.T, server *httptest.Server, request string) (net.Conn, *bufio.Reader) {
-	t.Helper()
-
-	conn, err := net.Dial("tcp", server.Listener.Addr().String())
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	if _, err := conn.Write([]byte(request)); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	return conn, bufio.NewReader(conn)
 }
 
 func TestEarlyResponsesDoNotWaitForUnreadBody(t *testing.T) {

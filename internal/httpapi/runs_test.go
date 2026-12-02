@@ -25,53 +25,6 @@ func newRunTestHandler(t *testing.T, fake *fakeConversationStore) *Handler {
 	return handler
 }
 
-// newExecutingRunHandler 构造带 Agent 的 handler。
-//
-// 默认回复依次完成「分析 -> 决策 answer -> 最终回答」，每个响应都带 usage。
-func newExecutingRunHandler(t *testing.T, fake *fakeConversationStore, replies ...string) (*Handler, *fakeModel) {
-	t.Helper()
-
-	if len(replies) == 0 {
-		replies = []string{
-			`{"summary":"任务摘要"}`,
-			`{"action":"answer"}`,
-			`{"answer":"最终答案"}`,
-		}
-	}
-	return newExecutingRunHandlerWithConfig(t, fake, handlerTestConfig(time.Minute), replies...)
-}
-
-// newExecutingRunHandlerWithConfig 允许指定运行参数，用于超时/取消用例。
-func newExecutingRunHandlerWithConfig(
-	t *testing.T,
-	fake *fakeConversationStore,
-	config HandlerConfig,
-	replies ...string,
-) (*Handler, *fakeModel) {
-	t.Helper()
-
-	if len(replies) == 0 {
-		replies = []string{
-			`{"summary":"任务摘要"}`,
-			`{"action":"answer"}`,
-			`{"answer":"最终答案"}`,
-		}
-	}
-
-	model, client := newFakeModel(t, replies...)
-	model.withUsage = true
-
-	runner, err := agent.New(context.Background(), client)
-	if err != nil {
-		t.Fatalf("agent.New() error = %v, want nil", err)
-	}
-	handler, err := NewHandler(runner, fake, discardLogger(), config)
-	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
-	}
-	return handler, model
-}
-
 // postRun 发送创建 Run 请求；key 为空时不设置幂等键头。
 func postRun(t *testing.T, handler *Handler, path, key, body string) *httptest.ResponseRecorder {
 	t.Helper()

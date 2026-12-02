@@ -4,36 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"mime"
 	"net/http"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"agent-v2/internal/agent"
 	"agent-v2/internal/llm"
-	"agent-v2/internal/tool"
 )
 
-// /agent 专用的稳定错误码。路由层的 NOT_FOUND / METHOD_NOT_ALLOWED 在 handler.go。
+// /agent 与 Run 执行共用的稳定错误码。
 const (
-	codeUnsupportedMedia   = "UNSUPPORTED_MEDIA_TYPE"
-	codeRequestTooLarge    = "REQUEST_TOO_LARGE"
-	codeInvalidRequest     = "INVALID_REQUEST"
 	codeModelNotConfigured = "MODEL_NOT_CONFIGURED"
-	codeInternalError      = "INTERNAL_ERROR"
-	codeRequestCanceled    = "REQUEST_CANCELED"
-	codeRequestTimeout     = "REQUEST_TIMEOUT"
 	codeRateLimited        = "LLM_RATE_LIMITED"
 	codeAgentFailed        = "AGENT_FAILED"
 )
 
-const (
-	// maxRequestBodyBytes 是 JSON POST 请求体的上限（16 KiB）。
-	maxRequestBodyBytes = 16 << 10
-	// maxQuestionRunes 是 question 去空白后的最大字符数。
-	maxQuestionRunes = 4000
-)
+// maxQuestionRunes 是 question 去空白后的最大字符数。
+const maxQuestionRunes = 4000
 
 // ---------------------------------------------------------------------------
 // 请求与响应 DTO
@@ -137,104 +124,8 @@ func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
-// 结束日志
-// ---------------------------------------------------------------------------
-
-// statusRecorder 记录实际写出的状态码；未写响应时保持 0（客户端取消）。
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (r *statusRecorder) WriteHeader(code int) {
-	if r.status == 0 {
-		r.status = code
-	}
-	r.ResponseWriter.WriteHeader(code)
-}
-
-// requestLog 汇总一个 Agent 请求的结束日志字段。
-type requestLog struct {
-	msg       string
-	requestID string
-	runID     string
-	status    int
-	duration  time.Duration
-	code      string
-	toolCalls int
-	counted   bool
-	err       error
-}
-
-// logRequest 写出唯一的结束日志。
-//
-// 只记录 ID、状态、耗时与安全分类；不记录 Question、Answer、Prompt、
-// 工具参数或工具结果，也不记录原始错误文本。
-func (h *Handler) logRequest(state *requestLog) {
-	attributes := []any{
-		"status", state.status,
-		"duration_ms", state.duration.Milliseconds(),
-	}
-	if state.requestID != "" {
-		attributes = append(attributes, "request_id", state.requestID)
-	}
-	if state.runID != "" {
-		attributes = append(attributes, "run_id", state.runID)
-	}
-	if state.code != "" {
-		attributes = append(attributes, "code", state.code)
-	}
-	if state.counted {
-		attributes = append(attributes, "tool_call_count", state.toolCalls)
-	}
-
-	msg := state.msg
-	if msg == "" {
-		msg = "agent request"
-	}
-	h.logger.Info(msg, append(attributes, safeErrorAttributes(state.err)...)...)
-}
-
-// safeErrorAttributes 从已知错误类型里提取可记录的稳定分类。
-func safeErrorAttributes(err error) []any {
-	if err == nil {
-		return nil
-	}
-
-	var attributes []any
-
-	var stageErr *agent.StageError
-	if errors.As(err, &stageErr) {
-		attributes = append(attributes, "stage", string(stageErr.Stage), "op", stageErr.Op)
-	}
-
-	var llmErr *llm.Error
-	if errors.As(err, &llmErr) {
-		attributes = append(attributes, "llm_code", string(llmErr.Code))
-	}
-
-	switch {
-	case errors.Is(err, tool.ErrUnknownTool):
-		attributes = append(attributes, "tool_error", "unknown_tool")
-	case errors.Is(err, tool.ErrInvalidArguments):
-		attributes = append(attributes, "tool_error", "invalid_arguments")
-	case errors.Is(err, tool.ErrToolFailed):
-		attributes = append(attributes, "tool_error", "execution_failed")
-	}
-
-	return attributes
-}
-
-// ---------------------------------------------------------------------------
 // 请求校验
 // ---------------------------------------------------------------------------
-
-// requestProblem 描述一次请求校验失败。
-type requestProblem struct {
-	status  int
-	code    string
-	message string
-}
 
 // decodeAgentQuestion 有界、严格地解析请求体并校验 Question。
 //
@@ -256,26 +147,6 @@ func decodeAgentQuestion(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 
 	return question, true, nil
-}
-
-// requestDeadlinePassed 判断本请求的总预算是否已经用尽。
-func requestDeadlinePassed(ctx context.Context) bool {
-	deadline, ok := ctx.Deadline()
-	return ok && !time.Now().Before(deadline)
-}
-
-// isJSONContentType 判断 Content-Type 的媒体类型是否为 application/json。
-//
-// 允许 charset 之类的合法媒体类型参数；缺失或无法解析都视为不支持。
-func isJSONContentType(raw string) bool {
-	if raw == "" {
-		return false
-	}
-	mediaType, _, err := mime.ParseMediaType(raw)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(mediaType, "application/json")
 }
 
 // ---------------------------------------------------------------------------

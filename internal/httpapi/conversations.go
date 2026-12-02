@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,9 +20,6 @@ const (
 	// maxTitleRunes 与 maxContentRunes 是业务长度上限，传输层校验。
 	maxTitleRunes   = 200
 	maxContentRunes = 4000
-
-	// messagesSuffix 是追加消息路径的固定后缀。
-	messagesSuffix = "/messages"
 
 	codeConversationNotFound = "CONVERSATION_NOT_FOUND"
 )
@@ -56,41 +52,6 @@ type appendMessageResponse struct {
 	Role           string    `json:"role"`
 	Content        string    `json:"content"`
 	CreatedAt      time.Time `json:"created_at"`
-}
-
-// validText 判断字符串能否作为 PostgreSQL text 保存：
-// 必须是合法 UTF-8，且不能包含 NUL（text 不允许 0x00）。
-func validText(value string) bool {
-	return utf8.ValidString(value) && !strings.ContainsRune(value, 0)
-}
-
-// 会话子资源名。只允许这两个固定值，避免把任意路径当成资源。
-const (
-	conversationMessagesResource = "messages"
-	conversationRunsResource     = "runs"
-)
-
-// conversationSubresourcePath 解析 /conversations/<id>/<resource>。
-//
-// 只接受 messages 与 runs；空 ID、额外斜杠、尾斜杠、非法 UTF-8/NUL 的 ID
-// 一律视为未匹配路由（404）。
-func conversationSubresourcePath(path string) (conversationID, resource string, ok bool) {
-	prefix := conversationsPath + "/"
-	if !strings.HasPrefix(path, prefix) {
-		return "", "", false
-	}
-
-	rest := strings.TrimPrefix(path, prefix)
-	id, tail, found := strings.Cut(rest, "/")
-	if !found || id == "" || strings.Contains(tail, "/") || !validText(id) {
-		return "", "", false
-	}
-
-	switch tail {
-	case conversationMessagesResource, conversationRunsResource:
-		return id, tail, true
-	}
-	return "", "", false
 }
 
 // title 解析可选的 title：缺省为空；出现时必须是 string，拒绝 null 与其他类型。
@@ -140,20 +101,6 @@ func (p appendMessageRequest) content() (string, *requestProblem) {
 		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "content is too long"}
 	}
 	return content, nil
-}
-
-// isJSONNull 判断原始 JSON 值是否为 null。
-func isJSONNull(raw json.RawMessage) bool {
-	return string(bytes.TrimSpace(raw)) == "null"
-}
-
-// invalidType 返回字段类型错误；只暴露字段名。
-func invalidType(field string) *requestProblem {
-	return &requestProblem{
-		status:  http.StatusBadRequest,
-		code:    codeInvalidRequest,
-		message: field + " must be a string",
-	}
 }
 
 // serveCreateConversation 处理 POST /conversations。

@@ -5,25 +5,21 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"agent-v2/internal/agent"
-	"agent-v2/internal/jsonstrict"
 	"agent-v2/internal/store"
 )
 
 // 路由层稳定错误码。客户端按 code 分支处理，message 只用于人阅读。
 //
-// /agent 专用的错误码定义在 agent.go，避免改一个接口的行为要跨文件找常量。
+// 请求处理共用错误码定义在 request.go，业务错误码保留在对应处理文件中。
 const (
 	codeNotFound         = "NOT_FOUND"
 	codeMethodNotAllowed = "METHOD_NOT_ALLOWED"
@@ -34,10 +30,16 @@ const (
 	healthPath        = "/health"
 	agentPath         = "/agent"
 	conversationsPath = "/conversations"
+
+	// messagesSuffix 是追加消息路径的固定后缀。
+	messagesSuffix = "/messages"
 )
 
-// requestIDHeader 是 request ID 的响应头名称，成功与错误响应共用。
-const requestIDHeader = "X-Request-ID"
+// 会话子资源名。只允许这两个固定值，避免把任意路径当成资源。
+const (
+	conversationMessagesResource = "messages"
+	conversationRunsResource     = "runs"
+)
 
 // healthResponse 是 GET /health 的响应体。
 type healthResponse struct {
@@ -46,8 +48,8 @@ type healthResponse struct {
 
 // errorResponse 是统一的错误响应体。
 //
-// request_id / run_id 只在 Agent 请求且已经生成时出现，健康检查与 404/405
-// 保持原有结构。
+// request_id / run_id 仅在对应处理流程已生成或取得时出现；
+// 健康检查与未匹配路由不附带这些字段。
 type errorResponse struct {
 	RequestID string      `json:"request_id,omitempty"`
 	RunID     string      `json:"run_id,omitempty"`
@@ -144,154 +146,6 @@ func NewHandler(
 	}, nil
 }
 
-// readStrictJSONObject 有界、严格地读取并解析一个 JSON object 到 target。
-//
-// 规则与 /agent 一致：16 KiB 上限、合法 UTF-8、单个 JSON object、拒绝重复 key、
-// 大小写变体与未知字段，并要求恰好一个 JSON 值。
-//
-// consumed 表示请求体是否已被完整读取；读取失败时为 false，调用方据此决定
-// 要不要关闭未消费 body 的连接。
-func readStrictJSONObject(ctx context.Context, w http.ResponseWriter, r *http.Request, target any) (consumed bool, problem *requestProblem) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			// 连接读超时会让 net/http 取消请求 Context，所以「已取消」不能直接
-			// 当成客户端断开：先看本请求自己的 deadline 是否已经过去。
-			if errors.Is(ctxErr, context.DeadlineExceeded) || requestDeadlinePassed(ctx) {
-				return false, &requestProblem{status: http.StatusGatewayTimeout, code: codeRequestTimeout, message: "the request timed out"}
-			}
-			return false, &requestProblem{status: 0, code: codeRequestCanceled}
-		}
-
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			return false, &requestProblem{status: http.StatusRequestEntityTooLarge, code: codeRequestTooLarge, message: "request body is too large"}
-		}
-		return false, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "could not read request body"}
-	}
-
-	if !utf8.Valid(body) {
-		return true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must be valid UTF-8"}
-	}
-
-	trimmed := strings.TrimSpace(string(body))
-	if trimmed == "" || trimmed[0] != '{' {
-		return true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must be a JSON object"}
-	}
-
-	// 重复 key 与大小写变体字段都不能进入业务：前者靠递归检查，后者靠精确字段名。
-	if err := jsonstrict.Check(body); err != nil {
-		return true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body is not valid JSON"}
-	}
-
-	if err := jsonstrict.CheckExactFields(body, target); err != nil {
-		return true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body has an unknown field"}
-	}
-
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body is not valid JSON"}
-	}
-	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
-		return true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must contain exactly one JSON value"}
-	}
-
-	return true, nil
-}
-
-// requestOptions 是一次 JSON POST 请求的公共参数。
-type requestOptions struct {
-	// timeout 是本请求的总预算；不同路由使用不同的上限。
-	timeout time.Duration
-	// msg 是结束日志的 msg 字段。
-	msg string
-}
-
-// requestScope 持有一次请求的 recorder、日志状态、request ID 与请求 Context。
-//
-// 由 beginJSONRequest 或 beginQueryRequest 创建，调用方必须 defer scope.finish()：
-// 无论成功、失败还是提前返回，都只写一条结束日志。
-type requestScope struct {
-	handler   *Handler
-	recorder  *statusRecorder
-	state     *requestLog
-	requestID string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	start     time.Time
-}
-
-// beginJSONRequest 完成三个 JSON POST 路由共用的前置流程：
-//
-//  1. 包装 ResponseWriter 并准备结束日志状态；
-//  2. 生成 request ID（失败直接 500）；
-//  3. 校验方法（405 + Allow）与 Content-Type（415）；
-//  4. 建立请求 deadline，并给真实连接设置读 deadline。
-//
-// ok=false 表示已经写出响应，调用方返回即可；finish 仍需执行以产生结束日志。
-func (h *Handler) beginJSONRequest(w http.ResponseWriter, r *http.Request, opts requestOptions) (*requestScope, bool) {
-	recorder := &statusRecorder{ResponseWriter: w}
-	scope := &requestScope{
-		handler:  h,
-		recorder: recorder,
-		state:    &requestLog{msg: opts.msg},
-		start:    time.Now(),
-	}
-
-	requestID, err := h.newRequestID()
-	if err != nil {
-		// 该分支发生在方法/Content-Type 校验与读 deadline 之前：如果请求声明了
-		// body 但还没读，net/http 的自动 drain 会让这个 500 迟迟发不出去。
-		closeUnreadBody(recorder, r)
-		scope.state.code = codeInternalError
-		writeError(recorder, http.StatusInternalServerError, "", "", codeInternalError, "could not generate request id")
-		return scope, false
-	}
-	scope.requestID = requestID
-	scope.state.requestID = requestID
-	recorder.Header().Set(requestIDHeader, requestID)
-
-	if r.Method != http.MethodPost {
-		recorder.Header().Set("Allow", http.MethodPost)
-		closeUnreadBody(recorder, r)
-		scope.state.code = codeMethodNotAllowed
-		writeError(recorder, http.StatusMethodNotAllowed, requestID, "", codeMethodNotAllowed, "method not allowed")
-		return scope, false
-	}
-
-	if !isJSONContentType(r.Header.Get("Content-Type")) {
-		closeUnreadBody(recorder, r)
-		scope.state.code = codeUnsupportedMedia
-		writeError(recorder, http.StatusUnsupportedMediaType, requestID, "", codeUnsupportedMedia, "content type must be application/json")
-		return scope, false
-	}
-
-	deadline := time.Now().Add(opts.timeout)
-	scope.ctx, scope.cancel = context.WithDeadline(r.Context(), deadline)
-
-	// 派生 Context 不会中断已经阻塞的网络 Read，必须同时给连接设置读超时，
-	// 否则 body 读取可以无限期拖住这个请求，整请求预算形同虚设。
-	// Recorder 等不支持设置 deadline 的写入方会返回错误，此时只影响单元测试。
-	//
-	// 这里刻意不在请求结束时清零：如果 body 没读完（读超时/取消），服务端在写响应
-	// 前会尝试 drain 剩余 body，清零会让它重新无限等待，客户端永远收不到 504。
-	// 保留下来的 deadline 最多只影响同一连接上后续请求的空闲时长（超时后关闭连接）。
-	_ = http.NewResponseController(recorder.ResponseWriter).SetReadDeadline(deadline)
-
-	return scope, true
-}
-
-// finish 释放请求 Context 并写出唯一的结束日志。
-func (s *requestScope) finish() {
-	if s.cancel != nil {
-		s.cancel()
-	}
-	s.state.status = s.recorder.status
-	s.state.duration = time.Since(s.start)
-	s.handler.logRequest(s.state)
-}
-
 // ServeHTTP 按精确路径分发请求。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
@@ -355,20 +209,8 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.WriteHeader(status)
 
 	// 响应头已经写出，这里的编码错误只可能是数据本身不可序列化，
-	// 本阶段的响应体都由本文件定义，不存在该情况。
+	// 当前响应体都由本包定义，不存在该情况。
 	_ = json.NewEncoder(w).Encode(payload)
-}
-
-// closeUnreadBody 在请求声明了 body、但本路由不消费它时声明连接即将关闭。
-//
-// net/http 在 handler 返回后会尝试 drain 最多 256 KiB 的剩余 body 以便复用连接；
-// 这些路径没有读超时，慢速客户端会让已经生成的响应迟迟发不出去。显式
-// Connection: close 会让服务端跳过 drain，直接发送响应并关闭连接。
-// 没有 body 的请求（ContentLength == 0）不受影响，keep-alive 保持原样。
-func closeUnreadBody(w http.ResponseWriter, r *http.Request) {
-	if r.ContentLength != 0 {
-		w.Header().Set("Connection", "close")
-	}
 }
 
 // writeError 写出统一错误结构；requestID / runID 为空时不输出对应字段。
@@ -382,4 +224,33 @@ func writeError(w http.ResponseWriter, status int, requestID, runID, code, messa
 		RunID:     runID,
 		Error:     errorDetail{Code: code, Message: message},
 	})
+}
+
+// conversationSubresourcePath 解析 /conversations/<id>/<resource>。
+//
+// 只接受 messages 与 runs；空 ID、额外斜杠、尾斜杠、非法 UTF-8/NUL 的 ID
+// 一律视为未匹配路由（404）。
+func conversationSubresourcePath(path string) (conversationID, resource string, ok bool) {
+	prefix := conversationsPath + "/"
+	if !strings.HasPrefix(path, prefix) {
+		return "", "", false
+	}
+
+	rest := strings.TrimPrefix(path, prefix)
+	id, tail, found := strings.Cut(rest, "/")
+	if !found || id == "" || strings.Contains(tail, "/") || !validText(id) {
+		return "", "", false
+	}
+
+	switch tail {
+	case conversationMessagesResource, conversationRunsResource:
+		return id, tail, true
+	}
+	return "", "", false
+}
+
+// queryDetailPath 解析集合下的单个详情路径，拒绝空 ID 与多余路径段。
+func queryDetailPath(path, collection string) (string, bool) {
+	id, found := strings.CutPrefix(path, collection+"/")
+	return id, found && id != "" && !strings.Contains(id, "/") && validText(id)
 }

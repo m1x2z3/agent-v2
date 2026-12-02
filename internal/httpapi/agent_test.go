@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,97 +22,10 @@ import (
 	"agent-v2/internal/llm"
 )
 
-const testAPIKey = "sk-httpapi-test-key"
-
 var (
 	requestIDPattern = regexp.MustCompile(`^req_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	runIDPattern     = regexp.MustCompile(`^run_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 )
-
-// fakeModel 是按顺序或按内容返回的假 OpenAI 兼容上游。
-type fakeModel struct {
-	mu      sync.Mutex
-	calls   int
-	replies []string
-	// statuses 非空时按调用序号覆盖状态码（用于 429/500 这类错误响应）。
-	statuses []int
-	// responder 非 nil 时按请求内容决定 (状态码, content)，用于并发场景。
-	responder func(body []byte) (int, string)
-	// withUsage 为 true 时每个响应都带 usage（10/5/15）。
-	withUsage bool
-}
-
-func newFakeModel(t *testing.T, replies ...string) (*fakeModel, *llm.Client) {
-	t.Helper()
-
-	model := &fakeModel{replies: replies}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-
-		model.mu.Lock()
-		index := model.calls
-		model.calls++
-		status := http.StatusOK
-		reply := `{"error":"unexpected extra call"}`
-		if index < len(model.replies) {
-			reply = model.replies[index]
-		}
-		if index < len(model.statuses) {
-			status = model.statuses[index]
-		}
-		responder := model.responder
-		modelWithUsage := model.withUsage
-		model.mu.Unlock()
-
-		if responder != nil {
-			status, reply = responder(body)
-		}
-
-		response := map[string]any{
-			"model": "test-model",
-			"choices": []map[string]any{
-				{"message": map[string]any{"role": "assistant", "content": reply}},
-			},
-		}
-		if modelWithUsage {
-			response["usage"] = map[string]any{
-				"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
-			}
-		}
-		payload, err := json.Marshal(response)
-		if err != nil {
-			panic(err)
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		if status != http.StatusOK {
-			w.WriteHeader(status)
-			_, _ = w.Write([]byte(`{"error":"upstream failure"}`))
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(payload)
-	}))
-	t.Cleanup(server.Close)
-
-	client, err := llm.NewClient(llm.Config{
-		BaseURL: server.URL + "/v1",
-		APIKey:  testAPIKey,
-		Model:   "test-model",
-		Timeout: 30 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("llm.NewClient() error = %v, want nil", err)
-	}
-
-	return model, client
-}
-
-func (f *fakeModel) callCount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.calls
-}
 
 // newTestHandler 构造一个使用真实 Agent + 假上游的 Handler。
 func newTestHandler(t *testing.T, replies ...string) (*Handler, *fakeModel) {
@@ -431,48 +343,6 @@ func newTestHandlerWithLogger(t *testing.T, logger *slog.Logger, replies ...stri
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
 	return handler, model
-}
-
-// lockedBuffer 是并发安全的日志缓冲区：取消用例会在 handler 仍写日志时轮询。
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// capturedLogger 返回一个把 JSON 日志写进缓冲区的 logger。
-func capturedLogger() (*slog.Logger, *lockedBuffer) {
-	buffer := &lockedBuffer{}
-	return slog.New(slog.NewJSONHandler(buffer, &slog.HandlerOptions{Level: slog.LevelInfo})), buffer
-}
-
-// logLines 把缓冲区解析成逐条 JSON 日志。
-func logLines(t *testing.T, buffer *lockedBuffer) []map[string]any {
-	t.Helper()
-
-	var lines []map[string]any
-	for _, raw := range strings.Split(strings.TrimSpace(buffer.String()), "\n") {
-		if raw == "" {
-			continue
-		}
-		var entry map[string]any
-		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-			t.Fatalf("log line is not valid JSON: %v (%s)", err, raw)
-		}
-		lines = append(lines, entry)
-	}
-	return lines
 }
 
 func TestAgentErrorMapping(t *testing.T) {
@@ -1042,12 +912,6 @@ func TestAgentUpstream408IsTimeout(t *testing.T) {
 	if len(lines) != 1 || lines[0]["llm_code"] != string(llm.CodeTimeout) {
 		t.Fatalf("log = %v, want llm_code=%s", lines, llm.CodeTimeout)
 	}
-}
-
-// discardLogger 让测试不把 INFO 日志写进 go test 输出；
-// 需要断言日志内容的用例仍显式传 capturedLogger()。
-func discardLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
 func TestAgentIgnoresClientRequestID(t *testing.T) {
