@@ -742,7 +742,6 @@ func TestRunRouteMatching(t *testing.T) {
 		"/conversations//runs",
 		"/conversations/conv_1/runs/",
 		"/conversations/conv_1/runs/extra",
-		"/conversations/conv_1",
 		"/conversations/conv_1/runs2",
 		"/conversations/%00/runs",
 		"/conversations/%FF/runs",
@@ -769,14 +768,14 @@ func TestRunRouteMatching(t *testing.T) {
 	}
 
 	// 错误方法：405 + Allow。
-	req := httptest.NewRequest(http.MethodGet, "/conversations/conv_1/runs", nil)
+	req := httptest.NewRequest(http.MethodDelete, "/conversations/conv_1/runs", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want 405", rec.Code)
 	}
-	if rec.Header().Get("Allow") != http.MethodPost {
-		t.Fatalf("Allow = %q, want POST", rec.Header().Get("Allow"))
+	if rec.Header().Get("Allow") != "GET, POST" {
+		t.Fatalf("Allow = %q, want GET, POST", rec.Header().Get("Allow"))
 	}
 
 	if fake.startCount() != 0 {

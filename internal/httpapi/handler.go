@@ -1,8 +1,7 @@
 // Package httpapi 提供本服务的 HTTP 入口。
 //
-// 当前有三个路由：GET /health 只表示进程可以响应；POST /agent 同步执行一次
-// Agent 请求；POST /conversations 与 POST /conversations/{id}/messages
-// 负责会话与用户消息的持久化写入。
+// GET /health 表示进程可以响应；POST /agent 执行临时请求；
+// conversations 与 runs 路由负责持久化写入及只读查询。
 package httpapi
 
 import (
@@ -63,7 +62,7 @@ type errorDetail struct {
 
 // persistenceStore 是 HTTP 层需要的最小持久化能力。
 //
-// 只包含真实调用的三个方法，不是通用 DB interface；
+// 只包含当前路由真实调用的方法，不是通用 DB interface；
 // *store.Store 在生产中满足它，HTTP 单测使用确定性 Fake。
 type persistenceStore interface {
 	CreateConversation(context.Context, store.CreateConversationParams) (store.Conversation, error)
@@ -72,13 +71,16 @@ type persistenceStore interface {
 	FinishRun(context.Context, store.FinishRunParams) (store.Run, error)
 	FailRun(context.Context, store.FailRunParams) (store.Run, error)
 	GetRunResult(context.Context, string, string) (store.RunResult, error)
+	GetConversation(context.Context, string, string) (store.Conversation, error)
+	ListMessages(context.Context, store.ListMessagesParams) (store.MessagePage, error)
+	ListRuns(context.Context, store.ListRunsParams) ([]store.RunSummary, error)
 }
 
 // HandlerConfig 收敛持续增长的运行参数。
 type HandlerConfig struct {
 	// AgentRequestTimeout 是 POST /agent 的整请求上限。
 	AgentRequestTimeout time.Duration
-	// PersistenceTimeout 是会话/消息/Run 写接口的整请求上限。
+	// PersistenceTimeout 是会话/消息/Run 读写接口的整请求上限。
 	PersistenceTimeout time.Duration
 	// RunModel 是创建 Run 时写入数据库的模型名，来自服务端配置。
 	RunModel string
@@ -86,7 +88,7 @@ type HandlerConfig struct {
 
 // Handler 是服务的根 Handler。
 type Handler struct {
-	// agent 为 nil 表示模型未配置：只影响 POST /agent，不影响健康检查。
+	// agent 为 nil 表示模型未配置：影响执行请求，不影响健康检查和查询。
 	agent *agent.Agent
 	// store 是会话/消息/Run 的持久化入口，构造时保证非 nil。
 	store persistenceStore
@@ -208,7 +210,7 @@ type requestOptions struct {
 
 // requestScope 持有一次请求的 recorder、日志状态、request ID 与请求 Context。
 //
-// 由 beginJSONRequest 创建，调用方必须 defer scope.finish()：
+// 由 beginJSONRequest 或 beginQueryRequest 创建，调用方必须 defer scope.finish()：
 // 无论成功、失败还是提前返回，都只写一条结束日志。
 type requestScope struct {
 	handler   *Handler
@@ -303,10 +305,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if conversationID, resource, ok := conversationSubresourcePath(r.URL.Path); ok {
 			switch resource {
 			case conversationMessagesResource:
-				h.serveCreateMessage(w, r, conversationID)
+				if r.Method == http.MethodPost {
+					h.serveCreateMessage(w, r, conversationID)
+				} else {
+					h.serveQueryMessages(w, r, conversationID)
+				}
 			case conversationRunsResource:
-				h.serveCreateRun(w, r, conversationID)
+				if r.Method == http.MethodPost {
+					h.serveCreateRun(w, r, conversationID)
+				} else {
+					h.serveQueryRuns(w, r, conversationID)
+				}
 			}
+			return
+		}
+		if id, ok := queryDetailPath(r.URL.Path, conversationsPath); ok {
+			h.serveQueryConversation(w, r, id)
+			return
+		}
+		if id, ok := queryDetailPath(r.URL.Path, "/runs"); ok {
+			h.serveQueryRun(w, r, id)
 			return
 		}
 		closeUnreadBody(w, r)

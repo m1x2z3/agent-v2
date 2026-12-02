@@ -27,7 +27,7 @@ func handlerTestConfig(agentTimeout time.Duration) HandlerConfig {
 	}
 }
 
-// fakeConversationStore 是 HTTP 层用的确定性 Fake，只实现窄接口的两个方法。
+// fakeConversationStore 是 HTTP 层用的线程安全确定性 Fake。
 type fakeConversationStore struct {
 	mu sync.Mutex
 
@@ -60,6 +60,21 @@ type fakeConversationStore struct {
 	getResultCalls int
 	getResultErr   error
 	getResult      store.RunResult
+
+	queryCalls         []fakeQueryCall
+	queryErr           error
+	conversationResult store.Conversation
+	messagePage        store.MessagePage
+	runsResult         []store.RunSummary
+}
+
+type fakeQueryCall struct {
+	method string
+	tenant string
+	id     string
+	limit  int
+	after  int64
+	ctx    context.Context
 }
 
 func newFakeConversationStore() *fakeConversationStore {
@@ -211,15 +226,48 @@ func (f *fakeConversationStore) FailRun(ctx context.Context, params store.FailRu
 	}, nil
 }
 
-func (f *fakeConversationStore) GetRunResult(_ context.Context, _, _ string) (store.RunResult, error) {
+func (f *fakeConversationStore) GetRunResult(ctx context.Context, tenant, id string) (store.RunResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.getResultCalls++
+	f.queryCalls = append(f.queryCalls, fakeQueryCall{method: "run", tenant: tenant, id: id, ctx: ctx})
 	if f.getResultErr != nil {
 		return store.RunResult{}, f.getResultErr
 	}
 	return f.getResult, nil
+}
+
+func (f *fakeConversationStore) GetConversation(ctx context.Context, tenant, id string) (store.Conversation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queryCalls = append(f.queryCalls, fakeQueryCall{method: "conversation", tenant: tenant, id: id, ctx: ctx})
+	return f.conversationResult, f.queryErr
+}
+
+func (f *fakeConversationStore) ListMessages(ctx context.Context, params store.ListMessagesParams) (store.MessagePage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queryCalls = append(f.queryCalls, fakeQueryCall{
+		method: "messages", tenant: params.TenantID, id: params.ConversationID,
+		limit: params.Limit, after: params.AfterSequence, ctx: ctx,
+	})
+	return f.messagePage, f.queryErr
+}
+
+func (f *fakeConversationStore) ListRuns(ctx context.Context, params store.ListRunsParams) ([]store.RunSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queryCalls = append(f.queryCalls, fakeQueryCall{
+		method: "runs", tenant: params.TenantID, id: params.ConversationID, limit: params.Limit, ctx: ctx,
+	})
+	return f.runsResult, f.queryErr
+}
+
+func (f *fakeConversationStore) queries() []fakeQueryCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeQueryCall(nil), f.queryCalls...)
 }
 
 func (f *fakeConversationStore) finishCount() int {
@@ -435,14 +483,18 @@ func TestConversationRoutesRejectBadMethodAndMediaType(t *testing.T) {
 
 	// 资源路径上的错误方法：405 + Allow。
 	for _, path := range []string{conversationsPath, "/conversations/conv_1/messages"} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req := httptest.NewRequest(http.MethodDelete, path, nil)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("%s: status = %d, want 405", path, rec.Code)
 		}
-		if got := rec.Header().Get("Allow"); got != http.MethodPost {
-			t.Fatalf("%s: Allow = %q, want POST", path, got)
+		wantAllow := "POST"
+		if path != conversationsPath {
+			wantAllow = "GET, POST"
+		}
+		if got := rec.Header().Get("Allow"); got != wantAllow {
+			t.Fatalf("%s: Allow = %q, want %q", path, got, wantAllow)
 		}
 	}
 
@@ -460,7 +512,6 @@ func TestConversationRoutesRejectBadMethodAndMediaType(t *testing.T) {
 	// 未命中的路径：404，且不带 request ID。
 	unmatched := []string{
 		"/conversations/",
-		"/conversations/conv_1",
 		"/conversations/conv_1/messages/",
 		"/conversations//messages",
 		"/conversations/conv_1/messages/extra",
