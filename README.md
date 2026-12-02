@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 2 周第 1 阶段（PostgreSQL 接入与核心表迁移）已实现，待审查。**
+**第 2 周第 2 阶段（会话与消息持久化）已实现，待审查。**
 
-当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查与同步 `POST /agent`；`cmd/llm-smoke` 验证单次模型调用，`cmd/agent-smoke` 跑一次「分析 + 决策 + 回答」的结构化链路。数据库里已有 `conversations`、`messages`、`agent_runs`、`tool_calls` 四组核心表，但尚未有 Repository 与业务写入：会话 API、Run 落库和查询属于第 2 周后续阶段。没有 RAG、流式输出或会话持久化接口。
+当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及两个写接口：`POST /conversations`（建会话）与 `POST /conversations/{id}/messages`（追加用户消息）。会话与消息真实写入数据库，同会话的 `sequence` 连续；`agent_runs` 与 `tool_calls` 的写入、Run 幂等和查询 API 属于后续阶段。没有 RAG、流式输出或 GET 查询接口。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -125,6 +125,19 @@ psql agent_v2 -c 'select version, name, length(checksum) from schema_migrations;
 psql agent_v2 -c '\dt'
 ```
 
+### 会话与消息写入
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /conversations` | 建会话；`title` 可选（≤200 runes），返回 `conv_` ID |
+| `POST /conversations/{id}/messages` | 追加一条 `role=user` 消息；`content` 必填（≤4000 runes），序号由服务端分配 |
+
+- 租户固定为 `local`（第 4 周接入真实身份后替换），客户端不能指定 `tenant_id`、ID、`sequence` 或 `role`。
+- 追加消息在一个事务里完成：锁会话行 → 分配 `sequence` → 插入消息 → 更新 `updated_at`；并发追加不会重号。
+- 两个写接口都**不是幂等操作**：客户端重试会创建第二个会话或第二条消息；Run 幂等属于后续阶段。
+- 会话/消息写请求使用 `DATABASE_TIMEOUT`（默认 10s）作为整请求上限，与 `/agent` 的 6m 独立。
+- 目前没有 GET 查询接口；重启后的数据用 SQL 验证，查询 API 属于后续阶段。
+
 真实 PostgreSQL 集成测试（默认跳过，避免普通测试依赖数据库）：
 
 ```bash
@@ -150,6 +163,22 @@ DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
 | 未注册路径（含 `/agent/`、`/health/`） | `404` | `{"error":{"code":"NOT_FOUND","message":"route not found"}}` |
 
 所有响应都是 `Content-Type: application/json`。错误体只包含稳定的 `code` 和可读的 `message`，不暴露内部堆栈。
+
+### POST /conversations 与 POST /conversations/{id}/messages
+
+```bash
+curl -i -X POST http://127.0.0.1:8080/conversations \
+  -H 'Content-Type: application/json' \
+  --data '{"title":"项目排查"}'
+# 201 {"request_id":"req_...","id":"conv_...","title":"项目排查","created_at":"...","updated_at":"..."}
+
+curl -i -X POST http://127.0.0.1:8080/conversations/<conversation_id>/messages \
+  -H 'Content-Type: application/json' \
+  --data '{"content":"帮我排查最近的构建失败"}'
+# 201 {"request_id":"req_...","id":"msg_...","conversation_id":"conv_...","sequence":1,"role":"user","content":"...","created_at":"..."}
+```
+
+错误码：405 `METHOD_NOT_ALLOWED`、415 `UNSUPPORTED_MEDIA_TYPE`、413 `REQUEST_TOO_LARGE`、400 `INVALID_REQUEST`、404 `CONVERSATION_NOT_FOUND`、504 `REQUEST_TIMEOUT`、500 `INTERNAL_ERROR`。客户端取消不写响应，结束日志 `status=0`。
 
 ### POST /agent
 
@@ -374,6 +403,13 @@ $GO test ./internal/agent -run TestAgent -v
 # 需要真实 PostgreSQL；未设置 DATABASE_TEST_URL 时这组用例会 SKIP
 DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
   $GO test -race -count=1 ./internal/store
+
+真实服务冒烟（启动后）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/conversations \
+  -H 'Content-Type: application/json' -d '{"title":"冒烟"}'
+psql agent_v2 -c "select id, title, updated_at from conversations order by created_at desc limit 1;"
 ```
 
 ## 推进顺序
@@ -402,4 +438,4 @@ DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
 
 ## 下一步
 
-第 2 周第 1 阶段（数据库接入 + 四张核心表 + 启动时迁移）已实现，待审查。其后是 Repository 与事务、会话/消息 API、`/agent` 落库与幂等、Run 查询与重启演示；不提前展开后续阶段。
+第 2 周第 2 阶段（会话与消息持久化 + 两个写接口）已实现，待审查。其后是 Run 创建与幂等、`/agent` 落库、查询 API 与重启演示；不提前展开后续阶段。

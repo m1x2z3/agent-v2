@@ -17,7 +17,7 @@ import (
 type Config struct {
 	// DSN 是 PostgreSQL 连接串，去空白后不能为空。
 	DSN string
-	// Timeout 是单次 Open / Migrate 操作的上限，必须大于 0。
+	// Timeout 是单次 Open / Migrate / Store 写操作的上限，必须大于 0。
 	Timeout time.Duration
 	// MaxConns 是连接池最大连接数，必须大于 0。
 	MaxConns int32

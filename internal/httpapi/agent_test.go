@@ -116,7 +116,7 @@ func newTestHandler(t *testing.T, replies ...string) (*Handler, *fakeModel) {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
 
-	handler, err := NewHandler(runner, discardLogger(), time.Minute)
+	handler, err := NewHandler(runner, newFakeConversationStore(), discardLogger(), time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -278,7 +278,7 @@ func TestAgentRejectsWrongContentType(t *testing.T) {
 func TestAgentRejectsOversizedBody(t *testing.T) {
 	handler, model := newTestHandler(t)
 
-	body := `{"question":"` + strings.Repeat("a", maxAgentBodyBytes) + `"}`
+	body := `{"question":"` + strings.Repeat("a", maxRequestBodyBytes) + `"}`
 	rec := postAgent(t, handler, "application/json", body)
 
 	if rec.Code != http.StatusRequestEntityTooLarge {
@@ -363,7 +363,7 @@ func TestAgentAcceptsBoundaryQuestionLength(t *testing.T) {
 }
 
 func TestAgentReturns503WhenModelNotConfigured(t *testing.T) {
-	handler, err := NewHandler(nil, discardLogger(), time.Minute)
+	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -390,14 +390,14 @@ func TestAgentReturns503WhenModelNotConfigured(t *testing.T) {
 
 func TestNewHandlerRejectsNonPositiveTimeout(t *testing.T) {
 	for _, timeout := range []time.Duration{0, -time.Second} {
-		if _, err := NewHandler(nil, nil, timeout); err == nil {
+		if _, err := NewHandler(nil, newFakeConversationStore(), nil, timeout, time.Minute); err == nil {
 			t.Fatalf("NewHandler(timeout=%v) error = nil, want an error", timeout)
 		}
 	}
 }
 
 func TestNewHandlerUsesDefaultLoggerWhenNil(t *testing.T) {
-	handler, err := NewHandler(nil, nil, time.Minute)
+	handler, err := NewHandler(nil, newFakeConversationStore(), nil, time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -416,7 +416,7 @@ func newTestHandlerWithLogger(t *testing.T, logger *slog.Logger, replies ...stri
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
 
-	handler, err := NewHandler(runner, logger, time.Minute)
+	handler, err := NewHandler(runner, newFakeConversationStore(), logger, time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -516,7 +516,7 @@ func TestAgentErrorMapping(t *testing.T) {
 			if err != nil {
 				t.Fatalf("agent.New() error = %v, want nil", err)
 			}
-			handler, err := NewHandler(runner, discardLogger(), time.Minute)
+			handler, err := NewHandler(runner, newFakeConversationStore(), discardLogger(), time.Minute, time.Minute)
 			if err != nil {
 				t.Fatalf("NewHandler() error = %v, want nil", err)
 			}
@@ -596,7 +596,7 @@ func TestAgentRequestTimeout(t *testing.T) {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
 
-	handler, err := NewHandler(runner, discardLogger(), 50*time.Millisecond)
+	handler, err := NewHandler(runner, newFakeConversationStore(), discardLogger(), 50*time.Millisecond, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -658,7 +658,7 @@ func TestAgentClientCancellation(t *testing.T) {
 	}
 
 	logger, buffer := capturedLogger()
-	handler, err := NewHandler(runner, logger, time.Minute)
+	handler, err := NewHandler(runner, newFakeConversationStore(), logger, time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -709,7 +709,7 @@ func TestAgentClientCancellation(t *testing.T) {
 func TestAgentIDGenerationFailure(t *testing.T) {
 	t.Run("request id failure", func(t *testing.T) {
 		logger, buffer := capturedLogger()
-		handler, err := NewHandler(nil, logger, time.Minute)
+		handler, err := NewHandler(nil, newFakeConversationStore(), logger, time.Minute, time.Minute)
 		if err != nil {
 			t.Fatalf("NewHandler() error = %v, want nil", err)
 		}
@@ -817,7 +817,7 @@ func TestAgentWritesSingleEndLog(t *testing.T) {
 		if err != nil {
 			t.Fatalf("agent.New() error = %v, want nil", err)
 		}
-		handler, err := NewHandler(runner, logger, time.Minute)
+		handler, err := NewHandler(runner, newFakeConversationStore(), logger, time.Minute, time.Minute)
 		if err != nil {
 			t.Fatalf("NewHandler() error = %v, want nil", err)
 		}
@@ -880,7 +880,7 @@ func TestAgentConcurrentRequestsAreIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
-	handler, err := NewHandler(runner, logger, time.Minute)
+	handler, err := NewHandler(runner, newFakeConversationStore(), logger, time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -951,7 +951,7 @@ type failingReader struct{}
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
 
 func TestAgentRequestBodyReadError(t *testing.T) {
-	handler, err := NewHandler(nil, discardLogger(), time.Minute)
+	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -969,7 +969,7 @@ func TestAgentRequestBodyReadError(t *testing.T) {
 }
 
 func TestAgentRejectsMalformedContentType(t *testing.T) {
-	handler, err := NewHandler(nil, discardLogger(), time.Minute)
+	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -1017,7 +1017,7 @@ func TestAgentUpstream408IsTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
-	handler, err := NewHandler(runner, logger, time.Minute)
+	handler, err := NewHandler(runner, newFakeConversationStore(), logger, time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -1192,7 +1192,7 @@ func TestClassifyAgentErrorUsesRequestContext(t *testing.T) {
 
 func TestAgentSlowRequestBodyIsBoundedByRequestTimeout(t *testing.T) {
 	logger, buffer := capturedLogger()
-	handler, err := NewHandler(nil, logger, 100*time.Millisecond)
+	handler, err := NewHandler(nil, newFakeConversationStore(), logger, 100*time.Millisecond, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -1237,7 +1237,7 @@ func TestAgentSlowRequestBodyIsBoundedByRequestTimeout(t *testing.T) {
 
 func TestAgentCanceledDuringBodyReadWritesNoResponse(t *testing.T) {
 	logger, buffer := capturedLogger()
-	handler, err := NewHandler(nil, logger, time.Minute)
+	handler, err := NewHandler(nil, newFakeConversationStore(), logger, time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}
@@ -1283,7 +1283,7 @@ func TestRequestIDFailureDoesNotWaitForUnreadBody(t *testing.T) {
 	// request ID 生成失败发生在方法/Content-Type 校验和读 deadline 之前，
 	// 必须同样对未消费 body 关闭连接，否则 500 会卡在 net/http 的自动 drain 上。
 	logger, _ := capturedLogger()
-	handler, err := NewHandler(nil, logger, time.Minute)
+	handler, err := NewHandler(nil, newFakeConversationStore(), logger, time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v, want nil", err)
 	}

@@ -1,11 +1,9 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"mime"
 	"net/http"
 	"strings"
@@ -13,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"agent-v2/internal/agent"
-	"agent-v2/internal/jsonstrict"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/tool"
 )
@@ -32,8 +29,8 @@ const (
 )
 
 const (
-	// maxAgentBodyBytes 是 POST /agent 请求体的上限（16 KiB）。
-	maxAgentBodyBytes = 16 << 10
+	// maxRequestBodyBytes 是 JSON POST 请求体的上限（16 KiB）。
+	maxRequestBodyBytes = 16 << 10
 	// maxQuestionRunes 是 question 去空白后的最大字符数。
 	maxQuestionRunes = 4000
 )
@@ -72,62 +69,21 @@ type agentResponse struct {
 // → 模型是否配置 → run ID → 调用 Agent。这样同一个非法请求不会因为是否配置
 // 模型而得到不同结果。
 func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
-	recorder := &statusRecorder{ResponseWriter: w}
-	w = recorder
-
-	state := &requestLog{}
-	start := time.Now()
-	defer func() {
-		state.status = recorder.status
-		state.duration = time.Since(start)
-		h.logRequest(state)
-	}()
-
-	requestID, err := h.newRequestID()
-	if err != nil {
-		// 该分支发生在方法/Content-Type 校验与读 deadline 之前：如果请求声明了
-		// body 但还没读，net/http 的自动 drain 会让这个 500 迟迟发不出去。
-		closeUnreadBody(w, r)
-		state.code = codeInternalError
-		writeError(w, http.StatusInternalServerError, "", "", codeInternalError, "could not generate request id")
-		return
-	}
-	state.requestID = requestID
-	w.Header().Set(requestIDHeader, requestID)
-
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		closeUnreadBody(w, r)
-		state.code = codeMethodNotAllowed
-		writeError(w, http.StatusMethodNotAllowed, requestID, "", codeMethodNotAllowed, "method not allowed")
+	scope, ok := h.beginJSONRequest(w, r, requestOptions{timeout: h.requestTimeout, msg: "agent request"})
+	defer scope.finish()
+	if !ok {
 		return
 	}
 
-	if !isJSONContentType(r.Header.Get("Content-Type")) {
-		closeUnreadBody(w, r)
-		state.code = codeUnsupportedMedia
-		writeError(w, http.StatusUnsupportedMediaType, requestID, "", codeUnsupportedMedia, "content type must be application/json")
-		return
-	}
-
-	deadline := time.Now().Add(h.requestTimeout)
-	ctx, cancel := context.WithDeadline(r.Context(), deadline)
-	defer cancel()
-
-	// 派生 Context 不会中断已经阻塞的网络 Read，必须同时给连接设置读超时，
-	// 否则 body 读取可以无限期拖住这个请求，整请求预算形同虚设。
-	// Recorder 等不支持设置 deadline 的写入方会返回错误，此时只影响单元测试。
-	//
-	// 这里刻意不在请求结束时清零：如果 body 没读完（读超时/取消），服务端在写响应
-	// 前会尝试 drain 剩余 body，清零会让它重新无限等待，客户端永远收不到 504。
-	// 保留下来的 deadline 最多只影响同一连接上后续请求的空闲时长（超时后关闭连接）。
-	controller := http.NewResponseController(recorder.ResponseWriter)
-	_ = controller.SetReadDeadline(deadline)
+	w = scope.recorder
+	state := scope.state
+	requestID := scope.requestID
+	ctx := scope.ctx
 
 	// MaxBytesReader 通过内部接口在写入方上做 requestTooLarge 标记，
 	// 必须传原始 ResponseWriter；recorder 会遮住该标记，导致服务端不知道
 	// 请求体超限、无法按原生方式关闭连接。
-	question, bodyConsumed, problem := decodeAgentQuestion(ctx, recorder.ResponseWriter, r)
+	question, bodyConsumed, problem := decodeAgentQuestion(ctx, scope.recorder.ResponseWriter, r)
 	if problem != nil {
 		if !bodyConsumed {
 			closeUnreadBody(w, r)
@@ -199,6 +155,7 @@ func (r *statusRecorder) WriteHeader(code int) {
 
 // requestLog 汇总一个 Agent 请求的结束日志字段。
 type requestLog struct {
+	msg       string
 	requestID string
 	runID     string
 	status    int
@@ -231,7 +188,11 @@ func (h *Handler) logRequest(state *requestLog) {
 		attributes = append(attributes, "tool_call_count", state.toolCalls)
 	}
 
-	h.logger.Info("agent request", append(attributes, safeErrorAttributes(state.err)...)...)
+	msg := state.msg
+	if msg == "" {
+		msg = "agent request"
+	}
+	h.logger.Info(msg, append(attributes, safeErrorAttributes(state.err)...)...)
 }
 
 // safeErrorAttributes 从已知错误类型里提取可记录的稳定分类。
@@ -280,50 +241,10 @@ type requestProblem struct {
 // ctx 是本请求的总预算：读取期间客户端断开映射为「不写响应」，预算到期映射为
 // 504，两者都不应该变成 400。
 func decodeAgentQuestion(ctx context.Context, w http.ResponseWriter, r *http.Request) (string, bool, *requestProblem) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAgentBodyBytes))
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			// 连接读超时会让 net/http 取消请求 Context，所以「已取消」不能直接
-			// 当成客户端断开：先看本请求自己的 deadline 是否已经过去。
-			if errors.Is(ctxErr, context.DeadlineExceeded) || requestDeadlinePassed(ctx) {
-				return "", false, &requestProblem{status: http.StatusGatewayTimeout, code: codeRequestTimeout, message: "the request timed out"}
-			}
-			return "", false, &requestProblem{status: 0, code: codeRequestCanceled}
-		}
-
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			return "", false, &requestProblem{status: http.StatusRequestEntityTooLarge, code: codeRequestTooLarge, message: "request body is too large"}
-		}
-		return "", false, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "could not read request body"}
-	}
-
-	if !utf8.Valid(body) {
-		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must be valid UTF-8"}
-	}
-
-	trimmed := strings.TrimSpace(string(body))
-	if trimmed == "" || trimmed[0] != '{' {
-		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must be a JSON object"}
-	}
-
-	// 重复 key 与大小写变体字段都不能进入模型：前者靠递归检查，后者靠精确字段名。
-	if err := jsonstrict.Check(body); err != nil {
-		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body is not valid JSON"}
-	}
-
 	var payload agentRequest
-	if err := jsonstrict.CheckExactFields(body, &payload); err != nil {
-		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body has an unknown field"}
-	}
-
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&payload); err != nil {
-		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body is not valid JSON"}
-	}
-	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
-		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "request body must contain exactly one JSON value"}
+	consumed, problem := readStrictJSONObject(ctx, w, r, &payload)
+	if problem != nil {
+		return "", consumed, problem
 	}
 
 	question := strings.TrimSpace(payload.Question)

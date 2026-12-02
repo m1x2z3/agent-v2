@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -102,3 +103,55 @@ func TestNewPrefixedIDPropagatesRandomFailure(t *testing.T) {
 type errorReader struct{}
 
 func (errorReader) Read([]byte) (int, error) { return 0, errors.New("random source failed") }
+
+func TestConversationAndMessageIDs(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		gen    func() (string, error)
+	}{
+		{"conversation", "conv_", newConversationID},
+		{"message", "msg_", newMessageID},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := make(map[string]struct{}, 64)
+			for i := 0; i < 64; i++ {
+				id, err := tc.gen()
+				if err != nil {
+					t.Fatalf("%s() error = %v, want nil", tc.name, err)
+				}
+				if !strings.HasPrefix(id, tc.prefix) {
+					t.Fatalf("id = %q, want prefix %q", id, tc.prefix)
+				}
+				uuid := strings.TrimPrefix(id, tc.prefix)
+				if !uuidV4Pattern.MatchString(uuid) {
+					t.Fatalf("uuid = %q, want a UUID v4", uuid)
+				}
+				if _, dup := seen[id]; dup {
+					t.Fatalf("duplicate id %q", id)
+				}
+				seen[id] = struct{}{}
+			}
+		})
+	}
+}
+
+func TestConversationAndMessageIDsAreIndependent(t *testing.T) {
+	conversationID, err := newConversationID()
+	if err != nil {
+		t.Fatalf("newConversationID() error = %v", err)
+	}
+	messageID, err := newMessageID()
+	if err != nil {
+		t.Fatalf("newMessageID() error = %v", err)
+	}
+
+	if conversationID == messageID {
+		t.Fatal("conversation and message IDs must differ")
+	}
+	if strings.HasPrefix(messageID, "conv_") || strings.HasPrefix(conversationID, "msg_") {
+		t.Fatal("conversation and message IDs must not share prefixes")
+	}
+}

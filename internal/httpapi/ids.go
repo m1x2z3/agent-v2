@@ -8,8 +8,10 @@ import (
 
 // request/run ID 的前缀。两者都只在本次响应与日志中用于关联，不持久化。
 const (
-	requestIDPrefix = "req_"
-	runIDPrefix     = "run_"
+	requestIDPrefix      = "req_"
+	runIDPrefix          = "run_"
+	conversationIDPrefix = "conv_"
+	messageIDPrefix      = "msg_"
 )
 
 // newRequestID 生成一次请求的 request ID。
@@ -20,6 +22,16 @@ func newRequestID() (string, error) {
 // newRunID 生成一次真正进入 Agent 的执行 run ID。
 func newRunID() (string, error) {
 	return newPrefixedID(runIDPrefix, rand.Reader)
+}
+
+// newConversationID 生成一个会话 ID。
+func newConversationID() (string, error) {
+	return newPrefixedID(conversationIDPrefix, rand.Reader)
+}
+
+// newMessageID 生成一个消息 ID。
+func newMessageID() (string, error) {
+	return newPrefixedID(messageIDPrefix, rand.Reader)
 }
 
 // newPrefixedID 用给定随机源生成「前缀 + UUID v4 文本」。
