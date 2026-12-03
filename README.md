@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 2 周第 4 阶段（Agent 执行与 Run 收尾）已审查通过。**
+**第 2 周第 5 阶段（查询 API 与重启验收）第 1～4 步已审查通过；第 5～6 步已实现并完成验证，待新增改动审查及 Owner 验收，第 2 周尚未标记整体闭环。**
 
-当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。`/agent` 仍是无状态临时执行，不写数据库。没有 RAG、流式输出或 GET 查询接口。
+当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。四个 GET 可以读取会话、分页消息、最近 Run 和 Run 详情；重启且没有模型 Key 时仍可查询。`/agent` 仍是无状态临时执行，不写数据库。尚无 RAG、流式输出、多轮上下文或运行恢复。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -16,7 +16,7 @@
 
 ## 运行
 
-需要 Go 1.25.1 和可用的 PostgreSQL。**必须从项目根目录启动**，否则找不到 `.env`。
+需要 Go 1.25.1 和可用的 PostgreSQL。使用项目 `.env` 时从项目根目录启动；全部配置由环境变量注入时不依赖该目录。
 
 先准备数据库（二选一）：
 
@@ -37,7 +37,7 @@ createdb agent_v2
 ```bash
 GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
 
-$GO run ./cmd/server
+env -u GOROOT "$GO" run ./cmd/server
 ```
 
 默认监听 `:8080`。健康检查：
@@ -64,14 +64,14 @@ Content-Type: application/json
 | `HTTP_ADDR` | `:8080` | HTTP 监听地址 |
 | `HTTP_READ_HEADER_TIMEOUT` | `5s` | 读取请求头超时，必须大于 0 |
 | `HTTP_SHUTDOWN_TIMEOUT` | `10s` | 收到退出信号后等待在途请求结束的上限，必须大于 0 |
-| `AGENT_REQUEST_TIMEOUT` | `6m` | 单个 `POST /agent` 的整请求上限，必须大于 0 |
+| `AGENT_REQUEST_TIMEOUT` | `6m` | 单个 `POST /agent` 或创建 Run 的整请求上限，必须大于 0 |
 
 数据库配置（只有 `cmd/server` 使用；两个 smoke 命令不连接数据库）：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://agent_v2:agent_v2_local@127.0.0.1:5432/agent_v2?sslmode=disable` | 连接串；连接或迁移失败会导致服务在监听端口前退出。真实 DSN 只放本地 `.env`，不提交 |
-| `DATABASE_TIMEOUT` | `10s` | 单次 Open / Migrate 超时，必须大于 0 |
+| `DATABASE_TIMEOUT` | `10s` | 单次数据库操作与迁移上限；也用于会话/消息写请求及四个 GET 的请求预算，必须大于 0 |
 | `DATABASE_MAX_CONNS` | `10` | 连接池最大连接数，必须为正整数 |
 
 连接串不会出现在错误信息或日志里（`String`/`GoString` 只显示是否设置）。
@@ -81,7 +81,7 @@ Content-Type: application/json
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口根路径，客户端在其后拼接 `/chat/completions`；明文 `http://` 只允许回环地址（`localhost`/`127.0.0.1`/`::1`）；路径中不允许出现查询或片段（含 `%3F`/`%23` 编码形式） |
-| `LLM_API_KEY` | 空 | **空表示未配置模型**：`cmd/server` 仍可启动，`/health` 返回 200、`/agent` 返回 503；真实 Key 只放本地 `.env` |
+| `LLM_API_KEY` | 空 | **空表示未配置模型**：服务仍可启动，健康检查和四个 GET 可用；`POST /agent` 和创建/重放 Run 返回 503，不落库；真实 Key 只放本地 `.env` |
 | `LLM_MODEL` | `deepseek-chat` | 模型名 |
 | `LLM_TIMEOUT` | `30s` | 单次调用超时，必须大于 0 |
 
@@ -134,14 +134,16 @@ psql agent_v2 -c '\dt'
 
 - 租户固定为 `local`（第 4 周接入真实身份后替换），客户端不能指定 `tenant_id`、ID、`sequence` 或 `role`。
 - 追加消息在一个事务里完成：锁会话行 → 分配 `sequence` → 插入消息 → 更新 `updated_at`；并发追加不会重号。
-- 两个写接口都**不是幂等操作**：客户端重试会创建第二个会话或第二条消息；Run 幂等属于后续阶段。
+- 两个写接口都**不是幂等操作**：客户端重试会创建第二个会话或第二条消息；创建 Run 已支持独立的幂等键协议。
 - 会话/消息写请求使用 `DATABASE_TIMEOUT`（默认 10s）作为整请求上限，与 `/agent` 的 6m 独立。
-- 目前没有 GET 查询接口；重启后的数据用 SQL 验证，查询 API 属于后续阶段。
+- 会话与消息可通过下方 GET 查询；历史消息目前只持久化，不会自动进入后续 Run 的 Prompt。
 
 ### 创建 Run（同步执行 + 幂等）
 
 ```bash
-curl -i -X POST http://127.0.0.1:8080/conversations/<conversation_id>/runs \
+BASE=${BASE:-http://127.0.0.1:8080}
+CONVERSATION_ID=conv_替换为已创建的会话ID
+curl -i -X POST "$BASE/conversations/$CONVERSATION_ID/runs" \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: review-run-1' \
   --data '{"question":"现在几点"}'
@@ -173,7 +175,7 @@ curl -i -X POST http://127.0.0.1:8080/conversations/<conversation_id>/runs \
 
 规则：
 
-- 一个事务写入 user 消息与 running Run；执行结束后第二个事务写入 assistant 消息、`tool_calls`、`analysis_summary`、token 与终态。任一步失败都不留半条数据。
+- 第一个事务写入 user 消息与 running Run；成功执行后第二个事务写入 assistant 消息、`tool_calls`、`analysis_summary`、token 与终态。每个事务内部原子提交，但两次事务之间的模型执行不在数据库事务中；收尾失败仍可能留下 running Run。
 - `Idempotency-Key` **必填**：1~128 字节可见 ASCII。同租户同键、同会话、同问题视为重试：已结束的 Run 直接返回存储结果（不调用模型），仍 `running` 的返回 `409 RUN_IN_PROGRESS`。
 - 同键但换会话或换问题 → `409 IDEMPOTENCY_CONFLICT`；不同键复用 request ID → 安全失败（500），事务回滚。
 - 无 LLM Key 时在创建之前返回 `503 MODEL_NOT_CONFIGURED`，不写任何记录。
@@ -189,6 +191,73 @@ DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
 ```
 
 集成测试只接受回环地址，每个测试使用唯一 schema，结束后只删除该 schema。
+
+### 查询与无 Key 重启
+
+| 接口 | 返回内容 |
+| --- | --- |
+| `GET /conversations/{id}` | 会话 ID、标题及创建/更新时间 |
+| `GET /conversations/{id}/messages` | sequence 升序消息页、`has_more`、`next_after_sequence` |
+| `GET /conversations/{id}/runs` | 按 created_at、ID 倒序的最近 Run 摘要 |
+| `GET /runs/{id}` | 已存状态、原模型与 request ID、回答、摘要、工具记录、完整用量或安全错误分类 |
+
+四个查询都不需要模型 Key、问题、幂等键或请求体，并设置 `Cache-Control: no-store`。每次响应的 `request_id` 都重新生成；Run 的 `original_request_id` 始终来自原执行。成功详情查询日志可以关联本次 request ID 与原 run ID，不记录业务内容。
+
+```bash
+BASE=${BASE:-http://127.0.0.1:8080}
+CONVERSATION_ID=conv_替换为已创建的会话ID
+
+curl -fsS "$BASE/conversations/$CONVERSATION_ID"
+curl -fsS "$BASE/conversations/$CONVERSATION_ID/messages?limit=1&after_sequence=0"
+curl -fsS "$BASE/conversations/$CONVERSATION_ID/runs?limit=20"
+
+# 从上一条最近 Run 列表中选择 run_id，不必保存或重放原 POST 响应。
+RUN_ID=run_替换为列表返回的ID
+curl -fsS "$BASE/runs/$RUN_ID"
+```
+
+- 消息分页的 `after_sequence` 默认 0；下一页使用响应的 `next_after_sequence`，直到 `has_more=false`。`limit` 默认 20，范围 1～100。
+- 最近 Run 列表也支持 `limit=1..100`、默认 20，但**没有游标，不支持遍历完整历史**。
+- 两种详情不接受查询参数；列表不接受未知、重复或空参数。不存在的会话/Run 返回 404，输入非法返回 400，读取超时返回 504，其他读取失败返回安全的 500。
+- `GET running` 返回 200 快照，不恢复执行；配置模型时同 key `POST running` 返回 409。failed/canceled 的 GET 也返回 200 快照，不重试上游。
+- 租户仍固定为 `local`，不是已实现身份认证；客户端不能通过参数或 Header 切换租户。
+
+手动演示使用编译后的真实服务，便于给准确的服务 PID 发送信号。以下在项目根目录、同一个终端执行；选一个未占用的回环端口，数据库配置保持不变：
+
+```bash
+GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
+BIN_DIR=$(mktemp -d)
+env -u GOROOT "$GO" build -o "$BIN_DIR/server" ./cmd/server
+HTTP_ADDR=127.0.0.1:18080 "$BIN_DIR/server" &
+SERVER_PID=$!
+```
+
+确认启动成功后，设置 `BASE=http://127.0.0.1:18080`，用上面的 POST 创建会话和 Run，再通过四个 GET 查询。此手动写入需要自己的模型配置；下面的自动化测试使用 Fake，不需要真实 Key。
+
+```bash
+# 对真实服务进程发 SIGTERM，并确认退出，不能只终止 go run 包装进程。
+kill -TERM "$SERVER_PID"
+wait "$SERVER_PID"
+
+# 必须显式置空；仅 unset 会重新读取 .env 中的 Key。
+HTTP_ADDR=127.0.0.1:18080 LLM_API_KEY='' LLM_MODEL=restart-demo-other \
+  "$BIN_DIR/server" &
+SERVER_PID=$!
+```
+
+第二次启动成功后，重新执行四个 GET：旧结果、原模型名与时间保持不变，只有本次 request ID 改变；创建 Run 和 `/agent` 返回 503，GET 不产生模型调用或业务写入。演示结束后仍用 `kill -TERM "$SERVER_PID"` 和 `wait "$SERVER_PID"` 退出。
+
+可重复的真实进程验收：
+
+```bash
+DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  env -u GOROOT "$GO" test -race -count=1 -v ./cmd/server \
+  -run '^TestIntegrationQueryAfterRestart$'
+```
+
+该测试构建带 `-race` 的真实服务，使用真实 PostgreSQL、独占随机 schema、无 `.env` 的临时工作目录及确定性 Fake 上游。覆盖重启、分页、幂等重放、429 失败快照、local 租户接线、`/agent` 不落库、GET 零写入/零模型调用、迁移不增加、日志关联和敏感信息保护。running 来自 `Store.StartRun` 夹具，**不代表验证了崩溃恢复**。未设置 `DATABASE_TEST_URL` 时明确 Skip；有设置但无法连接时失败。为保护隔离边界，该进程测试的 URL 只允许回环主机与 `sslmode`、`connect_timeout` 参数。
+
+2026-12-02 实测：本机 PostgreSQL 17.12（Homebrew）下，重启验收连续三次 race 通过，全量普通/race、Store 专项、vet、build、格式与 diff 检查通过，测试 schema 残留为 0。显式移除数据库配置时，集成验收按预期 Skip，不计为通过。此轮未验证真实模型或 Compose PostgreSQL 16；此前的真实模型调用记录不能代替本阶段验收。详细命令与边界见[阶段进度记录](z_docs/plan/week2-stage5-query-api-restart-verification.md)。
 
 已知限制：
 
@@ -210,12 +279,14 @@ DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
 ### POST /conversations 与 POST /conversations/{id}/messages
 
 ```bash
-curl -i -X POST http://127.0.0.1:8080/conversations \
+BASE=${BASE:-http://127.0.0.1:8080}
+curl -i -X POST "$BASE/conversations" \
   -H 'Content-Type: application/json' \
   --data '{"title":"项目排查"}'
 # 201 {"request_id":"req_...","id":"conv_...","title":"项目排查","created_at":"...","updated_at":"..."}
 
-curl -i -X POST http://127.0.0.1:8080/conversations/<conversation_id>/messages \
+CONVERSATION_ID=conv_替换为上一步返回的ID
+curl -i -X POST "$BASE/conversations/$CONVERSATION_ID/messages" \
   -H 'Content-Type: application/json' \
   --data '{"content":"帮我排查最近的构建失败"}'
 # 201 {"request_id":"req_...","id":"msg_...","conversation_id":"conv_...","sequence":1,"role":"user","content":"...","created_at":"..."}
@@ -311,7 +382,7 @@ HTTP/1.1 200 OK
 
 ### 请求超时
 
-`AGENT_REQUEST_TIMEOUT` 是单个 `POST /agent` 的整请求上限，默认 `6m`：覆盖 10 次模型调用 × 30s 加 6 次工具 × 2s 的理论最坏路径。超过后返回 504 并取消在途的模型/工具工作。该上限同时约束**请求体读取**（连接级读超时），慢速上传的 body 不会无限期占住请求。单次模型调用仍受 `LLM_TIMEOUT` 独立约束。
+`AGENT_REQUEST_TIMEOUT` 是单个 `POST /agent` 或创建 Run 的整请求上限，默认 `6m`：覆盖 10 次模型调用 × 30s 加 6 次工具 × 2s 的理论最坏路径。超过后返回 504 并取消在途的模型/工具工作。该上限同时约束**请求体读取**（连接级读超时），慢速上传的 body 不会无限期占住请求。单次模型调用仍受 `LLM_TIMEOUT` 独立约束。Run 收尾使用脱离请求取消、受 `DATABASE_TIMEOUT` 约束的数据库操作。四个 GET 使用独立的 `DATABASE_TIMEOUT`，不执行 Agent。
 
 ## 退出
 
@@ -324,7 +395,7 @@ HTTP/1.1 200 OK
 
 ## 模型客户端
 
-`internal/llm` 是一个独立的 OpenAI 兼容 Chat Completions 客户端：单次非流式调用、不重试、不跟随重定向、不接入工具调用，也不依赖供应商 SDK。它目前只被 `cmd/llm-smoke` 使用，`cmd/server` 没有接入。
+`internal/llm` 是一个独立的 OpenAI 兼容 Chat Completions 客户端：单次非流式调用、不重试、不跟随重定向、不自行执行工具，也不依赖供应商 SDK。`cmd/llm-smoke` 直接使用它；`cmd/agent-smoke` 和已配置 Key 的 `cmd/server` 通过 Agent 链调用它，工具执行由受控 Runtime 负责。
 
 上游失败被映射为稳定错误码（`llm.Error.Code`），错误文本不含 API Key、请求头和上游响应正文：
 
@@ -403,7 +474,7 @@ Run(question)
 
 - **重复 JSON 键一律拒绝**（`internal/jsonstrict`），包括嵌套的 `arguments`，不会出现 last-wins 静默覆盖。
 - **未知字段一律拒绝**：模型多写一个字段就会整条失败。这是「严格契约」的代价，靠提示词约束。
-- 问题长度目前不设上限，输入校验留给 HTTP 入口阶段。
+- Agent 内部不额外限制问题长度；HTTP 入口已将问题限制为最多 4000 runes、请求体最多 16 KiB。
 - 调试提示：工具超时是 **2 秒墙钟时间**，在调试器里停在断点上会让它过期并返回 `context.DeadlineExceeded`；这是预期行为，用 Run 模式跑即可。
 
 手动验证：
@@ -436,16 +507,17 @@ configured_model=deepseek-chat          # 配置值，不是上游返回值
 ```bash
 GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
 
-$GO fmt ./...
-$GO test ./...
-$GO vet ./...
-$GO test -race ./...
-$GO build ./...
-$GO test ./internal/agent -run TestAgent -v
+env -u GOROOT "$GO" test -count=1 ./...
+env -u GOROOT "$GO" test -race -count=1 ./...
+env -u GOROOT "$GO" vet ./...
+env -u GOROOT "$GO" build ./...
+/Users/mengxiangzhi/sdk/go1.25.1/bin/gofmt -l cmd internal
+git diff --check
 
-# 需要真实 PostgreSQL；未设置 DATABASE_TEST_URL 时这组用例会 SKIP
+# 包含 Store 集成测试和真实服务重启；未设置 DATABASE_TEST_URL 时外部用例会 SKIP。
 DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
-  $GO test -race -count=1 ./internal/store
+  env -u GOROOT "$GO" test -race -count=1 ./...
+```
 
 真实服务冒烟（启动后）：
 
@@ -477,8 +549,8 @@ psql agent_v2 -c "select id, title, updated_at from conversations order by creat
 
 ## 协作约定
 
-具体分工遵循 [`AGENTS.md`](AGENTS.md)：本会话只负责拟具体实施方案和后续代码审查，生产代码与测试由项目Owner指定的其他模型实现。一次只推进一个阶段，方案或审查完成后停下等待明确确认，不自动编码或进入下一阶段。
+具体分工遵循 [`AGENTS.md`](AGENTS.md)：按项目 Owner 当次指令拟方案、实施或审查。一次只推进已授权阶段或步骤；审查不擅自修复，实施不自动提交、推送或进入下一阶段。
 
 ## 下一步
 
-第 2 周第 4 阶段（Agent 执行与 Run 收尾）已审查通过。其后是查询 API（会话/消息/Run）与完整重启演示；不提前展开后续阶段。
+第 2 周计划内的实施步骤已完成，等待 Owner 安排第 5～6 步新增改动审查，并独立完成重启演示、事务与查询链路解释、分页边界测试小改动。上述门槛未确认前，不标注第 2 周整体闭环，也不自动进入第 3 周。

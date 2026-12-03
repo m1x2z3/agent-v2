@@ -1,10 +1,10 @@
 # 第 2 周第 5 阶段：查询 API 与重启验收
 
-- 状态：第 1～4 步 Store 查询、真实 PostgreSQL 集成验证、四个 GET 接口及 HTTP/TCP 回归已完成并审查通过；第 5～6 步尚未完成，第 5 阶段尚未整体验收。
+- 状态：第 1～4 步已完成并审查通过；第 5～6 步真实进程重启、全量验证与文档同步已完成，新增改动待审查，Owner 独立演示与理解门槛待确认，第 5 阶段及第 2 周尚未标记整体闭环。
 - 日期：2026-12-02。
 - 前置基线：第 4 阶段实现 `e9cf8c0`，文档归档 `f4a9e6b`；阶段方案及审查记录均明确复审通过。
 - 本阶段唯一主增量：**通过只读 HTTP API 查询持久化的会话、消息和 Run；服务重启且未配置模型时，仍能读取原执行结果。**
-- 项目 Owner 已修正协作约定，允许本会话按指令拟方案、实施和审查；已依次授权第 1～4 步，不自动推进其余步骤。第 4 阶段审查通过状态引用已归档复审记录。
+- 项目 Owner 已修正协作约定，允许本会话按指令拟方案、实施和审查；先依次授权第 1～4 步，本次又明确授权完成第 2 周剩余工作，即本方案第 5～6 步。此授权不代替审查、Owner 验收或提交/推送指令。第 4 阶段审查通过状态引用已归档复审记录。
 - 合并说明：吸收 DSH 方案的会话下最近 Run 查询、独立列表摘要、Run 查询日志关联和真实 HTTP 租户/临时执行回归；不引入工具数量统计，保留本方案的消息分页、严格参数校验和无 Key 重启验收契约。
 
 ## 1. 目标与非目标
@@ -518,3 +518,65 @@ git diff --check
 审查时独立重跑全量普通测试、全量 race、查询测试 `-race -shuffle=on -count=5`、vet、build、gofmt 与 diff 检查，均通过。全量测试显式使用本机 PostgreSQL 17.12；测试结束后独占测试 schema 残留为 0。
 
 本结论仅适用于第 1～4 步。HTTP/TCP 使用 Fake Store，真实模型、真实进程无 Key 重启及其他 PostgreSQL 版本尚未验证。Owner 随后明确要求提交；该指令不等于授权推送或自动实施第 5～6 步。
+
+## 15. 第 5 步实际进度
+
+2026-12-02，按 Owner “完成第二周剩余工作”的新授权完成。此前各节保留当时进度，最新状态以本文顶部及第 15～16 节为准。
+
+- 新增 `cmd/server/main_integration_test.go`，真实 `cmd/server` 二进制显式以 `-race` 构建，使用本机 PostgreSQL 17.12（Homebrew）、`test_restart_` 加随机后缀的独占 schema、本地确定性 OpenAI 兼容 Fake 上游。
+- 第一代服务通过真实 POST 创建会话和含一条工具记录、完整 usage 的 succeeded Run；验证四种 GET、limit=1 的两页消息、从会话发现 run ID、持久化字段与 POST 一致、同 key 重放不增加模型调用。
+- Fake 切为 429 后，首次 POST 返回 429，GET 返回 failed/LLM_RATE_LIMITED/analysis/model 快照。通过 `Store.StartRun` 显式创建 running 及其他 tenant 的夹具：GET running=200、配置模型时同 key POST=409；两代服务对其他 tenant 的四种 GET 均返回 404。
+- 第一代 `/agent` 调用成功并增加预期模型调用，但完整业务表与迁移表快照不变。所有写入/夹具完成后才记录重启基线，包含最近 Run 顺序、消息、完成字段、工具 JSON、会话 updated_at 与迁移记录。
+- 第一代 SIGTERM + Wait 后，以相同 schema、显式空 Key、不同模型名启动第二代。四个 GET 及 failed/running 详情保持原快照，当前 request ID 更新；业务表、迁移表和 Fake 计数不变。无 Key 的 Run POST（包含原 key 重放）和 `/agent` 返回 503，不产生写入或上游调用。
+- 两代进程使用无 `.env` 的临时工作目录和显式环境变量；数据库 URL 拒绝非回环主机以及可绕过隔离的 host/service/options/search_path 参数。启动就绪要求响应 request ID 出现在本子进程日志中，不以其他监听者的健康响应冒充成功。
+- 启动、退出、HTTP、数据库操作均有上限；只终止本测试子进程，SIGTERM 超时后 Kill + Wait。异常到无法确认子进程退出时报告失败并保留 schema，不抢先删库。正常路径先退出服务、关闭连接，再删除本测试 schema。
+- 日志断言在解码 JSON 后检查密钥、DSN、问题/回答/标题、幂等键、完整 Prompt/模型文本及工具数据；同时核对 query request ID 与原 run ID 的关联。普通测试覆盖回环 URL 防绕过和日志断言本身的正反例，错误响应核对固定安全文案。
+
+本步没有修改生产代码、API、配置项、表结构、依赖或启动协议，没有引入公共测试框架。running 来自已标注的夹具，不是崩溃恢复验收；固定 local 的接线检查不等于身份认证。
+
+## 16. 第 6 步验证与交付
+
+2026-12-02，实际执行：
+
+```bash
+GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
+
+# 不依赖外部数据库的路径；真实库/进程用例明确 Skip。
+env -u GOROOT -u DATABASE_TEST_URL "$GO" test -count=1 ./...
+env -u GOROOT -u DATABASE_TEST_URL "$GO" test -race -count=1 ./...
+env -u GOROOT -u DATABASE_TEST_URL "$GO" test -race -count=1 -v ./cmd/server
+
+# 真实 PostgreSQL 及真实服务进程，模型为本地 Fake。
+env -u GOROOT 'DATABASE_TEST_URL=postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  "$GO" test -count=1 ./...
+env -u GOROOT 'DATABASE_TEST_URL=postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  "$GO" test -race -count=1 ./...
+env -u GOROOT 'DATABASE_TEST_URL=postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  "$GO" test -race -count=1 -v ./internal/store
+env -u GOROOT 'DATABASE_TEST_URL=postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  "$GO" test -race -count=1 -v ./cmd/server -run '^TestIntegrationQueryAfterRestart$'
+env -u GOROOT 'DATABASE_TEST_URL=postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  "$GO" test -race -count=3 -v ./cmd/server
+
+env -u GOROOT "$GO" vet ./...
+env -u GOROOT "$GO" build ./...
+/Users/mengxiangzhi/sdk/go1.25.1/bin/gofmt -l cmd internal
+git diff --check
+```
+
+结果：
+
+- 上述已执行用例通过；最终版重启验收连续三次 race 通过，子进程也显式启用 race。配置数据库的专项验收无 Skip；无数据库配置时集成用例的 Skip 不计为真实外部验证通过。
+- 首次本机数据库探针因沙箱禁止 TCP 失败，首次测试启动因 Go 缓存权限失败；获准后重跑成功。实际开始执行后的测试没有断言失败，也未遇到需要改动生产代码才能通过的产品问题。
+- 退出后只读核对 PostgreSQL 版本及 schema：`17.12 (Homebrew)`，`test_restart_[0-9a-f]{12}` 与 Store 使用的 `test_[0-9a-f]{12}` 残留数均为 0；未触碰开发/public 数据。
+- `README.md` 补齐四个 GET、分页和最近列表边界、从 conversation ID 发现 Run、编译后二进制的 SIGTERM/Wait 与显式空 Key 重启命令，并纠正“没有 GET”“Run 幂等未实现”“server 未接入模型”等过时说明。
+- 总计划只更新当前状态及下一步，保留此前 Owner 已授权的总体计划调整；没有扩展本阶段范围。未修改 DSH 参考方案，未提交或推送。
+
+交付文件：新增 `cmd/server/main_integration_test.go`；更新 `README.md`、本阶段计划、`agent-v2-mainline-first-17-weeks.md`。本轮行为变化仅为新增可重复验收和运行说明，没有新的生产 API 行为。
+
+已知限制与停等：
+
+- 未执行本阶段真实模型验证；本机 PostgreSQL 17.12 通过不代表 Compose PostgreSQL 16 或其他版本通过。
+- 不提供真实 HTTP 身份认证、多轮 Prompt、running 自动恢复、完整历史 Run 分页或后续周能力。
+- 第 1～4 步的既有审查结论不自动覆盖本轮新增测试；本轮是实现与验证交付，等待 Owner 安排八维度审查，不自行标记审查通过。
+- 审查无必须修改项后，还需 Owner 独立完成重启演示、解释两次写事务和只读链路、完成分页边界测试的小改动，并明确确认。第 2 周不再预设新的实施阶段，但这些验收条件未确认前不能标记整体闭环，不自动开始第 3 周。
