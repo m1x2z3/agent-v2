@@ -66,7 +66,7 @@ Content-Type: application/json
 | `HTTP_SHUTDOWN_TIMEOUT` | `10s` | 收到退出信号后等待在途请求结束的上限，必须大于 0 |
 | `AGENT_REQUEST_TIMEOUT` | `6m` | 单个 `POST /agent` 或创建 Run 的整请求上限，必须大于 0 |
 
-数据库配置（只有 `cmd/server` 使用；两个 smoke 命令不连接数据库）：
+数据库配置（`cmd/server` 和 `embedding-smoke -check-db` 使用；其余 smoke 模式不连接数据库）：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -392,6 +392,131 @@ HTTP/1.1 200 OK
 - 配置加载失败、监听失败（如端口占用）或优雅退出超时：输出错误并以退出码 `1` 退出。
 
 开发时用 `$GO run ./cmd/server` 启动，终端里的 `Ctrl-C`（SIGINT）会正常触发优雅退出。若在脚本里用 `kill -TERM` 终止进程，请对编译后的二进制或 `go run` 的服务子进程发信号：`go run` 的包装进程只处理 SIGINT/SIGQUIT，不转发 SIGTERM，直接杀掉包装进程会留下仍在监听的服务子进程。
+
+## 本地 Embedding 环境
+
+2026-12-03，本机 ARM64、16 GiB 内存环境已安装并实测 Ollama + BGE-M3，并完成下述 PostgreSQL 17 的 pgvector 环境准备。`cmd/server` 尚未接入 Embedding，未创建正式文档或向量业务表，不代表第三周 RAG 已实现。
+
+| 项目 | 本机实测值 |
+| --- | --- |
+| Ollama | `0.40.19`，Homebrew formula `0.40.19_1` |
+| 模型 | `bge-m3:latest`，566.70M，F16 |
+| 模型摘要 | `7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab` |
+| 向量维度 | 1024 |
+| 服务地址 | `http://127.0.0.1:11434`，实测只监听 IPv4 回环地址 |
+| 已验证接口 | `POST /api/embed`、OpenAI 兼容的 `POST /v1/embeddings`，本机调用无需 Key |
+| 服务启动方式 | `brew services run ollama`，已启动，但未注册登录自启动 |
+
+启停和检查：
+
+```bash
+/opt/homebrew/bin/brew services run ollama
+/opt/homebrew/bin/ollama list
+/opt/homebrew/bin/ollama ps
+
+# 不使用时停止服务；再次使用时执行上面的 run。
+/opt/homebrew/bin/brew services stop ollama
+```
+
+服务运行时验证向量输出，仅打印模型名、向量数量及维度：
+
+```bash
+curl --noproxy '*' -fsS --max-time 180 http://127.0.0.1:11434/api/embed \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"bge-m3:latest","input":["如何保证数据库事务原子性？"],"truncate":false}' \
+  | /opt/homebrew/bin/python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["model"], len(r["embeddings"]), len(r["embeddings"][0]))'
+```
+
+本轮真实验证：3 段非敏感中文文档与 3 个对应问题批量生成 6 条向量，均为 1024 维、数值有限且非零，L2 范数约为 1；三个问题分别将对应文档排在第一位。单条与批量结果余弦相似度为 1，兼容接口也返回相同维度及一致向量。首次批量含模型加载约 2.284 秒，预热后单条约 0.023 秒，仅为一次短样例观测，不是性能基准或 RAG 质量评测。
+
+`ollama ps` 报告本次加载使用 100% GPU、模型 SIZE 约 689 MB；这不是整个进程的实测内存占用。模型元数据最大上下文为 8192，但本次 runner 显示 4096，未验证长输入边界，不能直接把 8192 当作已验收的单段限制。下面的客户端采用字节预算并禁止静默截断，不把字节预算视为 token 上限。`latest` 标签可能变化，客户端每次调用前核对上述摘要，避免不知情地混用模型。
+
+本次没有修改应用模型配置或使用云端 Embedding。既有对话模型仍是独立配置：后续若把检索片段交给云端对话模型，不能将整个 Agent 宣称为离线。安装过程中 Homebrew 自动安装/更新了运行依赖，应用的 Go 依赖未改变。
+
+### Embedding 客户端与 smoke
+
+`internal/embedding` 独立封装 Ollama：先通过 `/api/tags` 核对模型名和完整摘要，再调用 `/api/embed`。每批 1～16 条文本、每条最多 8 KiB、整批最多 64 KiB；保留原文，显式设置 `truncate:false`。返回数量、维度、有限数值和非零向量必须全部通过校验，不返回部分批次、不归一化、不重试；禁用代理和重定向，每个成功响应最多读取 2 MiB。
+
+配置优先级沿用“进程环境变量 > 当前目录 `.env` > 默认值”，空环境变量使用默认值，不回退到 `.env`。默认配置为：
+
+| 环境变量 | 默认值 |
+| --- | --- |
+| `EMBEDDING_BASE_URL` | `http://127.0.0.1:11434`，只允许 HTTP 回环根地址 |
+| `EMBEDDING_MODEL` | `bge-m3:latest` |
+| `EMBEDDING_MODEL_DIGEST` | 上表中的完整模型摘要 |
+| `EMBEDDING_DIMENSIONS` | `1024`，预期返回维度，不请求裁剪 |
+| `EMBEDDING_TIMEOUT` | `60s`，两次请求共用的超时预算 |
+
+模型检查和向量生成不是原子操作，调用期间不得修改模型标签的指向。配置加载不联网，当前服务不构造 Embedding 客户端；Ollama 不可用不影响既有服务启动，但非法的维度或超时配置仍会使配置加载失败。
+
+在项目根目录运行：
+
+```bash
+env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/embedding-smoke
+```
+
+入口固定使用两段非敏感文本，默认不连接数据库，始终不调用云端对话模型；默认成功只输出 `embedding_ok vectors=2 dimensions=1024`。失败只输出安全错误并非零退出，不打印原文、向量或配置。
+
+2026-12-03，第 3 步实测：在无 `.env` 的临时目录、空进程环境下运行编译后的入口，真实 Ollama 返回两条 1024 维向量并通过客户端校验；故意使用错误摘要时返回 `EMBEDDING_MODEL_MISMATCH`、退出码为 1，属于预期失败验收。自动化测试使用本地 HTTP Fake，覆盖配置优先级和校验、成功统计、摘要不匹配、429、取消、非法参数与输出失败；Fake 不代替此次真实模型验证。
+
+### 真实向量与数据库联合验收
+
+显式添加 `-check-db` 才连接数据库。地址必须为回环 PostgreSQL URL，查询参数只允许单个 `sslmode`、`connect_timeout`；不允许 `PGSERVICE` 覆盖连接，忽略继承的会话参数。目标库须已在 `public` 启用 pgvector `0.8.7`，命令不会安装扩展或执行业务迁移。
+
+```bash
+env -u GOROOT DATABASE_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/embedding-smoke -check-db
+```
+
+探针使用一条连接、一个事务和一张临时表，通过 `real[]` 参数写入真实向量，再验证数量、维度、逐元素往返、自距离和到首条向量的余弦距离排序。数据库部分共用 `DATABASE_TIMEOUT`；成功和失败均回滚，清理使用独立的 5 秒超时，明确核对临时表已删除后才报告成功。业务表及全局扩展不会被删除或修改。
+
+成功输出：
+
+```text
+embedding_ok vectors=2 dimensions=1024
+pgvector_ok temporary_table_cleaned=true
+```
+
+自动化外部测试需显式开启：
+
+```bash
+env -u GOROOT PGVECTOR_TEST=1 \
+  DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go test ./cmd/embedding-smoke -v -count=1
+```
+
+未设置 `PGVECTOR_TEST=1` 时这些数据库用例明确 Skip；开启后缺少地址、连接失败或扩展不可用均失败。数据库测试使用确定性 1024 维向量校验距离 0/1/2 及顺序、维度错误、全零向量、取消与截止时间后的清理，并验证 public 对象和扩展保留；入口接线测试使用真实 PostgreSQL + HTTP Fake，不冒充真实模型验证。
+
+2026-12-03，第 4 步真实联合 smoke 已在无 `.env` 的临时目录运行通过：本机 Ollama + BGE-M3 生成两条 1024 维向量，本机 PostgreSQL 17.12 + pgvector 0.8.7 完成临时表验证和清理。显式启用但缺少 `DATABASE_TEST_URL` 的负向探针按预期失败，不是产品回归；未启用的 Skip 不计为数据库验证通过。本阶段仅实现独立验证链路，尚无正式文档表、导入、检索、引用或拒答能力。
+
+第 4 步完整验证：设置上述 `PGVECTOR_TEST=1` 和 `DATABASE_TEST_URL` 后，全量 `go test ./... -count=1`、`go test ./... -race -count=1` 通过；`go vet ./...`、`go build ./...`、`gofmt -l cmd internal` 和 `git diff --check` 通过。验收结束只读核对临时表残留为 0，`public.vector` 仍为 0.8.7。四个实施步骤已完成，尚待总体代码审查及 Owner 确认，不标记审查通过。
+
+### 本机 pgvector 环境
+
+第三周第一阶段的第 1 步已完成环境安装与临时表验证：PostgreSQL `17.12 (Homebrew)`，pgvector `0.8.7`；本机 `agent_v2` 和 `agent_v2_test` 均已在 `public` schema 启用扩展。未升级或重启 PostgreSQL，未修改业务表、启动迁移、Compose 或 Go 依赖。
+
+安装使用官方 `v0.8.7` 源码包，SHA-256 为 `cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85`。解压后执行：
+
+```bash
+make PG_CONFIG=/opt/homebrew/opt/postgresql@17/bin/pg_config -j2
+make PG_CONFIG=/opt/homebrew/opt/postgresql@17/bin/pg_config install
+```
+
+动态库安装到 `/opt/homebrew/lib/postgresql@17/vector.dylib`，扩展定义安装到 `/opt/homebrew/share/postgresql@17/extension/`。这是针对 PG17 的源码安装，不由 `brew install pgvector` 管理；Homebrew 升级 PostgreSQL 后需要重新检查扩展文件和加载情况。两个库分别执行过 `CREATE EXTENSION vector WITH SCHEMA public VERSION '0.8.7'`，应用启动和测试不会自动安装扩展。
+
+只读核对示例（测试库将数据库名替换为 `agent_v2_test`）：
+
+```bash
+/opt/homebrew/bin/psql 'postgres://localhost:5432/agent_v2?sslmode=disable' \
+  -X -v ON_ERROR_STOP=1 \
+  -c "SELECT extversion, extnamespace::regnamespace FROM pg_extension WHERE extname='vector';"
+```
+
+两个库均通过真实 PostgreSQL 临时表探针：1024 维确定性向量写入与读取一致，余弦距离为预期的 0、1、2 且排序正确，错误维度触发 `22000` 并被拒绝；事务回滚后临时表不存在，全局扩展仍保留。探针断言失败会非零退出，不以打印结果代替断言。
+
+安装后回归：设置本机 `agent_v2_test` 的 `DATABASE_TEST_URL`，执行 `env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go test ./... -count=1` 通过，包含既有数据库集成及服务重启测试；`git diff --check` 通过。本步骤未修改 Go 代码，未额外执行全量 race、vet 或 build，这些仍属于后续客户端交付的完整验收。
+
+第 1 步的数据库探针使用人工构造向量，只证明本机数据库能力；第 4 步已另行完成上述真实模型与数据库联合验证。未验证 Compose PostgreSQL 16 或其他数据库、模型版本。
 
 ## 模型客户端
 

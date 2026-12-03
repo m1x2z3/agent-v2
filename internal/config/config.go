@@ -1,4 +1,4 @@
-// Package config 负责解析 HTTP 服务与 LLM 客户端所需的配置。
+// Package config 负责解析 HTTP 服务、数据库与模型客户端所需的配置。
 //
 // 配置来源按优先级从高到低为：进程环境变量、当前工作目录下可选的 .env 文件、
 // 代码默认值。本包只加载配置，不实例化模型客户端，也不发起任何网络请求。
@@ -15,6 +15,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"agent-v2/internal/embedding"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
 )
@@ -34,6 +35,12 @@ const (
 	envLLMAPIKey  = "LLM_API_KEY"
 	envLLMModel   = "LLM_MODEL"
 	envLLMTimeout = "LLM_TIMEOUT"
+
+	envEmbeddingBaseURL    = "EMBEDDING_BASE_URL"
+	envEmbeddingModel      = "EMBEDDING_MODEL"
+	envEmbeddingDigest     = "EMBEDDING_MODEL_DIGEST"
+	envEmbeddingDimensions = "EMBEDDING_DIMENSIONS"
+	envEmbeddingTimeout    = "EMBEDDING_TIMEOUT"
 )
 
 // 代码默认值，与 .env.example 保持一致。
@@ -58,6 +65,12 @@ const (
 	defaultLLMBaseURL = "https://api.deepseek.com/v1"
 	defaultLLMModel   = "deepseek-chat"
 	defaultLLMTimeout = 30 * time.Second
+
+	defaultEmbeddingBaseURL    = "http://127.0.0.1:11434"
+	defaultEmbeddingModel      = "bge-m3:latest"
+	defaultEmbeddingDigest     = "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab"
+	defaultEmbeddingDimensions = 1024
+	defaultEmbeddingTimeout    = 60 * time.Second
 )
 
 // dotenvFile 是相对当前工作目录查找的可选配置文件。
@@ -79,6 +92,9 @@ type Config struct {
 	// LLM 是模型客户端配置。APIKey 为空表示尚未配置模型，
 	// 是否可用由 llm.NewClient 在构造时判断。
 	LLM llm.Config
+	// Embedding 当前仅供 embedding-smoke 使用，不在服务启动时探测 Ollama。
+	// 依赖方向为 config -> embedding，客户端不反向读取配置。
+	Embedding embedding.Config
 }
 
 // Load 读取并校验配置。它只读取配置，不启动监听器：
@@ -119,6 +135,16 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	// 这里只解析数值；URL、模型摘要和模型可用性留到实际构造、调用客户端时校验。
+	embeddingTimeout, err := durationValue(envEmbeddingTimeout, dotenvValues, defaultEmbeddingTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+	embeddingDimensions, err := int32Value(envEmbeddingDimensions, dotenvValues, defaultEmbeddingDimensions)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		HTTPAddr:            stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr),
 		ReadHeaderTimeout:   readHeaderTimeout,
@@ -135,6 +161,13 @@ func Load() (Config, error) {
 			APIKey:  stringValue(envLLMAPIKey, dotenvValues, ""),
 			Model:   stringValue(envLLMModel, dotenvValues, defaultLLMModel),
 			Timeout: llmTimeout,
+		},
+		Embedding: embedding.Config{
+			BaseURL:    stringValue(envEmbeddingBaseURL, dotenvValues, defaultEmbeddingBaseURL),
+			Model:      stringValue(envEmbeddingModel, dotenvValues, defaultEmbeddingModel),
+			Digest:     stringValue(envEmbeddingDigest, dotenvValues, defaultEmbeddingDigest),
+			Dimensions: int(embeddingDimensions),
+			Timeout:    embeddingTimeout,
 		},
 	}, nil
 }

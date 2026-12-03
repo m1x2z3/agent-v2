@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"agent-v2/internal/embedding"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
 )
@@ -65,6 +66,8 @@ func clearConfigEnv(t *testing.T) {
 		envHTTPAddr, envHTTPReadHeaderTimeout, envHTTPShutdownTimeout, envAgentRequestTimeout,
 		envDatabaseURL, envDatabaseTimeout, envDatabaseMaxConns,
 		envLLMBaseURL, envLLMAPIKey, envLLMModel, envLLMTimeout,
+		envEmbeddingBaseURL, envEmbeddingModel, envEmbeddingDigest,
+		envEmbeddingDimensions, envEmbeddingTimeout,
 	} {
 		unsetEnv(t, key)
 	}
@@ -97,6 +100,13 @@ func defaultConfig() Config {
 			Model:   "deepseek-chat",
 			Timeout: 30 * time.Second,
 		},
+		Embedding: embedding.Config{
+			BaseURL:    "http://127.0.0.1:11434",
+			Model:      "bge-m3:latest",
+			Digest:     "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
+			Dimensions: 1024,
+			Timeout:    60 * time.Second,
+		},
 	}
 }
 
@@ -111,6 +121,94 @@ func TestLoadUsesDefaults(t *testing.T) {
 
 	if want := defaultConfig(); got != want {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
+	}
+}
+
+func TestEmbeddingConfigSources(t *testing.T) {
+	for _, mode := range []string{"dotenv", "environment", "empty environment"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := useTempWorkdir(t)
+			clearConfigEnv(t)
+			digest := strings.Repeat("a", 64)
+			writeDotenv(t, dir, strings.Join([]string{
+				"EMBEDDING_BASE_URL=http://localhost:11435",
+				"EMBEDDING_MODEL=dotenv-model",
+				"EMBEDDING_MODEL_DIGEST=" + digest,
+				"EMBEDDING_DIMENSIONS=768",
+				"EMBEDDING_TIMEOUT=15s",
+			}, "\n"))
+			want := embedding.Config{
+				BaseURL: "http://localhost:11435", Model: "dotenv-model",
+				Digest: digest, Dimensions: 768, Timeout: 15 * time.Second,
+			}
+			if mode == "environment" {
+				t.Setenv(envEmbeddingBaseURL, " http://127.0.0.1:11436 ")
+				t.Setenv(envEmbeddingModel, " env-model ")
+				t.Setenv(envEmbeddingDigest, strings.Repeat("b", 64))
+				t.Setenv(envEmbeddingDimensions, "512")
+				t.Setenv(envEmbeddingTimeout, "2s")
+				want = embedding.Config{
+					BaseURL: "http://127.0.0.1:11436", Model: "env-model",
+					Digest: strings.Repeat("b", 64), Dimensions: 512, Timeout: 2 * time.Second,
+				}
+			} else if mode == "empty environment" {
+				// 已设置但为空的环境变量回到默认值，不重新使用 .env 中的值。
+				for _, key := range []string{envEmbeddingBaseURL, envEmbeddingModel, envEmbeddingDigest, envEmbeddingDimensions, envEmbeddingTimeout} {
+					t.Setenv(key, " ")
+				}
+				want = defaultConfig().Embedding
+			}
+			got, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Embedding != want {
+				t.Fatal("embedding configuration did not follow source precedence")
+			}
+		})
+	}
+}
+
+func TestEmbeddingNumericConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		key string
+		raw string
+	}{
+		{envEmbeddingDimensions, "0"}, {envEmbeddingDimensions, "-1"},
+		{envEmbeddingDimensions, "1.5"}, {envEmbeddingDimensions, "2147483648"},
+		{envEmbeddingDimensions, "private-value"},
+		{envEmbeddingTimeout, "0s"}, {envEmbeddingTimeout, "-1s"},
+		{envEmbeddingTimeout, "private-value"}, {envEmbeddingTimeout, "999999999999999h"},
+	} {
+		t.Run(tc.key+"/"+tc.raw, func(t *testing.T) {
+			useTempWorkdir(t)
+			clearConfigEnv(t)
+			t.Setenv(tc.key, tc.raw)
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.key) {
+				t.Fatalf("expected a field-specific configuration error, got %v", err)
+			}
+			if strings.Contains(err.Error(), "private-value") {
+				t.Fatal("configuration error leaked its value")
+			}
+		})
+	}
+}
+
+func TestEmbeddingValidationIsDeferredToClient(t *testing.T) {
+	useTempWorkdir(t)
+	clearConfigEnv(t)
+	t.Setenv(envEmbeddingBaseURL, "invalid-url")
+	t.Setenv(envEmbeddingDigest, "invalid-digest")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal("loading unused embedding configuration must not construct a client")
+	}
+	if cfg.Embedding.BaseURL != "invalid-url" || cfg.Embedding.Digest != "invalid-digest" {
+		t.Fatal("configuration values were not passed to the client boundary")
+	}
+	if _, err := embedding.NewClient(cfg.Embedding); err == nil {
+		t.Fatal("client accepted invalid configuration")
 	}
 }
 
