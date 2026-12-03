@@ -409,7 +409,10 @@ func restartDBSnapshot(t *testing.T, conn *pgx.Conn) map[string]any {
 	defer cancel()
 	snapshot := make(map[string]any)
 	// Full rows also detect in-place changes to updated_at, state and migration checksums.
-	for _, table := range []string{"conversations", "messages", "agent_runs", "tool_calls", "schema_migrations"} {
+	for _, table := range []string{
+		"conversations", "messages", "agent_runs", "tool_calls", "schema_migrations",
+		"documents", "document_versions", "chunks",
+	} {
 		var data []byte
 		err := conn.QueryRow(ctx, `select coalesce(jsonb_agg(to_jsonb(r) order by to_jsonb(r)::text), '[]'::jsonb) from `+
 			pgx.Identifier{table}.Sanitize()+` r`).Scan(&data)

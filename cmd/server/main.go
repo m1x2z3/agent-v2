@@ -93,7 +93,7 @@ func run(logger *slog.Logger) error {
 	// 连接池必须在 HTTP 优雅退出之后释放：先让在途请求结束，再 Close。
 	defer storeDB.Close()
 
-	// 迁移：首次启动创建 schema_migrations 与四张核心表；
+	// 迁移：依次创建核心表与文档表，文档迁移要求事先安装 public.vector 0.8.7；
 	// 重复启动按版本号与 checksum 跳过。失败同样在监听前返回。
 	if err := storeDB.Migrate(ctx); err != nil {
 		return err

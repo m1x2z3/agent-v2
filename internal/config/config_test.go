@@ -67,7 +67,7 @@ func clearConfigEnv(t *testing.T) {
 		envDatabaseURL, envDatabaseTimeout, envDatabaseMaxConns,
 		envLLMBaseURL, envLLMAPIKey, envLLMModel, envLLMTimeout,
 		envEmbeddingBaseURL, envEmbeddingModel, envEmbeddingDigest,
-		envEmbeddingDimensions, envEmbeddingTimeout,
+		envEmbeddingDimensions, envEmbeddingTimeout, envDocumentImportTimeout,
 	} {
 		unsetEnv(t, key)
 	}
@@ -85,10 +85,11 @@ func writeDotenv(t *testing.T, dir, content string) {
 // defaultConfig 返回与代码默认值一致的期望配置。
 func defaultConfig() Config {
 	return Config{
-		HTTPAddr:            ":8080",
-		ReadHeaderTimeout:   5 * time.Second,
-		ShutdownTimeout:     10 * time.Second,
-		AgentRequestTimeout: 6 * time.Minute,
+		HTTPAddr:              ":8080",
+		ReadHeaderTimeout:     5 * time.Second,
+		ShutdownTimeout:       10 * time.Second,
+		AgentRequestTimeout:   6 * time.Minute,
+		DocumentImportTimeout: 5 * time.Minute,
 		Database: store.Config{
 			DSN:      defaultDatabaseURL,
 			Timeout:  10 * time.Second,
@@ -384,7 +385,7 @@ func TestDurationValues(t *testing.T) {
 		{name: "negative", raw: "-1s", wantErr: true},
 	}
 
-	for _, key := range []string{envHTTPReadHeaderTimeout, envHTTPShutdownTimeout, envAgentRequestTimeout} {
+	for _, key := range []string{envHTTPReadHeaderTimeout, envHTTPShutdownTimeout, envAgentRequestTimeout, envDocumentImportTimeout} {
 		for _, tt := range tests {
 			t.Run(key+"/"+tt.name, func(t *testing.T) {
 				useTempWorkdir(t)
@@ -414,9 +415,60 @@ func TestDurationValues(t *testing.T) {
 					want.ShutdownTimeout = tt.want
 				case envAgentRequestTimeout:
 					want.AgentRequestTimeout = tt.want
+				case envDocumentImportTimeout:
+					want.DocumentImportTimeout = tt.want
 				}
 				if got != want {
 					t.Fatalf("Load() = %+v, want %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestDocumentImportTimeoutSources(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		dotenv string
+		env    string
+		setEnv bool
+		want   time.Duration
+	}{
+		{name: "default", want: 5 * time.Minute},
+		{name: "dotenv", dotenv: "2m", want: 2 * time.Minute},
+		{name: "environment", dotenv: "2m", env: " 45s ", setEnv: true, want: 45 * time.Second},
+		{name: "empty environment", dotenv: "2m", env: " ", setEnv: true, want: 5 * time.Minute},
+		{name: "empty dotenv", dotenv: " ", want: 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := useTempWorkdir(t)
+			clearConfigEnv(t)
+			writeDotenv(t, dir, "DOCUMENT_IMPORT_TIMEOUT="+tc.dotenv)
+			if tc.setEnv {
+				t.Setenv(envDocumentImportTimeout, tc.env)
+			}
+			got, err := Load()
+			if err != nil || got.DocumentImportTimeout != tc.want {
+				t.Fatalf("timeout = %v, err = %v, want %v", got.DocumentImportTimeout, err, tc.want)
+			}
+		})
+	}
+	for _, raw := range []string{"private-value", "999999999999999h", "0s", "-1s"} {
+		for _, source := range []string{"environment", "dotenv"} {
+			t.Run(source+"/"+raw, func(t *testing.T) {
+				dir := useTempWorkdir(t)
+				clearConfigEnv(t)
+				if source == "environment" {
+					t.Setenv(envDocumentImportTimeout, raw)
+				} else {
+					writeDotenv(t, dir, "DOCUMENT_IMPORT_TIMEOUT="+raw)
+				}
+				_, err := Load()
+				if err == nil || !strings.Contains(err.Error(), envDocumentImportTimeout) {
+					t.Fatalf("expected field-specific error, got %v", err)
+				}
+				if strings.Contains(err.Error(), raw) {
+					t.Fatal("configuration error leaked its value")
 				}
 			})
 		}

@@ -26,6 +26,7 @@ const (
 	envHTTPReadHeaderTimeout = "HTTP_READ_HEADER_TIMEOUT"
 	envHTTPShutdownTimeout   = "HTTP_SHUTDOWN_TIMEOUT"
 	envAgentRequestTimeout   = "AGENT_REQUEST_TIMEOUT"
+	envDocumentImportTimeout = "DOCUMENT_IMPORT_TIMEOUT"
 
 	envDatabaseURL      = "DATABASE_URL"
 	envDatabaseTimeout  = "DATABASE_TIMEOUT"
@@ -55,7 +56,8 @@ const (
 
 	// defaultAgentRequestTimeout 覆盖 Agent 理论最坏路径：10 次模型调用 × 30s
 	// 加上 6 次工具 × 2s 约为 5m12s，这里留出调度与本地处理的余量。
-	defaultAgentRequestTimeout = 6 * time.Minute
+	defaultAgentRequestTimeout   = 6 * time.Minute
+	defaultDocumentImportTimeout = 5 * time.Minute
 
 	// 本地 Compose / Homebrew 示例值；真实 DSN 只放在 .env 或进程环境里。
 	defaultDatabaseURL      = "postgres://agent_v2:agent_v2_local@127.0.0.1:5432/agent_v2?sslmode=disable"
@@ -86,13 +88,15 @@ type Config struct {
 	ShutdownTimeout time.Duration
 	// AgentRequestTimeout 是单个 POST /agent 请求的整请求上限，必须大于 0。
 	AgentRequestTimeout time.Duration
+	// DocumentImportTimeout 覆盖整次内存文档导入，必须大于 0。
+	DocumentImportTimeout time.Duration
 	// Database 是 PostgreSQL 连接配置。
 	// 依赖方向为 config -> store；store 不反向导入本包。
 	Database store.Config
 	// LLM 是模型客户端配置。APIKey 为空表示尚未配置模型，
 	// 是否可用由 llm.NewClient 在构造时判断。
 	LLM llm.Config
-	// Embedding 当前仅供 embedding-smoke 使用，不在服务启动时探测 Ollama。
+	// Embedding 供 embedding-smoke 和文档导入器使用，不在服务启动时探测 Ollama。
 	// 依赖方向为 config -> embedding，客户端不反向读取配置。
 	Embedding embedding.Config
 }
@@ -116,6 +120,10 @@ func Load() (Config, error) {
 	}
 
 	agentRequestTimeout, err := durationValue(envAgentRequestTimeout, dotenvValues, defaultAgentRequestTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+	documentImportTimeout, err := durationValue(envDocumentImportTimeout, dotenvValues, defaultDocumentImportTimeout)
 	if err != nil {
 		return Config{}, err
 	}
@@ -146,10 +154,11 @@ func Load() (Config, error) {
 	}
 
 	return Config{
-		HTTPAddr:            stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr),
-		ReadHeaderTimeout:   readHeaderTimeout,
-		ShutdownTimeout:     shutdownTimeout,
-		AgentRequestTimeout: agentRequestTimeout,
+		HTTPAddr:              stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr),
+		ReadHeaderTimeout:     readHeaderTimeout,
+		ShutdownTimeout:       shutdownTimeout,
+		AgentRequestTimeout:   agentRequestTimeout,
+		DocumentImportTimeout: documentImportTimeout,
 		Database: store.Config{
 			DSN:      stringValue(envDatabaseURL, dotenvValues, defaultDatabaseURL),
 			Timeout:  databaseTimeout,

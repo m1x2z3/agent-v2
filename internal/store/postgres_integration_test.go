@@ -137,22 +137,27 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 		t.Fatalf("first Migrate() error = %v, want nil", err)
 	}
 
-	for _, table := range []string{"conversations", "messages", "agent_runs", "tool_calls", "schema_migrations"} {
+	for _, table := range []string{
+		"conversations", "messages", "agent_runs", "tool_calls", "schema_migrations",
+		"documents", "document_versions", "chunks",
+	} {
 		if !tableExistsIn(t, st, table) {
 			t.Fatalf("table %s was not created", table)
 		}
 	}
 
-	var version int64
-	var name string
-	var checksumLen int
-	if err := st.pool.QueryRow(ctx,
-		"select version, name, length(checksum) from schema_migrations",
-	).Scan(&version, &name, &checksumLen); err != nil {
-		t.Fatalf("read schema_migrations: %v", err)
-	}
-	if version != 1 || name != "0001_core.sql" || checksumLen != 64 {
-		t.Fatalf("schema_migrations = (%d, %s, %d), want (1, 0001_core.sql, 64)", version, name, checksumLen)
+	// 两个已知版本逐条核对，不能依赖无 ORDER BY 的 QueryRow 恰好返回版本 1。
+	for i, wantName := range []string{"0001_core.sql", "0002_documents.sql"} {
+		var name string
+		var checksumLen int
+		if err := st.pool.QueryRow(ctx,
+			"select name, length(checksum) from schema_migrations where version = $1", i+1,
+		).Scan(&name, &checksumLen); err != nil {
+			t.Fatalf("read migration %d: %v", i+1, err)
+		}
+		if name != wantName || checksumLen != 64 {
+			t.Fatalf("migration %d name/checksum length = %s/%d, want %s/64", i+1, name, checksumLen, wantName)
+		}
 	}
 
 	// 重复迁移：成功且版本数不变。
@@ -163,8 +168,8 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, "select count(*) from schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("applied migrations = %d, want 1", count)
+	if count != 2 {
+		t.Fatalf("applied migrations = %d, want 2", count)
 	}
 }
 
@@ -214,11 +219,13 @@ func TestIntegrationMigrateConcurrent(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, "select count(*) from schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("applied migrations = %d, want 1", count)
+	if count != 2 {
+		t.Fatalf("applied migrations = %d, want 2", count)
 	}
-	if !tableExistsIn(t, st, "tool_calls") {
-		t.Fatal("tool_calls was not created by concurrent migration")
+	for _, table := range []string{"tool_calls", "documents", "document_versions", "chunks"} {
+		if !tableExistsIn(t, st, table) {
+			t.Fatalf("%s was not created by concurrent migration", table)
+		}
 	}
 }
 

@@ -238,13 +238,21 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(embedded) error = %v, want nil", err)
 	}
-	if len(migrations) == 0 {
-		t.Fatal("embedded migrations = 0, want at least 0001_core.sql")
+	if len(migrations) != 2 {
+		t.Fatalf("embedded migrations = %d, want 2", len(migrations))
 	}
 	if migrations[0].name != "0001_core.sql" {
 		t.Fatalf("first migration = %s, want 0001_core.sql", migrations[0].name)
 	}
 	if !strings.Contains(migrations[0].sql, "create table if not exists conversations") {
 		t.Fatal("0001_core.sql does not create conversations")
+	}
+	if migrations[1].version != 2 || migrations[1].name != "0002_documents.sql" {
+		t.Fatal("second migration must be 0002_documents.sql")
+	}
+	for _, table := range []string{"documents", "document_versions", "chunks"} {
+		if !strings.Contains(migrations[1].sql, "create table "+table+" (") {
+			t.Fatalf("0002_documents.sql does not create %s", table)
+		}
 	}
 }

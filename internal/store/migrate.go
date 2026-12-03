@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -159,6 +160,12 @@ func applyMigration(ctx context.Context, conn *pgx.Conn, item migration) error {
 	// 多条语句才能被 PostgreSQL 接受。若将来要传参数，必须先把 SQL 拆成
 	// 单语句，否则扩展协议会拒绝多语句（cannot insert multiple commands）。
 	if _, err := tx.Exec(ctx, item.sql); err != nil {
+		// 只放行已知的扩展前提错误；不把其他 PostgreSQL 错误正文写入启动日志。
+		var pgErr *pgconn.PgError
+		if item.name == "0002_documents.sql" && errors.As(err, &pgErr) &&
+			pgErr.Code == "55000" && pgErr.Message == "documents require vector 0.8.7 in public" {
+			return errors.New("store: migration 0002_documents.sql requires vector 0.8.7 in public")
+		}
 		return migrationError(ctx, "migration "+item.name+" failed")
 	}
 	if _, err := tx.Exec(ctx,

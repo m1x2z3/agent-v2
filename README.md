@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-**第 2 周第 5 阶段（查询 API 与重启验收）第 1～4 步已审查通过；第 5～6 步已实现并完成验证，待新增改动审查及 Owner 验收，第 2 周尚未标记整体闭环。**
+**第 2 周已按 Owner 确认闭环；第 3 周第 1 阶段（Embedding 客户端与 pgvector 验收）已审查通过并提交 `7f182b3`。第 2 阶段六步已实现，文档表迁移、确定性切分器、版本持久化、内部导入器及 docs-import CLI 已完成本机真实模型联合验收和总体审查，Owner 已确认并授权提交。不代表已具备检索、引用、拒答或完整 RAG 能力。**
 
 当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。四个 GET 可以读取会话、分页消息、最近 Run 和 Run 详情；重启且没有模型 Key 时仍可查询。`/agent` 仍是无状态临时执行，不写数据库。尚无 RAG、流式输出、多轮上下文或运行恢复。
 
@@ -16,15 +16,11 @@
 
 ## 运行
 
-需要 Go 1.25.1 和可用的 PostgreSQL。使用项目 `.env` 时从项目根目录启动；全部配置由环境变量注入时不依赖该目录。
+需要 Go 1.25.1 和已在 `public` 安装 pgvector **0.8.7** 的 PostgreSQL。本阶段验证环境为本机 PostgreSQL 17.12；现有 Compose 的普通 PostgreSQL 镜像未包含本阶段所需扩展，不能只执行 `docker compose up` 就启动当前服务，本步骤不修改 Compose 或切换数据库。使用项目 `.env` 时从项目根目录启动；全部配置由环境变量注入时不依赖该目录。
 
-先准备数据库（二选一）：
+本机数据库准备（已经安装、启动或创建的项目不要重复执行）：
 
 ```bash
-# 方式 A：Docker Compose
-docker compose up -d --wait postgres
-
-# 方式 B：Homebrew 原生 PostgreSQL（本机已验证）
 brew install postgresql@17
 brew services start postgresql@17
 createdb agent_v2
@@ -32,7 +28,9 @@ createdb agent_v2
 # DATABASE_URL=postgres://localhost:5432/agent_v2?sslmode=disable
 ```
 
-启动服务（首次启动会自动建表）：
+然后按下方「本机 pgvector 环境」准备匹配 PG17 的扩展文件，并在目标数据库启用 `public.vector 0.8.7`。应用不会自动安装或升级扩展；扩展缺失、版本或 schema 不符时，首次文档迁移明确失败，服务不会监听端口。
+
+启动服务（自动执行尚未应用的建表迁移，不搬运旧文档数据）：
 
 ```bash
 GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
@@ -117,6 +115,59 @@ config.Load -> signal.NotifyContext -> buildAgent（可无 Key）
 - `schema_migrations` 记录 `version`、`name`、`sha256 checksum`；历史迁移被修改会直接报错，不会静默接受。
 - 数据库不可达、认证失败或迁移失败时，服务在监听端口前以非零状态退出；连接池在 HTTP 优雅退出之后才释放。
 - 没有 down migration；回滚靠新迁移。
+
+当前迁移包括：
+
+| 迁移 | 内容 |
+| --- | --- |
+| `0001_core.sql` | 会话、消息、Run、工具调用四张核心表；原文件保持不变。 |
+| `0002_documents.sql` | 首次创建 `documents`、`document_versions`、`chunks` 三张文档表，要求预先安装 `public.vector 0.8.7`。 |
+
+文档、版本和 Chunk 通过包含 `tenant_id` 的复合主外键关联；当前版本外键延迟到事务提交时检查。三表包含内容大小、摘要格式、来源区间、序号及 1024 维向量等基本约束，不增加级联删除或向量索引。
+
+Store 已提供 `GetDocumentImportState` 与 `PublishDocumentVersion`：单次查询读取一致状态，发布前校验原文/摘要及 Chunk 完整性，在短事务内原子保存版本与向量并切换指针，支持重复请求和历史重用、修订号冲突检查；提交确认丢失单独返回结果未知，不自动重试。已有版本和 Chunk 不经 Store 更新，但不禁止持有数据库写权限者直接 SQL 修改。当前有本地导入 CLI，没有文档读写 HTTP API 或检索接线。
+
+第 1、3 步的数据库测试在独立 schema 中执行并清理；经 Owner 授权启动服务后，开发库已应用文档迁移。第 3 步收尾核对开发库三表仍为空，没有向开发库导入文档。
+
+`internal/document.Split` 已支持内存中的 Markdown/纯文本确定性切分，保留标题路径与原文字节/行号位置，单段最多 4 KiB、最多 512 段；代码块及含代码的顶层容器超限时明确拒绝。本函数不读取文件、不调用 Embedding、不写库，尚未接入服务入口。实施细则和验证记录见 [`z_docs/plan/week3-stage2-document-import-vector-persistence.md`](z_docs/plan/week3-stage2-document-import-vector-persistence.md)。
+
+`document.NewImporter(st, embeddingConfig, timeout)` 构造内部导入器，`Import(ctx, tenantID, documentID, source, format)` 接收内存原文并返回发布结果。当前版本相同直接返回 `unchanged`；历史版本复用已有向量；新版本按原文切分，每批最多 16 段、64 KiB 串行生成向量，全部成功后才原子发布。模型计算期间不持有数据库事务；修订号冲突或提交结果未知不自动重试。
+
+`DOCUMENT_IMPORT_TIMEOUT` 默认 `5m`，覆盖整次内存导入，数据库操作和单批模型调用仍受各自超时约束。配置加载会校验该值，但 `cmd/server` 不构造导入器。当前只接受固定 BGE-M3 模型、摘要和 1024 维；常规集成测试使用真实 PostgreSQL 独立 schema + HTTP Fake，真实 Ollama 文档导入另行显式验收，两者不混记。
+
+### 本地文件导入
+
+准备本机 PostgreSQL/pgvector 和上述 Ollama 模型，通过 `.env` 或环境变量配置 `DATABASE_URL`、`EMBEDDING_*`。在项目根目录执行以下命令，文件路径替换成实际文件；这会向配置的数据库写入文档：
+
+```bash
+env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/docs-import \
+  -id handbook -file /absolute/path/to/handbook.md
+```
+
+固定租户为 `local`，只接受一个 `.md`、`.markdown` 或 `.txt` 普通文件（扩展名不区分大小写），最多 1 MiB；ID 为 1～128 字节 ASCII 字母、数字、点、下划线或短横线。更新内容仍使用同一 ID，不以文件路径标识文档；不接受租户参数、目录扫描、标准输入或远程 URL。当前 Unix 入口允许指向普通文件的符号链接，拒绝目录、FIFO、Socket 等特殊文件。
+
+入口先校验文件，再加载配置、连接数据库和执行迁移；总超时从配置加载后覆盖数据库准备及导入。SIGINT/SIGTERM 取消在途调用；常规文件读取与 Markdown 同步解析只能在前后检查取消。
+
+成功仅输出一行 `status=created|updated|reactivated|unchanged version_id=<64位摘要> chunks=<数量>`。失败不输出成功摘要，stderr 只含受控诊断，进程退出码为 1；帮助 `-h`/`--help` 返回 0，不联网。提交结果未知时先核对数据库状态，不自动重试；发布成功但 stdout 不可写时也返回 1，并明确提示摘要输出失败，不能据此判断数据未落库。输出已部分写入的字节无法撤回。
+
+常规测试使用真实命令进程、PostgreSQL 隔离 schema 与 HTTP Fake。真实联合验收使用本机 Ollama `0.40.19`、`bge-m3:latest` 固定摘要、1024 维向量、PostgreSQL `17.12` 和 `public.vector 0.8.7`，已验证：
+
+- 首次导入 17 个 Chunk，更新为 18 个 Chunk，跨多个批次生成真实向量；最终保留 2 个版本、35 个 Chunk。
+- 每次启动独立 CLI 进程；重复导入不改库，历史恢复只切换指针（修订号依次为 1、2、3），版本与 Chunk 整行快照保持不变。
+- 重复及恢复改用仅拒绝请求的探针并确认零请求；新内容遇到模型不可用或切分失败时，旧数据完整保留。
+
+可重复运行验收（先准备测试库扩展和本机模型；仅在隔离 schema 写入，结束清理）：
+
+```bash
+env -u GOROOT DOCUMENT_IMPORT_REAL_TEST=1 \
+  DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go test ./cmd/docs-import \
+  -run '^TestRealDocumentImportAcceptance$' -race -v -count=1 -timeout=5m
+```
+
+未开启开关时本用例明确 Skip；开启后缺测试库、Ollama 或匹配模型则失败，不自动跳过。此验收没有重启数据库或 Ollama，不证明断电恢复、其他环境兼容性或检索质量，也未向开发库导入文档。
+
+### 迁移状态
 
 查看迁移状态：
 
@@ -395,7 +446,7 @@ HTTP/1.1 200 OK
 
 ## 本地 Embedding 环境
 
-2026-12-03，本机 ARM64、16 GiB 内存环境已安装并实测 Ollama + BGE-M3，并完成下述 PostgreSQL 17 的 pgvector 环境准备。`cmd/server` 尚未接入 Embedding，未创建正式文档或向量业务表，不代表第三周 RAG 已实现。
+2026-12-03，第 3 周第 1 阶段在本机 ARM64、16 GiB 内存环境安装并实测 Ollama + BGE-M3，并完成下述 PostgreSQL 17 的 pgvector 环境准备。该阶段没有文档业务表；第 2 阶段现已新增上述三表迁移。`cmd/server` 仍未接入 Embedding，不代表第三周 RAG 已实现。
 
 | 项目 | 本机实测值 |
 | --- | --- |
@@ -489,7 +540,7 @@ env -u GOROOT PGVECTOR_TEST=1 \
 
 2026-12-03，第 4 步真实联合 smoke 已在无 `.env` 的临时目录运行通过：本机 Ollama + BGE-M3 生成两条 1024 维向量，本机 PostgreSQL 17.12 + pgvector 0.8.7 完成临时表验证和清理。显式启用但缺少 `DATABASE_TEST_URL` 的负向探针按预期失败，不是产品回归；未启用的 Skip 不计为数据库验证通过。本阶段仅实现独立验证链路，尚无正式文档表、导入、检索、引用或拒答能力。
 
-第 4 步完整验证：设置上述 `PGVECTOR_TEST=1` 和 `DATABASE_TEST_URL` 后，全量 `go test ./... -count=1`、`go test ./... -race -count=1` 通过；`go vet ./...`、`go build ./...`、`gofmt -l cmd internal` 和 `git diff --check` 通过。验收结束只读核对临时表残留为 0，`public.vector` 仍为 0.8.7。四个实施步骤已完成，尚待总体代码审查及 Owner 确认，不标记审查通过。
+第 4 步完整验证：设置上述 `PGVECTOR_TEST=1` 和 `DATABASE_TEST_URL` 后，全量 `go test ./... -count=1`、`go test ./... -race -count=1` 通过；`go vet ./...`、`go build ./...`、`gofmt -l cmd internal` 和 `git diff --check` 通过。验收结束只读核对临时表残留为 0，`public.vector` 仍为 0.8.7。此后四个实施步骤已完成总体审查、经 Owner 确认并提交 `7f182b3`；归档见[第 3 周第 1 阶段](z_docs/plan/week3-stage1-embedding-pgvector-verification.md)。
 
 ### 本机 pgvector 环境
 
@@ -678,4 +729,4 @@ psql agent_v2 -c "select id, title, updated_at from conversations order by creat
 
 ## 下一步
 
-第 2 周计划内的实施步骤已完成，等待 Owner 安排第 5～6 步新增改动审查，并独立完成重启演示、事务与查询链路解释、分页边界测试小改动。上述门槛未确认前，不标注第 2 周整体闭环，也不自动进入第 3 周。
+第 2 周计划内的实施步骤及审查已完成，Owner 已确认闭环并授权进入第 3 周。当前进度见本文开头，不自动展开后续阶段。
