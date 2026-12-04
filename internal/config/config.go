@@ -27,6 +27,7 @@ const (
 	envHTTPShutdownTimeout   = "HTTP_SHUTDOWN_TIMEOUT"
 	envAgentRequestTimeout   = "AGENT_REQUEST_TIMEOUT"
 	envDocumentImportTimeout = "DOCUMENT_IMPORT_TIMEOUT"
+	envDocumentSearchTimeout = "DOCUMENT_SEARCH_TIMEOUT"
 
 	envDatabaseURL      = "DATABASE_URL"
 	envDatabaseTimeout  = "DATABASE_TIMEOUT"
@@ -58,6 +59,7 @@ const (
 	// 加上 6 次工具 × 2s 约为 5m12s，这里留出调度与本地处理的余量。
 	defaultAgentRequestTimeout   = 6 * time.Minute
 	defaultDocumentImportTimeout = 5 * time.Minute
+	defaultDocumentSearchTimeout = 90 * time.Second
 
 	// 本地 Compose / Homebrew 示例值；真实 DSN 只放在 .env 或进程环境里。
 	defaultDatabaseURL      = "postgres://agent_v2:agent_v2_local@127.0.0.1:5432/agent_v2?sslmode=disable"
@@ -90,13 +92,15 @@ type Config struct {
 	AgentRequestTimeout time.Duration
 	// DocumentImportTimeout 覆盖整次内存文档导入，必须大于 0。
 	DocumentImportTimeout time.Duration
+	// DocumentSearchTimeout 覆盖问题向量化和数据库检索，必须大于 0。
+	DocumentSearchTimeout time.Duration
 	// Database 是 PostgreSQL 连接配置。
 	// 依赖方向为 config -> store；store 不反向导入本包。
 	Database store.Config
 	// LLM 是模型客户端配置。APIKey 为空表示尚未配置模型，
 	// 是否可用由 llm.NewClient 在构造时判断。
 	LLM llm.Config
-	// Embedding 供 embedding-smoke 和文档导入器使用，不在服务启动时探测 Ollama。
+	// Embedding 供 embedding-smoke、文档导入器与检索器使用，不在服务启动时探测 Ollama。
 	// 依赖方向为 config -> embedding，客户端不反向读取配置。
 	Embedding embedding.Config
 }
@@ -124,6 +128,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	documentImportTimeout, err := durationValue(envDocumentImportTimeout, dotenvValues, defaultDocumentImportTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+	documentSearchTimeout, err := durationValue(envDocumentSearchTimeout, dotenvValues, defaultDocumentSearchTimeout)
 	if err != nil {
 		return Config{}, err
 	}
@@ -159,6 +167,7 @@ func Load() (Config, error) {
 		ShutdownTimeout:       shutdownTimeout,
 		AgentRequestTimeout:   agentRequestTimeout,
 		DocumentImportTimeout: documentImportTimeout,
+		DocumentSearchTimeout: documentSearchTimeout,
 		Database: store.Config{
 			DSN:      stringValue(envDatabaseURL, dotenvValues, defaultDatabaseURL),
 			Timeout:  databaseTimeout,

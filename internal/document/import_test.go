@@ -40,12 +40,12 @@ func newImportHTTPFake(t *testing.T, opt importFakeOptions) *importHTTPFake {
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/tags" && r.Method == http.MethodGet {
-			digest := importDigest
+			digest := embeddingDigest
 			if int(f.tags.Add(1)) == opt.badDigestAt {
 				digest = strings.Repeat("a", 64)
 			}
 			if err := json.NewEncoder(w).Encode(map[string]any{"models": []any{map[string]string{
-				"name": importModel, "digest": digest,
+				"name": embeddingModel, "digest": digest,
 			}}}); err != nil && r.Context().Err() == nil {
 				t.Error("write fake model list failed")
 			}
@@ -66,7 +66,7 @@ func newImportHTTPFake(t *testing.T, opt importFakeOptions) *importHTTPFake {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if request.Model != importModel || request.Truncate == nil || *request.Truncate {
+		if request.Model != embeddingModel || request.Truncate == nil || *request.Truncate {
 			t.Error("model or truncation contract changed")
 		}
 		total := 0
@@ -95,7 +95,7 @@ func newImportHTTPFake(t *testing.T, opt importFakeOptions) *importHTTPFake {
 		for n, input := range request.Input {
 			vectors[n] = importTestVector(input)
 		}
-		model := importModel
+		model := embeddingModel
 		switch opt.malformed {
 		case "model":
 			model = "private-wrong-model"
@@ -104,7 +104,7 @@ func newImportHTTPFake(t *testing.T, opt importFakeOptions) *importHTTPFake {
 		case "dimension":
 			vectors[0] = vectors[0][:2]
 		case "zero":
-			vectors[0] = make([]float32, importDimensions)
+			vectors[0] = make([]float32, embeddingDimensions)
 		}
 		if err := json.NewEncoder(w).Encode(map[string]any{"model": model, "embeddings": vectors}); err != nil && r.Context().Err() == nil {
 			t.Error("write fake embeddings failed")
@@ -116,8 +116,8 @@ func newImportHTTPFake(t *testing.T, opt importFakeOptions) *importHTTPFake {
 
 func (f *importHTTPFake) config() embedding.Config {
 	return embedding.Config{
-		BaseURL: f.server.URL, Model: importModel, Digest: importDigest,
-		Dimensions: importDimensions, Timeout: 5 * time.Second,
+		BaseURL: f.server.URL, Model: embeddingModel, Digest: embeddingDigest,
+		Dimensions: embeddingDimensions, Timeout: 5 * time.Second,
 	}
 }
 
@@ -133,10 +133,10 @@ func (f *importHTTPFake) captured() [][]string {
 
 // 输入内容决定向量值，让乱序或错配能够被持久化断言识别。
 func importTestVector(input string) []float32 {
-	vector := make([]float32, importDimensions)
+	vector := make([]float32, embeddingDimensions)
 	vector[0] = 1
 	for n, b := range []byte(input) {
-		vector[1+n%(importDimensions-1)] += float32(b)
+		vector[1+n%(embeddingDimensions-1)] += float32(b)
 	}
 	return vector
 }
@@ -163,8 +163,8 @@ func testImporter(t *testing.T, st *store.Store, cfg embedding.Config, timeout t
 
 func TestImportConstructor(t *testing.T) {
 	cfg := embedding.Config{
-		BaseURL: "http://127.0.0.1:1", Model: importModel, Digest: importDigest,
-		Dimensions: importDimensions, Timeout: time.Second,
+		BaseURL: "http://127.0.0.1:1", Model: embeddingModel, Digest: embeddingDigest,
+		Dimensions: embeddingDimensions, Timeout: time.Second,
 	}
 	for _, field := range []string{"store", "timeout", "model", "digest", "dimensions", "url", "batch timeout"} {
 		t.Run(field, func(t *testing.T) {

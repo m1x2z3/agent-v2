@@ -67,7 +67,7 @@ func clearConfigEnv(t *testing.T) {
 		envDatabaseURL, envDatabaseTimeout, envDatabaseMaxConns,
 		envLLMBaseURL, envLLMAPIKey, envLLMModel, envLLMTimeout,
 		envEmbeddingBaseURL, envEmbeddingModel, envEmbeddingDigest,
-		envEmbeddingDimensions, envEmbeddingTimeout, envDocumentImportTimeout,
+		envEmbeddingDimensions, envEmbeddingTimeout, envDocumentImportTimeout, envDocumentSearchTimeout,
 	} {
 		unsetEnv(t, key)
 	}
@@ -90,6 +90,7 @@ func defaultConfig() Config {
 		ShutdownTimeout:       10 * time.Second,
 		AgentRequestTimeout:   6 * time.Minute,
 		DocumentImportTimeout: 5 * time.Minute,
+		DocumentSearchTimeout: 90 * time.Second,
 		Database: store.Config{
 			DSN:      defaultDatabaseURL,
 			Timeout:  10 * time.Second,
@@ -385,7 +386,7 @@ func TestDurationValues(t *testing.T) {
 		{name: "negative", raw: "-1s", wantErr: true},
 	}
 
-	for _, key := range []string{envHTTPReadHeaderTimeout, envHTTPShutdownTimeout, envAgentRequestTimeout, envDocumentImportTimeout} {
+	for _, key := range []string{envHTTPReadHeaderTimeout, envHTTPShutdownTimeout, envAgentRequestTimeout, envDocumentImportTimeout, envDocumentSearchTimeout} {
 		for _, tt := range tests {
 			t.Run(key+"/"+tt.name, func(t *testing.T) {
 				useTempWorkdir(t)
@@ -417,9 +418,58 @@ func TestDurationValues(t *testing.T) {
 					want.AgentRequestTimeout = tt.want
 				case envDocumentImportTimeout:
 					want.DocumentImportTimeout = tt.want
+				case envDocumentSearchTimeout:
+					want.DocumentSearchTimeout = tt.want
 				}
 				if got != want {
 					t.Fatalf("Load() = %+v, want %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestDocumentSearchTimeoutSources(t *testing.T) {
+	for _, tc := range []struct {
+		name, dotenv, env string
+		setEnv            bool
+		want              time.Duration
+	}{
+		{name: "default", want: 90 * time.Second},
+		{name: "dotenv", dotenv: "2m", want: 2 * time.Minute},
+		{name: "environment", dotenv: "2m", env: " 45s ", setEnv: true, want: 45 * time.Second},
+		{name: "empty environment", dotenv: "2m", env: " ", setEnv: true, want: 90 * time.Second},
+		{name: "empty dotenv", dotenv: " ", want: 90 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := useTempWorkdir(t)
+			clearConfigEnv(t)
+			writeDotenv(t, dir, "DOCUMENT_SEARCH_TIMEOUT="+tc.dotenv)
+			if tc.setEnv {
+				t.Setenv(envDocumentSearchTimeout, tc.env)
+			}
+			got, err := Load()
+			if err != nil || got.DocumentSearchTimeout != tc.want {
+				t.Fatalf("search timeout=%v err=%v want=%v", got.DocumentSearchTimeout, err, tc.want)
+			}
+		})
+	}
+	for _, source := range []string{"environment", "dotenv"} {
+		for _, raw := range []string{"private-timeout", "999999999999999h", "0s", "-1s"} {
+			t.Run(source+"/"+raw, func(t *testing.T) {
+				dir := useTempWorkdir(t)
+				clearConfigEnv(t)
+				if source == "environment" {
+					t.Setenv(envDocumentSearchTimeout, raw)
+				} else {
+					writeDotenv(t, dir, "DOCUMENT_SEARCH_TIMEOUT="+raw)
+				}
+				_, err := Load()
+				if err == nil || !strings.Contains(err.Error(), envDocumentSearchTimeout) {
+					t.Fatal("missing field-specific search timeout error")
+				}
+				if strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), raw) {
+					t.Fatal("search timeout error leaked configuration")
 				}
 			})
 		}

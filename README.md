@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-**第 2 周已按 Owner 确认闭环；第 3 周第 1 阶段（Embedding 客户端与 pgvector 验收）已审查通过并提交 `7f182b3`。第 2 阶段六步已实现，文档表迁移、确定性切分器、版本持久化、内部导入器及 docs-import CLI 已完成本机真实模型联合验收和总体审查，Owner 已确认并授权提交。不代表已具备检索、引用、拒答或完整 RAG 能力。**
+**第 2 周已按 Owner 确认闭环；第 3 周第 1 阶段（Embedding 客户端与 pgvector 验收）已审查通过并提交 `7f182b3`。第 2 阶段文档导入与向量持久化已完成本机真实模型联合验收和总体审查，经 Owner 确认并提交 `7dee659`。第 3 阶段四步已实现，Store、内部检索器及 `docs-search` CLI 已完成本机真实模型联合验收；满管道输出取消问题已修复，复审通过，Owner 已授权提交。尚未接入 Agent，不代表已具备引用、拒答或完整 RAG 能力。**
 
 当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。四个 GET 可以读取会话、分页消息、最近 Run 和 Run 详情；重启且没有模型 Key 时仍可查询。`/agent` 仍是无状态临时执行，不写数据库。尚无 RAG、流式输出、多轮上下文或运行恢复。
 
@@ -125,7 +125,51 @@ config.Load -> signal.NotifyContext -> buildAgent（可无 Key）
 
 文档、版本和 Chunk 通过包含 `tenant_id` 的复合主外键关联；当前版本外键延迟到事务提交时检查。三表包含内容大小、摘要格式、来源区间、序号及 1024 维向量等基本约束，不增加级联删除或向量索引。
 
-Store 已提供 `GetDocumentImportState` 与 `PublishDocumentVersion`：单次查询读取一致状态，发布前校验原文/摘要及 Chunk 完整性，在短事务内原子保存版本与向量并切换指针，支持重复请求和历史重用、修订号冲突检查；提交确认丢失单独返回结果未知，不自动重试。已有版本和 Chunk 不经 Store 更新，但不禁止持有数据库写权限者直接 SQL 修改。当前有本地导入 CLI，没有文档读写 HTTP API 或检索接线。
+Store 已提供 `GetDocumentImportState` 与 `PublishDocumentVersion`：单次查询读取一致状态，发布前校验原文/摘要及 Chunk 完整性，在短事务内原子保存版本与向量并切换指针，支持重复请求和历史重用、修订号冲突检查；提交确认丢失单独返回结果未知，不自动重试。已有版本和 Chunk 不经 Store 更新，但不禁止持有数据库写权限者直接 SQL 修改。当前有本地导入及检索 CLI，没有文档读写 HTTP API 或 Agent 检索接线。
+
+`Store.SearchDocumentChunks` 已支持接收 1024 维有限、非全零向量及模型身份，以单条只读 SQL 查询指定租户的当前版本 Chunk。模型名、摘要、维度先过滤，再按余弦距离升序取 1～20 条；同距按文档 ID、版本 ID 的 C 顺序及 Chunk 序号排序。返回完整原文、标题路径、字节/行号来源和距离，不返回向量、不设置相关性阈值；空候选返回非 nil 空切片，查询、扫描、非有限距离或取消失败返回错误和 nil 结果，不返回部分成功。查询不迁移、不写库，结果仅代表该语句快照。步骤与验证记录见[第三阶段计划](z_docs/plan/week3-stage3-document-vector-search.md)。
+
+`document.NewSearcher(st, embeddingConfig, timeout)` 构造内部检索器，`Search(ctx, tenantID, query, limit)` 串联单条问题向量化与 Store 查询。问题必须为有效 UTF-8、无 NUL，原始输入最多 8 KiB，修剪首尾空白后为 1～200 个字符；Limit 为 1～20，非法输入在联网前拒绝。租户按原值匹配，问题不拼接提示词、不拆批或截断。导入器和检索器共用固定模型身份及批次校验；模型故障不会变成成功空结果，不重试、不在推理期间持有数据库事务。
+
+`DOCUMENT_SEARCH_TIMEOUT` 默认 `90s`，覆盖整次问题向量化与数据库查询；`docs-search` 从配置加载后、打开数据库前开始计时，并覆盖结果管道写入。模型和数据库的单次超时仍独立生效，进入数据库阶段不重置总预算。所有入口加载配置时均校验该值，但 `cmd/server` 不构造检索器。确定性测试使用真实客户端 + HTTP Fake + PostgreSQL/pgvector 隔离 schema；真实 Ollama 检索验收另行显式开启，结果分开记录。HTTP 与 Agent 检索接线尚未实现。
+
+本地检索已导入的当前文档：
+
+```bash
+env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/docs-search \
+  -query '项目如何导入文档？' -limit 5
+```
+
+- 复用现有数据库与固定 Embedding 配置，租户固定为 `local`；`-limit` 默认 5、允许 1～20。
+- `-query` 可能出现在 shell 历史和进程参数中，只建议使用非敏感问题。拒绝未知、重复、位置参数及非法输入，帮助和输入错误不联网。
+- 搜索不执行迁移或导入，缺表明确失败。先通过既有迁移/导入流程准备数据库；当前开发库未导入文档时，正常结果为空。
+- stdout 仅输出一个 JSON：`{"hits":[...]}`。每条包含 `document_id`、`version_id`、`sequence`、`heading_path`、`start_byte`、`end_byte`、`start_line`、`end_line`、`content`、`distance`；来源和正文不截断，不返回向量或问题，无候选为 `{"hits":[]}`。
+- 不设相关性阈值；命中不代表证据足够回答。完整正文是显式请求的业务输出，不写入 stderr 或日志，请自行保护输出文件与管道。
+- 帮助/成功退出 0，失败退出 1；stderr 仅包含脱敏诊断。结果全部编码成功后才写 stdout，短写或断管不重试，已写字节无法撤回；SIGINT/SIGTERM 可取消在途查询及阻塞的 stdout 管道写入（含帮助输出）。失败诊断有独立的 1 秒管道输出预算，stderr 满时也退出 1，但不保证诊断送达。普通文件写入仅在前后检查取消，不保证中断内核中阻塞的磁盘 I/O。
+
+CLI 定向验证（真实测试库隔离 schema + HTTP Fake + 真实子进程，不调用 Ollama）：
+
+```bash
+env -u GOROOT DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go test ./cmd/docs-search -race -count=3 -timeout=180s
+```
+
+未设置 `DATABASE_TEST_URL` 时普通数据库与子进程集成用例明确 Skip，不计为真实数据库验证。
+
+显式运行真实检索验收：
+
+```bash
+env -u GOROOT DOCUMENT_SEARCH_REAL_TEST=1 \
+  DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go test ./cmd/docs-search \
+  -run '^TestRealDocumentSearchAcceptance$' -race -count=1 -timeout=5m -v
+```
+
+该用例固定访问本机 `http://127.0.0.1:11434` 的已核验 BGE-M3，不继承 `.env` 中的模型地址或密钥。真实 Importer 在隔离 schema 导入非敏感夹具后关闭写入连接，再启动新的搜索 CLI 进程，核对空库、原文片段自检索、完整来源、租户隔离、更新排除旧版、历史恢复及全表只读性。仅返回 503 的故障探针单独验证失败分类与不重试，不提供模型结果。
+
+`DOCUMENT_SEARCH_REAL_TEST` 未设置或为 `0` 时明确 Skip；设为 `1` 后缺测试库、Ollama、匹配模型或所需 pgvector 环境必须失败，其他值也失败，不自动降级为 Fake。
+
+2026-12-04 已在 Ollama `0.40.19`、`bge-m3:latest`（固定摘要、1024 维）、PostgreSQL `17.12`、pgvector `0.8.7/public` 上通过真实检索验收。自检索使用与导入相同的片段原文，允许 `1e-4` 距离浮点误差；这不是相关性过滤阈值或 Recall@5 质量标准。不证明其他版本兼容、数据库重启恢复、自然语言召回质量、引用或拒答能力；未重启服务、未向开发库导入文档。实施与验证记录见[第 3 周第 3 阶段方案](z_docs/plan/week3-stage3-document-vector-search.md)。
 
 第 1、3 步的数据库测试在独立 schema 中执行并清理；经 Owner 授权启动服务后，开发库已应用文档迁移。第 3 步收尾核对开发库三表仍为空，没有向开发库导入文档。
 

@@ -5,26 +5,20 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"strings"
 	"time"
 
 	"agent-v2/internal/embedding"
 	"agent-v2/internal/store"
 )
 
-// 当前阶段只接受已经验收的模型身份，不能仅凭相同维度混用不同模型。
 const (
-	importModel      = "bge-m3:latest"
-	importDigest     = "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab"
-	importDimensions = 1024
 	importBatchSize  = 16
 	importBatchBytes = 64 << 10
 )
 
 var (
-	ErrImportConfig   = errors.New("document: import requires a store, positive timeout and the verified embedding model")
-	ErrImportContext  = errors.New("document: import context must not be nil")
-	ErrEmbeddingBatch = errors.New("document: embedding batch does not match the version identity or chunks")
+	ErrImportConfig  = errors.New("document: import requires a store, positive timeout and the verified embedding model")
+	ErrImportContext = errors.New("document: import context must not be nil")
 )
 
 // Importer 只编排内存文档的导入，不负责文件、配置和 Store 生命周期。
@@ -37,8 +31,7 @@ type Importer struct {
 
 // NewImporter 在联网前拒绝与固定版本契约不兼容的配置。
 func NewImporter(st *store.Store, cfg embedding.Config, timeout time.Duration) (*Importer, error) {
-	if st == nil || timeout <= 0 || strings.TrimSpace(cfg.Model) != importModel ||
-		strings.ToLower(strings.TrimSpace(cfg.Digest)) != importDigest || cfg.Dimensions != importDimensions {
+	if st == nil || timeout <= 0 || !matchesEmbeddingConfig(cfg) {
 		return nil, ErrImportConfig
 	}
 	client, err := embedding.NewClient(cfg)
@@ -64,7 +57,7 @@ func (i *Importer) Import(ctx context.Context, tenantID, documentID, source, for
 	sum := sha256.Sum256([]byte(source))
 	key := store.DocumentVersionKey{
 		FileHash: hex.EncodeToString(sum[:]), Format: format, ChunkingStrategy: ChunkingStrategy,
-		EmbeddingModel: importModel, EmbeddingDigest: importDigest, EmbeddingDimensions: importDimensions,
+		EmbeddingModel: embeddingModel, EmbeddingDigest: embeddingDigest, EmbeddingDimensions: embeddingDimensions,
 	}
 	versionID, err := key.ID()
 	if err != nil {
@@ -132,14 +125,10 @@ func (i *Importer) embedChunks(ctx context.Context, chunks []Chunk) ([]store.Doc
 		if err != nil {
 			return nil, importFailure("embed chunks", err)
 		}
-		if batch.Model != importModel || batch.Digest != importDigest ||
-			batch.Dimensions != importDimensions || len(batch.Vectors) != len(inputs) {
-			return nil, importFailure("validate embeddings", ErrEmbeddingBatch)
+		if err := validateEmbeddingBatch(batch, len(inputs)); err != nil {
+			return nil, importFailure("validate embeddings", err)
 		}
 		for offset, vector := range batch.Vectors {
-			if len(vector) != importDimensions {
-				return nil, importFailure("validate embeddings", ErrEmbeddingBatch)
-			}
 			c := chunks[start+offset]
 			result[start+offset] = store.DocumentChunk{
 				Sequence: c.Sequence, HeadingPath: c.HeadingPath,

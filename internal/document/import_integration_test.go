@@ -155,7 +155,7 @@ func TestIntegrationImportLifecycle(t *testing.T) {
 		Scan(&content, &model, &digest, &dimensions, &strategy); err != nil {
 		t.Fatal("read published version failed")
 	}
-	if content != source || model != importModel || digest != importDigest || dimensions != importDimensions || strategy != ChunkingStrategy {
+	if content != source || model != embeddingModel || digest != embeddingDigest || dimensions != embeddingDimensions || strategy != ChunkingStrategy {
 		t.Fatal("persisted source or identity changed")
 	}
 	rows, err := db.probe.Query(ctx, `select sequence,heading_path,start_byte,end_byte,start_line,end_line,content,embedding::real[]
