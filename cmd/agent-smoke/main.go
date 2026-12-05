@@ -18,6 +18,7 @@ import (
 	"agent-v2/internal/config"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/structuredoutput"
+	"agent-v2/internal/tool"
 )
 
 // defaultQuestion 是 smoke 默认问题。
@@ -56,7 +57,8 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	chain, err := agent.New(ctx, client)
+	// smoke 只演示时间工具，不连接数据库，也不提供内置文档搜索回退。
+	chain, err := agent.New(ctx, client, tool.NewExecutor(nil))
 	if err != nil {
 		return err
 	}

@@ -15,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"agent-v2/internal/document"
+	"agent-v2/internal/embedding"
 	"agent-v2/internal/llm"
+	"agent-v2/internal/store"
 	"agent-v2/internal/structuredoutput"
 	"agent-v2/internal/tool"
 )
@@ -210,8 +213,91 @@ func questionFrom(user string) string {
 }
 
 func TestNewRejectsNilClient(t *testing.T) {
-	if _, err := New(context.Background(), nil); err == nil {
-		t.Fatal("New() error = nil, want an error")
+	agent, err := New(context.Background(), nil, tool.NewExecutor(nil))
+	if err == nil || agent != nil {
+		t.Fatalf("New() = (%v, %v), want nil Agent and an error", agent, err)
+	}
+}
+
+func TestNewRejectsNilExecutor(t *testing.T) {
+	var typedNil *tool.Executor
+	for _, tc := range []struct {
+		name     string
+		executor *tool.Executor
+	}{
+		{name: "nil", executor: nil},
+		{name: "typed_nil", executor: typedNil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream, client := newFakeUpstream(t)
+			agent, err := New(context.Background(), client, tc.executor)
+			if err == nil || agent != nil {
+				t.Fatalf("New() = (%v, %v), want nil Agent and an error", agent, err)
+			}
+			if got := upstream.count(); got != 0 {
+				t.Fatalf("model calls = %d, want 0 for missing dependency", got)
+			}
+		})
+	}
+}
+
+func TestNewDoesNotCallModel(t *testing.T) {
+	upstream, client := newFakeUpstream(t)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	if err != nil || agent == nil {
+		t.Fatalf("New() = (%v, %v), want non-nil Agent and nil error", agent, err)
+	}
+	if got := upstream.count(); got != 0 {
+		t.Fatalf("model calls = %d, want 0 during construction", got)
+	}
+}
+
+func TestAgentUsesInjectedExecutor(t *testing.T) {
+	upstream, client := newFakeUpstream(t,
+		chatReply(`{"summary":"检索 Eino 文档"}`),
+		toolReply(tool.NameSearchProjectDocs, `{"query":"Eino"}`),
+		answerDecision(),
+		chatReply(`{"answer":"没有找到文档。"}`),
+	)
+
+	// 注入真实 Searcher 和拒绝请求的 HTTP Fake：只有使用传入执行器才会调用它。
+	// 不需要数据库，因为身份查询失败后必须停止，不能回退或继续生成回答。
+	var calls atomic.Int32
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "private-embedding-response")
+	}))
+	defer fake.Close()
+	searcher, err := document.NewSearcher(&store.Store{}, embedding.Config{
+		BaseURL: fake.URL, Model: "bge-m3:latest",
+		Digest:     "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
+		Dimensions: 1024, Timeout: time.Second,
+	}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := New(context.Background(), client, tool.NewExecutor(searcher))
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	result, err := agent.Run(context.Background(), "查找 Eino 文档")
+	var modelErr *embedding.Error
+	if !errors.Is(err, tool.ErrToolFailed) || !errors.As(err, &modelErr) || modelErr.Code != embedding.CodeRateLimited {
+		t.Fatalf("Run() error = %v, want the injected embedding failure", err)
+	}
+	if got := upstream.count(); got != 2 || calls.Load() != 1 {
+		t.Fatal("injected dependency was ignored or execution continued after failure")
+	}
+	stageErr := stageErrorOf(t, err)
+	if stageErr.Stage != StageTool || stageErr.Op != opExecute || result.ToolCalls != nil || result.Answer.Answer != "" {
+		t.Fatal("tool failure lost its stage or returned a partial result")
+	}
+	if strings.Contains(err.Error(), "private-") {
+		t.Fatal("tool error leaked supplier response")
+	}
+	if !strings.Contains(messagesOf(t, upstream.at(t, 1))[0].Content, tool.NameSearchProjectDocs) {
+		t.Fatal("configured search is missing from the trusted catalog")
 	}
 }
 
@@ -222,7 +308,7 @@ func TestAgentRunSucceeds(t *testing.T) {
 		chatReply(`{"answer":"结构化输出便于程序校验。"}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -264,10 +350,11 @@ func TestAgentRunSucceeds(t *testing.T) {
 		t.Fatalf("call 1 stage = %s, want %s", got, StageToolDecision)
 	}
 	decision := messagesOf(t, upstream.at(t, 1))
-	for _, name := range []string{tool.NameGetCurrentTime, tool.NameSearchProjectDocs} {
-		if !strings.Contains(decision[0].Content, name) {
-			t.Fatalf("decision system message missing tool %q", name)
-		}
+	if !strings.Contains(decision[0].Content, tool.NameGetCurrentTime) {
+		t.Fatal("decision system message missing the time tool")
+	}
+	if strings.Contains(decision[0].Content, tool.NameSearchProjectDocs) {
+		t.Fatal("time-only executor must not advertise document search")
 	}
 	if strings.Contains(decision[0].Content, "为什么结构化输出便于校验") {
 		t.Fatal("question must not be embedded in the decision system message")
@@ -322,7 +409,7 @@ func TestAgentRunSucceeds(t *testing.T) {
 func TestAgentRejectsEmptyQuestion(t *testing.T) {
 	upstream, client := newFakeUpstream(t, chatReply(`{"summary":"unused"}`))
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -340,7 +427,7 @@ func TestAgentRejectsEmptyQuestion(t *testing.T) {
 func TestAgentAnalysisModelError(t *testing.T) {
 	upstream, client := newFakeUpstream(t, reply{status: http.StatusInternalServerError, body: `{"error":"boom"}`})
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -378,7 +465,7 @@ func TestAgentAnalysisDecodeError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, client := newFakeUpstream(t, chatReply(tt.content), chatReply(`{"action":"answer"}`))
 
-			agent, err := New(context.Background(), client)
+			agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 			if err != nil {
 				t.Fatalf("New() error = %v, want nil", err)
 			}
@@ -404,7 +491,7 @@ func TestAgentDecisionModelError(t *testing.T) {
 		reply{status: http.StatusInternalServerError, body: `{"error":"boom"}`},
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -439,7 +526,7 @@ func TestAgentDecisionDecodeError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, client := newFakeUpstream(t, chatReply(`{"summary":"摘要"}`), chatReply(tt.content))
 
-			agent, err := New(context.Background(), client)
+			agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 			if err != nil {
 				t.Fatalf("New() error = %v, want nil", err)
 			}
@@ -467,7 +554,7 @@ func TestAgentContinueThenAnswer(t *testing.T) {
 		chatReply(`{"answer":"答案"}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -508,7 +595,7 @@ func TestAgentExecutesToolOnce(t *testing.T) {
 		chatReply(`{"answer":"上海现在是 18 点。"}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -570,7 +657,7 @@ func TestAgentUnknownToolFails(t *testing.T) {
 		chatReply(`{"action":"call_tool","tool_name":"rm_rf","arguments":{}}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -601,7 +688,7 @@ func TestAgentAnswerModelError(t *testing.T) {
 		reply{status: http.StatusInternalServerError, body: `{"error":"boom"}`},
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -640,7 +727,7 @@ func TestAgentAnswerDecodeError(t *testing.T) {
 				chatReply(tt.content),
 			)
 
-			agent, err := New(context.Background(), client)
+			agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 			if err != nil {
 				t.Fatalf("New() error = %v, want nil", err)
 			}
@@ -663,7 +750,7 @@ func TestAgentAnswerDecodeError(t *testing.T) {
 func TestAgentPropagatesCancellationBeforeRun(t *testing.T) {
 	upstream, client := newFakeUpstream(t, chatReply(`{"summary":"不会被用到"}`))
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -706,7 +793,7 @@ func TestAgentStopsAfterCancellationDuringFirstModel(t *testing.T) {
 		t.Fatalf("llm.NewClient() error = %v, want nil", err)
 	}
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -747,7 +834,7 @@ func TestAgentReusesChainWithoutStateLeak(t *testing.T) {
 		chatReply(`{"answer":"第二次答案"}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -794,7 +881,7 @@ func TestAgentErrorsDoNotLeakModelContent(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, chatReply(marker+" 这不是 JSON"))
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -837,7 +924,7 @@ func TestAgentConcurrentRunsAreIsolated(t *testing.T) {
 		}
 	}
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -882,23 +969,24 @@ func TestAgentConcurrentRunsAreIsolated(t *testing.T) {
 
 // TestAgentEndToEndToolLoop 用一次真实 Run 串起整条新增链路：
 // 结构化决策解码 -> 运行时循环（continue + 两次工具）-> Executor 白名单与参数校验
-// -> 两个只读工具 -> 工具证据累积 -> 最终回答解析。
+// -> 两次时间工具 -> 工具证据累积 -> 最终回答解析。
+// 文档搜索的完整 Agent/Run 联合回归在本阶段第 3 步补充。
 func TestAgentEndToEndToolLoop(t *testing.T) {
 	upstream, client := newFakeUpstream(t,
-		chatReply(`{"summary":"先查时间再查文档"}`),
+		chatReply(`{"summary":"查询两个时区的时间"}`),
 		chatReply(`{"action":"continue"}`),
 		chatReply(`{"action":"call_tool","tool_name":"get_current_time","arguments":{"timezone":"Asia/Shanghai"}}`),
-		chatReply(`{"action":"call_tool","tool_name":"search_project_docs","arguments":{"query":"Eino"}}`),
+		chatReply(`{"action":"call_tool","tool_name":"get_current_time","arguments":{"timezone":"UTC"}}`),
 		chatReply(`{"action":"answer"}`),
-		chatReply(`{"answer":"上海现在 10 点，agent-v2 用 Go 与 Eino 构建。"}`),
+		chatReply(`{"answer":"已查询上海和 UTC 时间。"}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "现在几点，项目用什么技术栈")
+	result, err := agent.Run(context.Background(), "请查询上海和 UTC 当前时间")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -909,10 +997,10 @@ func TestAgentEndToEndToolLoop(t *testing.T) {
 	}
 
 	// 结果解析与记录。
-	if result.Analysis.Summary != "先查时间再查文档" {
+	if result.Analysis.Summary != "查询两个时区的时间" {
 		t.Fatalf("Summary = %q", result.Analysis.Summary)
 	}
-	if result.Answer.Answer != "上海现在 10 点，agent-v2 用 Go 与 Eino 构建。" {
+	if result.Answer.Answer != "已查询上海和 UTC 时间。" {
 		t.Fatalf("Answer = %q", result.Answer.Answer)
 	}
 	if len(result.ToolCalls) != 2 {
@@ -942,25 +1030,16 @@ func TestAgentEndToEndToolLoop(t *testing.T) {
 		t.Fatalf("current_time = %q, want RFC3339: %v", timeOutput.CurrentTime, err)
 	}
 
-	// 第二个工具：命中内置语料。
-	searchCall := result.ToolCalls[1]
-	if searchCall.ToolName != tool.NameSearchProjectDocs {
-		t.Fatalf("ToolCalls[1].ToolName = %q", searchCall.ToolName)
+	// 第二次工具调用使用不同参数，结果不能复用上一次的时区。
+	secondCall := result.ToolCalls[1]
+	if secondCall.ToolName != tool.NameGetCurrentTime || string(secondCall.Arguments) != `{"timezone":"UTC"}` {
+		t.Fatal("second tool call changed")
 	}
-	var searchOutput struct {
-		Documents []struct {
-			ID string `json:"id"`
-		} `json:"documents"`
-		Truncated bool `json:"truncated"`
+	if json.Unmarshal(secondCall.Output, &timeOutput) != nil || timeOutput.Timezone != "UTC" {
+		t.Fatal("second output did not use UTC")
 	}
-	if err := json.Unmarshal(searchCall.Output, &searchOutput); err != nil {
-		t.Fatalf("search output is not valid JSON: %v", err)
-	}
-	if len(searchOutput.Documents) == 0 {
-		t.Fatal("search returned no documents")
-	}
-	if searchOutput.Truncated {
-		t.Fatal("truncated = true for the builtin corpus")
+	if _, err := time.Parse(time.RFC3339, timeOutput.CurrentTime); err != nil {
+		t.Fatal("second output has invalid timestamp")
 	}
 
 	// 证据累积：第二次工具后的决策要看到第一个工具结果，最后一次决策要看到两条。
@@ -968,12 +1047,12 @@ func TestAgentEndToEndToolLoop(t *testing.T) {
 	if !strings.Contains(afterFirstTool, tool.NameGetCurrentTime) || !strings.Contains(afterFirstTool, "Asia/Shanghai") {
 		t.Fatalf("decision after first tool = %q, want the first tool evidence", afterFirstTool)
 	}
-	if strings.Contains(afterFirstTool, tool.NameSearchProjectDocs) {
+	if strings.Contains(afterFirstTool, `"timezone":"UTC"`) {
 		t.Fatalf("decision after first tool = %q, must not contain the second tool yet", afterFirstTool)
 	}
 
 	lastDecision := messagesOf(t, upstream.at(t, 4))[1].Content
-	for _, want := range []string{tool.NameGetCurrentTime, tool.NameSearchProjectDocs, "agent-v2-overview"} {
+	for _, want := range []string{tool.NameGetCurrentTime, `"timezone":"Asia/Shanghai"`, `"timezone":"UTC"`} {
 		if !strings.Contains(lastDecision, want) {
 			t.Fatalf("last decision = %q, want %q", lastDecision, want)
 		}
@@ -981,7 +1060,7 @@ func TestAgentEndToEndToolLoop(t *testing.T) {
 
 	// 最终回答携带两条工具结果，且没有上限标记。
 	final := messagesOf(t, upstream.at(t, 5))[1].Content
-	for _, want := range []string{tool.NameGetCurrentTime, tool.NameSearchProjectDocs} {
+	for _, want := range []string{tool.NameGetCurrentTime, `"timezone":"Asia/Shanghai"`, `"timezone":"UTC"`} {
 		if !strings.Contains(final, want) {
 			t.Fatalf("final message = %q, want %q", final, want)
 		}
@@ -1009,7 +1088,7 @@ func TestAgentRejectsAmbiguousDecision(t *testing.T) {
 		chatReply(`{"action":"answer","action":"call_tool","tool_name":"get_current_time","arguments":{}}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -1045,7 +1124,7 @@ func TestAgentRejectsCaseVariantDecision(t *testing.T) {
 		chatReply(`{"action":"answer","Action":"call_tool","tool_name":"get_current_time","arguments":{}}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -1080,7 +1159,7 @@ func TestAgentAggregatesUsageAcrossModelCalls(t *testing.T) {
 		chatReplyWithUsage(`{"answer":"最终答案"}`, 30, 20),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -1109,7 +1188,7 @@ func TestAgentAggregatesUsageWithToolCalls(t *testing.T) {
 		chatReplyWithUsage(`{"answer":"最终答案"}`, 40, 20),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -1140,7 +1219,7 @@ func TestAgentMissingUsageReturnsNil(t *testing.T) {
 		chatReplyWithUsage(`{"answer":"最终答案"}`, 30, 20),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -1163,7 +1242,7 @@ func TestAgentUsageOverflowFails(t *testing.T) {
 		chatReplyWithUsage(`{"action":"answer"}`, 1, 0),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -1216,7 +1295,7 @@ func TestAgentConcurrentUsageIsolation(t *testing.T) {
 		}
 	}
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}

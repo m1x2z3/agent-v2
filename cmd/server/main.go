@@ -1,6 +1,6 @@
 // Command server 启动 agent-v2 的 HTTP 服务。
 //
-// 启动顺序：配置 -> 模型（可选）-> PostgreSQL 连接与迁移 -> HTTP 监听。
+// 启动顺序：配置 -> PostgreSQL 连接与迁移 -> Agent/检索器（可选）-> HTTP 监听。
 // 数据库是必需依赖：连接或迁移失败时服务在监听端口前退出。
 package main
 
@@ -17,9 +17,11 @@ import (
 
 	"agent-v2/internal/agent"
 	"agent-v2/internal/config"
+	"agent-v2/internal/document"
 	"agent-v2/internal/httpapi"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
+	"agent-v2/internal/tool"
 )
 
 func main() {
@@ -34,10 +36,10 @@ func main() {
 
 // buildAgent 在配置了 API Key 时构造一次 Agent。
 //
-// 未配置模型时返回 nil（不调用 llm.NewClient、不发起网络请求），
+// 未配置模型时返回 nil（不构造模型客户端或检索器、不发起网络请求），
 // 服务仍可启动，/health 返回 200，/agent 与 POST /conversations/{id}/runs
 // 返回 503 MODEL_NOT_CONFIGURED。
-func buildAgent(cfg config.Config, logger *slog.Logger) (*agent.Agent, error) {
+func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, logger *slog.Logger) (*agent.Agent, error) {
 	if strings.TrimSpace(cfg.LLM.APIKey) == "" {
 		logger.Info("model is not configured",
 			"effect", "POST /agent and POST /conversations/{id}/runs return 503 MODEL_NOT_CONFIGURED",
@@ -50,7 +52,12 @@ func buildAgent(cfg config.Config, logger *slog.Logger) (*agent.Agent, error) {
 		return nil, fmt.Errorf("build llm client: %w", err)
 	}
 
-	runner, err := agent.New(context.Background(), client)
+	// 只校验检索配置，不探测 Ollama；离线只在模型实际选择搜索时影响请求。
+	searcher, err := document.NewSearcher(st, cfg.Embedding, cfg.DocumentSearchTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("build document searcher: %w", err)
+	}
+	runner, err := agent.New(ctx, client, tool.NewExecutor(searcher))
 	if err != nil {
 		return nil, fmt.Errorf("build agent: %w", err)
 	}
@@ -61,7 +68,7 @@ func buildAgent(cfg config.Config, logger *slog.Logger) (*agent.Agent, error) {
 // run 启动 HTTP 服务并阻塞，直到收到 SIGINT/SIGTERM 或监听失败。
 //
 // 返回 nil 表示按信号正常退出；返回错误表示配置、监听或优雅退出失败。
-// 启动顺序固定为：配置 -> 模型（可选）-> 数据库连接与迁移 -> HTTP 监听。
+// 启动顺序固定为：配置 -> 数据库连接与迁移 -> Agent/检索器（可选）-> HTTP 监听。
 func run(logger *slog.Logger) error {
 	// 配置：进程环境变量 > 项目根目录 .env > 代码默认值。
 	// 这一层只解析与校验，不建立任何连接；失败直接放弃启动。
@@ -74,14 +81,6 @@ func run(logger *slog.Logger) error {
 	// 也让下面的 select 进入优雅退出分支。defer stop 负责注销信号处理器。
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	// 模型客户端：配置了 LLM_API_KEY 时构造一次（编译 Eino Chain），
-	// 未配置时返回 nil（不发起网络请求），/agent 会返回 503；
-	// 模型不可用不阻塞服务启动。
-	agentRunner, err := buildAgent(cfg, logger)
-	if err != nil {
-		return err
-	}
 
 	// 数据库连接：按 DATABASE_MAX_CONNS 建连接池，并用 DATABASE_TIMEOUT
 	// 做一次 Ping。失败即返回，服务不会进入监听状态；
@@ -99,6 +98,13 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	logger.Info("database migrated")
+
+	// 检索器复用已准备好的 Store；构造失败时 defer 仍释放连接池，不进入监听。
+	// 无 Key 时不构造 Agent/Searcher，但健康检查和持久化查询仍可使用。
+	agentRunner, err := buildAgent(ctx, cfg, storeDB, logger)
+	if err != nil {
+		return err
+	}
 
 	// HTTP 处理链：NewHandler 校验 AGENT_REQUEST_TIMEOUT 必须大于 0；
 	// 该值同时约束请求体读取与 Agent 执行的总预算。

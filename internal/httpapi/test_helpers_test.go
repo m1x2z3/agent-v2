@@ -18,6 +18,7 @@ import (
 	"agent-v2/internal/agent"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
+	"agent-v2/internal/tool"
 )
 
 var conversationTestTime = time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
@@ -575,7 +576,7 @@ func newExecutingRunHandlerWithConfig(
 	model, client := newFakeModel(t, replies...)
 	model.withUsage = true
 
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}

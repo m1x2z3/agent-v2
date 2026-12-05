@@ -12,6 +12,7 @@ import (
 
 	"agent-v2/internal/agent"
 	"agent-v2/internal/store"
+	"agent-v2/internal/tool"
 )
 
 // newRunTestHandler 构造没有 Agent 的 handler，用于校验类用例。
@@ -293,7 +294,7 @@ func TestCreateRunAgentFailure(t *testing.T) {
 	model.withUsage = true
 	model.statuses = []int{http.StatusOK, http.StatusInternalServerError}
 
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v", err)
 	}
@@ -331,7 +332,7 @@ func TestCreateRunRateLimited(t *testing.T) {
 	model.withUsage = true
 	model.statuses = []int{http.StatusOK, http.StatusTooManyRequests}
 
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v", err)
 	}
@@ -559,7 +560,7 @@ func TestCreateRunLogsOriginalRunID(t *testing.T) {
 	model, client := newFakeModel(t,
 		`{"summary":"摘要"}`, `{"action":"answer"}`, `{"answer":"最终答案"}`)
 	model.withUsage = true
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v", err)
 	}
@@ -926,7 +927,7 @@ func TestCreateRunWithoutUsageKeepsTokensNull(t *testing.T) {
 	model, client := newFakeModel(t,
 		`{"summary":"摘要"}`, `{"action":"answer"}`, `{"answer":"最终答案"}`)
 	// 不使用 usage：Result.Usage 为 nil，FinishRun 收到 nil TokenUsage。
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v", err)
 	}

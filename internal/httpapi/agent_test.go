@@ -19,7 +19,11 @@ import (
 	"time"
 
 	"agent-v2/internal/agent"
+	"agent-v2/internal/document"
+	"agent-v2/internal/embedding"
 	"agent-v2/internal/llm"
+	"agent-v2/internal/store"
+	"agent-v2/internal/tool"
 )
 
 var (
@@ -27,12 +31,101 @@ var (
 	runIDPattern     = regexp.MustCompile(`^run_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 )
 
+func TestAgentSearchFailureMapping(t *testing.T) {
+	for _, mode := range []string{"rate limited", "upstream", "search timeout", "request timeout", "canceled", "invalid arguments"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				switch mode {
+				case "search timeout", "request timeout":
+					<-r.Context().Done()
+				case "canceled":
+					cancel()
+					<-r.Context().Done()
+				default:
+					status := http.StatusServiceUnavailable
+					if mode == "rate limited" {
+						status = http.StatusTooManyRequests
+					}
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "private-embedding-response")
+				}
+			}))
+			defer fake.Close()
+			searchTimeout, requestTimeout := time.Second, 5*time.Second
+			if mode == "search timeout" {
+				searchTimeout = 100 * time.Millisecond
+			}
+			if mode == "request timeout" {
+				requestTimeout = 500 * time.Millisecond
+			}
+			searcher, err := document.NewSearcher(&store.Store{}, embedding.Config{
+				BaseURL: fake.URL, Model: "bge-m3:latest",
+				Digest:     "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
+				Dimensions: 1024, Timeout: 10 * time.Second,
+			}, searchTimeout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			arguments := `{"query":"private-query"}`
+			if mode == "invalid arguments" {
+				arguments = `{"query":"private-query","tenant_id":"other"}`
+			}
+			model, client := newFakeModel(t,
+				`{"summary":"private-summary"}`,
+				`{"action":"call_tool","tool_name":"search_project_docs","arguments":`+arguments+`}`,
+				`{"action":"answer"}`, `{"answer":"must not be generated"}`,
+			)
+			runner, err := agent.New(context.Background(), client, tool.NewExecutor(searcher))
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger, logs := capturedLogger()
+			handler, err := NewHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(requestTimeout))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, agentPath, strings.NewReader(`{"question":"private-question"}`)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			wantCalls := int32(1)
+			if mode == "invalid arguments" {
+				wantCalls = 0
+			}
+			if calls.Load() != wantCalls || model.callCount() != 2 {
+				t.Fatal("tool failure retried, fell back or continued model generation")
+			}
+			if strings.Contains(logs.String(), "private-") || strings.Contains(logs.String(), testAPIKey) {
+				t.Fatal("search failure leaked sensitive data into logs")
+			}
+			if mode == "canceled" {
+				if rec.Body.Len() != 0 {
+					t.Fatal("canceled request wrote a response")
+				}
+				return
+			}
+			wantStatus, wantCode := http.StatusBadGateway, codeAgentFailed
+			if mode == "request timeout" {
+				wantStatus, wantCode = http.StatusGatewayTimeout, codeRequestTimeout
+			}
+			if rec.Code != wantStatus || !strings.Contains(rec.Body.String(), wantCode) ||
+				strings.Contains(rec.Body.String(), "private-") {
+				t.Fatalf("search failure mapping status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
 // newTestHandler 构造一个使用真实 Agent + 假上游的 Handler。
 func newTestHandler(t *testing.T, replies ...string) (*Handler, *fakeModel) {
 	t.Helper()
 
 	model, client := newFakeModel(t, replies...)
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
@@ -333,7 +426,7 @@ func newTestHandlerWithLogger(t *testing.T, logger *slog.Logger, replies ...stri
 	t.Helper()
 
 	model, client := newFakeModel(t, replies...)
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
@@ -392,7 +485,7 @@ func TestAgentErrorMapping(t *testing.T) {
 			model.statuses = tc.statuses
 			model.mu.Unlock()
 
-			runner, err := agent.New(context.Background(), client)
+			runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 			if err != nil {
 				t.Fatalf("agent.New() error = %v, want nil", err)
 			}
@@ -471,7 +564,7 @@ func TestAgentRequestTimeout(t *testing.T) {
 		t.Fatalf("llm.NewClient() error = %v, want nil", err)
 	}
 
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
@@ -532,7 +625,7 @@ func TestAgentClientCancellation(t *testing.T) {
 		t.Fatalf("llm.NewClient() error = %v, want nil", err)
 	}
 
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
@@ -693,7 +786,7 @@ func TestAgentWritesSingleEndLog(t *testing.T) {
 		model.statuses = []int{http.StatusInternalServerError}
 		model.mu.Unlock()
 
-		runner, err := agent.New(context.Background(), client)
+		runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 		if err != nil {
 			t.Fatalf("agent.New() error = %v, want nil", err)
 		}
@@ -756,7 +849,7 @@ func TestAgentConcurrentRequestsAreIsolated(t *testing.T) {
 		}
 	}
 
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
@@ -893,7 +986,7 @@ func TestAgentUpstream408IsTimeout(t *testing.T) {
 	model.statuses = []int{http.StatusRequestTimeout}
 	model.mu.Unlock()
 
-	runner, err := agent.New(context.Background(), client)
+	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}

@@ -150,13 +150,18 @@ func finalUsage(state runState) *llm.Usage {
 	return &usage
 }
 
-// New 编译调用链。client 为 nil 时直接返回错误，不编译链路、不发起任何网络请求。
-func New(ctx context.Context, client *llm.Client) (*Agent, error) {
+// New 用调用方提供的客户端与执行器编译调用链，不隐式创建工具依赖，也不发起网络请求。
+// 任一依赖为 nil 时直接返回错误，不编译链路。
+func New(ctx context.Context, client *llm.Client, executor *tool.Executor) (*Agent, error) {
 	if client == nil {
 		return nil, errors.New("agent: client must not be nil")
 	}
+	// 先检查具体指针，避免带类型的 nil 转成运行时接口后绕过 nil 校验。
+	if executor == nil {
+		return nil, errors.New("agent: executor must not be nil")
+	}
 
-	runtime, err := newToolLoopRuntime(client, tool.NewExecutor())
+	runtime, err := newToolLoopRuntime(client, executor)
 	if err != nil {
 		return nil, err
 	}

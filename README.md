@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 2 周已按 Owner 确认闭环；第 3 周第 1 阶段（Embedding 客户端与 pgvector 验收）已审查通过并提交 `7f182b3`。第 2 阶段文档导入与向量持久化已完成本机真实模型联合验收和总体审查，经 Owner 确认并提交 `7dee659`。第 3 阶段四步已实现，Store、内部检索器及 `docs-search` CLI 已完成本机真实模型联合验收；满管道输出取消问题已修复，复审通过，Owner 已授权提交。尚未接入 Agent，不代表已具备引用、拒答或完整 RAG 能力。**
+**第 2 周已闭环。第 3 周前 3 个阶段已审查通过并提交（`7f182b3`、`7dee659`、`9be3ccb`）。第 4 阶段四步已实现：server 的 Agent 搜索已接到 Searcher，Run 全链路回归与本机真实 Ollama 联合验收均已通过，对话模型为 Fake；总体审查通过，Owner 已确认并授权提交，不代表已具备引用、拒答或完整 RAG 能力。** 实施进度见[第四阶段方案](z_docs/plan/week3-stage4-agent-document-search-integration.md)。
 
-当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。四个 GET 可以读取会话、分页消息、最近 Run 和 Run 详情；重启且没有模型 Key 时仍可查询。`/agent` 仍是无状态临时执行，不写数据库。尚无 RAG、流式输出、多轮上下文或运行恢复。
+当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。四个 GET 可以读取会话、分页消息、最近 Run 和 Run 详情；重启且没有模型 Key 时仍可查询。`/agent` 仍是无状态临时执行，不写数据库。文档检索证据已进入 Agent 决策与回答输入，尚无引用校验、无证据拒答、流式输出、多轮上下文或运行恢复。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -62,7 +62,7 @@ Content-Type: application/json
 | `HTTP_ADDR` | `:8080` | HTTP 监听地址 |
 | `HTTP_READ_HEADER_TIMEOUT` | `5s` | 读取请求头超时，必须大于 0 |
 | `HTTP_SHUTDOWN_TIMEOUT` | `10s` | 收到退出信号后等待在途请求结束的上限，必须大于 0 |
-| `AGENT_REQUEST_TIMEOUT` | `6m` | 单个 `POST /agent` 或创建 Run 的整请求上限，必须大于 0 |
+| `AGENT_REQUEST_TIMEOUT` | `15m` | 单个 `POST /agent` 或创建 Run 的整请求上限，必须大于 0；显式环境配置和已有 `.env` 不被覆盖 |
 
 数据库配置（`cmd/server` 和 `embedding-smoke -check-db` 使用；其余 smoke 模式不连接数据库）：
 
@@ -102,9 +102,10 @@ Duration 解析失败或不大于 0 时，进程输出错误并以非零状态�
 迁移文件在 `internal/store/migrations/`，通过 `//go:embed` 打进二进制，运行时不依赖工作目录。`cmd/server` 启动顺序：
 
 ```text
-config.Load -> signal.NotifyContext -> buildAgent（可无 Key）
+config.Load -> signal.NotifyContext
   -> store.Open（Ping）
   -> store.Migrate（首次建表，重复启动幂等）
+  -> buildAgent（有 Key 时构造 Searcher 与 Agent，无 Key 时跳过）
   -> ListenAndServe
 ```
 
@@ -131,7 +132,7 @@ Store 已提供 `GetDocumentImportState` 与 `PublishDocumentVersion`：单次�
 
 `document.NewSearcher(st, embeddingConfig, timeout)` 构造内部检索器，`Search(ctx, tenantID, query, limit)` 串联单条问题向量化与 Store 查询。问题必须为有效 UTF-8、无 NUL，原始输入最多 8 KiB，修剪首尾空白后为 1～200 个字符；Limit 为 1～20，非法输入在联网前拒绝。租户按原值匹配，问题不拼接提示词、不拆批或截断。导入器和检索器共用固定模型身份及批次校验；模型故障不会变成成功空结果，不重试、不在推理期间持有数据库事务。
 
-`DOCUMENT_SEARCH_TIMEOUT` 默认 `90s`，覆盖整次问题向量化与数据库查询；`docs-search` 从配置加载后、打开数据库前开始计时，并覆盖结果管道写入。模型和数据库的单次超时仍独立生效，进入数据库阶段不重置总预算。所有入口加载配置时均校验该值，但 `cmd/server` 不构造检索器。确定性测试使用真实客户端 + HTTP Fake + PostgreSQL/pgvector 隔离 schema；真实 Ollama 检索验收另行显式开启，结果分开记录。HTTP 与 Agent 检索接线尚未实现。
+`DOCUMENT_SEARCH_TIMEOUT` 默认 `90s`，覆盖整次问题向量化与数据库查询；`docs-search` 从配置加载后、打开数据库前开始计时，并覆盖结果管道写入。模型和数据库的单次超时仍独立生效，进入数据库阶段不重置总预算。`cmd/server` 在配置对话模型 Key 时构造 Searcher，Agent 选择 `search_project_docs` 后才真正检索，继承整请求剩余预算。无 Key 时不构造 Agent/Searcher；构造不探测 Ollama，但非法检索配置会使有 Key 的服务启动失败。确定性测试使用真实客户端 + HTTP Fake + PostgreSQL/pgvector 隔离 schema；真实 Ollama 检索验收另行显式开启，不能将此前 CLI 验收算作 Agent 联合验收。
 
 本地检索已导入的当前文档：
 
@@ -230,7 +231,7 @@ psql agent_v2 -c '\dt'
 - 租户固定为 `local`（第 4 周接入真实身份后替换），客户端不能指定 `tenant_id`、ID、`sequence` 或 `role`。
 - 追加消息在一个事务里完成：锁会话行 → 分配 `sequence` → 插入消息 → 更新 `updated_at`；并发追加不会重号。
 - 两个写接口都**不是幂等操作**：客户端重试会创建第二个会话或第二条消息；创建 Run 已支持独立的幂等键协议。
-- 会话/消息写请求使用 `DATABASE_TIMEOUT`（默认 10s）作为整请求上限，与 `/agent` 的 6m 独立。
+- 会话/消息写请求使用 `DATABASE_TIMEOUT`（默认 10s）作为整请求上限，与 `/agent` 的 15m 默认预算独立。
 - 会话与消息可通过下方 GET 查询；历史消息目前只持久化，不会自动进入后续 Run 的 Prompt。
 
 ### 创建 Run（同步执行 + 幂等）
@@ -354,6 +355,42 @@ DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
 
 2026-12-02 实测：本机 PostgreSQL 17.12（Homebrew）下，重启验收连续三次 race 通过，全量普通/race、Store 专项、vet、build、格式与 diff 检查通过，测试 schema 残留为 0。显式移除数据库配置时，集成验收按预期 Skip，不计为通过。此轮未验证真实模型或 Compose PostgreSQL 16；此前的真实模型调用记录不能代替本阶段验收。详细命令与边界见[阶段进度记录](z_docs/plan/week2-stage5-query-api-restart-verification.md)。
 
+### Agent 文档检索链路回归
+
+```bash
+env -u GOROOT DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go test ./cmd/server \
+  -run '^TestIntegration(AgentDocumentSearch|QueryAfterRestart)$' -race -count=3 -v -timeout=180s
+```
+
+`TestIntegrationAgentDocumentSearch` 使用真实服务进程和 PostgreSQL/pgvector 隔离 schema，对话模型及 Embedding 均为确定性 HTTP Fake，不读取项目 `.env`，不向开发库写入文档。通过现有 Importer 导入夹具，覆盖：
+
+- 当前版本、固定 local 租户与 Top-3；空库不回退内置语料，不选择搜索时零 Embedding 请求。
+- 完整正文及来源进入后续决策、回答的 user 消息，不进入 system；不验证模型是否真正理解或遵守文档内容。
+- 工具 JSON、回答、对话 Usage 保存至 Run，Embedding 计量不混入；`/agent` 不写业务表。
+- GET、幂等重放、有 Key 重启重放及无 Key 重启查询保持原结果，零额外模型请求、零数据库写入。
+- Embedding 429/503 与搜索自身超时返回 `502 AGENT_FAILED`，整请求超时返回 `504 REQUEST_TIMEOUT`；失败 Run 保存 `tool/execute`，不生成回答或部分工具记录。
+- 文档三表及迁移记录在检索期间不变，错误响应和进程日志不泄露敏感夹具，测试结束清理 schema 与进程。
+
+2026-12-05，上述两项进程回归在 PostgreSQL `17.12`、pgvector `0.8.7` 上连续三轮 race 通过。未配置 `DATABASE_TEST_URL` 时新增用例明确 Skip，不计为通过。上述第 3 步回归未调用真实 Ollama 或真实对话模型，不代表召回质量、引用、拒答或其他环境兼容性验收。
+
+### Agent 真实 Embedding 验收
+
+```bash
+env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
+  DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go test ./cmd/server \
+  -run '^TestRealAgentDocumentSearchAcceptance$' -race -count=1 -v -timeout=8m
+```
+
+此用例明确使用真实本机 `http://127.0.0.1:11434` 的 Ollama/BGE-M3、真实 PostgreSQL/pgvector 与真实服务进程，**仅对话模型为确定性 Fake**。开关为空或 `0` 时 Skip；`1` 时缺少测试库、Ollama、匹配模型或 pgvector 环境必须失败；其他开关值也失败。测试不读取项目 `.env`，不下载模型，不向开发库导入数据，不重启数据库或 Ollama。
+
+通过 Importer 导入非敏感的当前/历史/外租户文档，用原始片段自检索，核对正文、完整来源和 `1e-4` 距离容差。证据必须进入后续决策与回答的 user 消息，并与 Run 保存的工具 JSON 一致。随后验证查询、幂等重放、有 Key 重启重放及无 Key 重启查询，文档表保持只读，所有读取/重放保持全表快照不变。
+
+测试专用的回环计数转发器不生成或替换向量，只转发真实 Ollama 响应；读取/重放前禁止转发，再断言没有新增请求。每轮共 3 次真实导入向量化、1 次真实问题向量化，对话 Fake 共 4 次调用。真实模型接口的元数据检查单独计数；服务启动不探测 Ollama。
+
+2026-12-05，在 Ollama `0.40.19`、`bge-m3:latest`（固定摘要、1024 维）、PostgreSQL `17.12`、pgvector `0.8.7/public` 上通过首轮和连续三轮 race 验收。自检索容差不是相关性阈值，也不证明自然语言召回质量、真实对话模型回答质量、引用校验、拒答、崩溃恢复或其他版本兼容。此后总体审查重新执行全量及定向验证并通过，Owner 已确认并授权提交；详见[本阶段验证记录](z_docs/plan/week3-stage4-agent-document-search-integration.md)。
+
 已知限制：
 
 - 迁移只校验**文件**的 checksum，不检测库里已有表的结构漂移。表结构变更要新增迁移文件，不要手工改历史表或历史迁移。
@@ -472,12 +509,12 @@ HTTP/1.1 200 OK
 ### HTTP 入口的已知限制
 
 - **handler panic 时日志信息有限**：结束日志写在 `defer` 里，panic 时仍会写出**一条** `status=0`、没有 `code` 的记录，但 panic 原因本身不会进入日志；net/http 负责恢复 panic 并关闭连接。
-- **优雅退出可能被长请求拖长**：`HTTP_SHUTDOWN_TIMEOUT` 默认 `10s`，而在途 `/agent` 请求上限是 `AGENT_REQUEST_TIMEOUT`（6m）。退出时若正好有长请求，`Shutdown` 会超时并以非零状态退出；服务端的短超时与请求级长超时目前没有联动。
+- **优雅退出可能被长请求拖长**：`HTTP_SHUTDOWN_TIMEOUT` 默认 `10s`，而在途 `/agent` 请求上限是 `AGENT_REQUEST_TIMEOUT`（默认 15m）。退出时若正好有长请求，`Shutdown` 会超时并以非零状态退出；服务端的短超时与请求级长超时目前没有联动。
 - **无并发上限与认证**：只保证并发正确性，不限制同时进行的请求数；认证、租户与配额属于后续阶段。
 
 ### 请求超时
 
-`AGENT_REQUEST_TIMEOUT` 是单个 `POST /agent` 或创建 Run 的整请求上限，默认 `6m`：覆盖 10 次模型调用 × 30s 加 6 次工具 × 2s 的理论最坏路径。超过后返回 504 并取消在途的模型/工具工作。该上限同时约束**请求体读取**（连接级读超时），慢速上传的 body 不会无限期占住请求。单次模型调用仍受 `LLM_TIMEOUT` 独立约束。Run 收尾使用脱离请求取消、受 `DATABASE_TIMEOUT` 约束的数据库操作。四个 GET 使用独立的 `DATABASE_TIMEOUT`，不执行 Agent。
+`AGENT_REQUEST_TIMEOUT` 是单个 `POST /agent` 或创建 Run 的整请求上限，默认 `15m`：覆盖默认配置下 10 次模型调用 × 30s 加 6 次检索 × 90s，并留出余量。所有轮次共享预算，不在每轮重置；显式环境配置和本地 `.env` 的原值仍优先生效。超过后返回 504 并取消在途的模型/工具工作。该上限同时约束**请求体读取**（连接级读超时），慢速上传的 body 不会无限期占住请求。单次模型调用仍受 `LLM_TIMEOUT` 独立约束。Run 收尾使用脱离请求取消、受 `DATABASE_TIMEOUT` 约束的数据库操作。四个 GET 使用独立的 `DATABASE_TIMEOUT`，不执行 Agent。搜索自身超时或 Embedding 429 属于工具失败，返回 `502 AGENT_FAILED`，不是对话模型限流。
 
 ## 退出
 
@@ -490,7 +527,7 @@ HTTP/1.1 200 OK
 
 ## 本地 Embedding 环境
 
-2026-12-03，第 3 周第 1 阶段在本机 ARM64、16 GiB 内存环境安装并实测 Ollama + BGE-M3，并完成下述 PostgreSQL 17 的 pgvector 环境准备。该阶段没有文档业务表；第 2 阶段现已新增上述三表迁移。`cmd/server` 仍未接入 Embedding，不代表第三周 RAG 已实现。
+2026-12-03，第 3 周第 1 阶段在本机 ARM64、16 GiB 内存环境安装并实测 Ollama + BGE-M3，并完成下述 PostgreSQL 17 的 pgvector 环境准备。该阶段没有文档业务表；第 2 阶段新增上述三表迁移，第 4 阶段已接入 Agent 并通过总体审查。环境准备与接线验收不代表第三周 RAG 已完成。
 
 | 项目 | 本机实测值 |
 | --- | --- |
@@ -526,7 +563,7 @@ curl --noproxy '*' -fsS --max-time 180 http://127.0.0.1:11434/api/embed \
 
 `ollama ps` 报告本次加载使用 100% GPU、模型 SIZE 约 689 MB；这不是整个进程的实测内存占用。模型元数据最大上下文为 8192，但本次 runner 显示 4096，未验证长输入边界，不能直接把 8192 当作已验收的单段限制。下面的客户端采用字节预算并禁止静默截断，不把字节预算视为 token 上限。`latest` 标签可能变化，客户端每次调用前核对上述摘要，避免不知情地混用模型。
 
-本次没有修改应用模型配置或使用云端 Embedding。既有对话模型仍是独立配置：后续若把检索片段交给云端对话模型，不能将整个 Agent 宣称为离线。安装过程中 Homebrew 自动安装/更新了运行依赖，应用的 Go 依赖未改变。
+上述环境安装没有修改应用对话模型配置或使用云端 Embedding。对话模型仍是独立配置：Agent 搜索的完整片段会交给配置的对话模型；若使用云端对话模型，这些片段会离开本机，整个 Agent 不能宣称离线。只导入允许发送给该供应商的资料。安装过程中 Homebrew 自动安装/更新了运行依赖，应用的 Go 依赖未改变。
 
 ### Embedding 客户端与 smoke
 
@@ -542,7 +579,7 @@ curl --noproxy '*' -fsS --max-time 180 http://127.0.0.1:11434/api/embed \
 | `EMBEDDING_DIMENSIONS` | `1024`，预期返回维度，不请求裁剪 |
 | `EMBEDDING_TIMEOUT` | `60s`，两次请求共用的超时预算 |
 
-模型检查和向量生成不是原子操作，调用期间不得修改模型标签的指向。配置加载不联网，当前服务不构造 Embedding 客户端；Ollama 不可用不影响既有服务启动，但非法的维度或超时配置仍会使配置加载失败。
+模型检查和向量生成不是原子操作，调用期间不得修改模型标签的指向。配置加载不联网；有对话模型 Key 的服务通过 Searcher 构造 Embedding 客户端，但不探测 Ollama，离线只在实际搜索时失败。非法数值配置仍会使配置加载失败；有 Key 时模型身份、维度或地址不符合检索契约也会阻止启动。
 
 在项目根目录运行：
 
@@ -670,14 +707,16 @@ Run(question)
 | 工具 | 参数 | 输出 |
 | --- | --- | --- |
 | `get_current_time` | `{"timezone":"Asia/Shanghai"}`（可省略，默认 UTC；显式空值与非 IANA 的 `Local` 都判非法） | `{"timezone","current_time"}`，RFC3339 |
-| `search_project_docs` | `{"query":"Eino"}`（必填，≤200 字符） | 最多 3 条 `{"id","title","snippet"}`，按 `2×标题命中 + 正文命中` 排序，同分按 ID 升序 |
+| `search_project_docs` | `{"query":"Eino"}`（必填，修剪后 1～200 字符） | 当前版本的向量 Top-3，完整正文与来源；租户固定为 `local`，不接受模型指定租户/Limit |
 
 可信执行边界：
 
 - 模型只能给出 `ToolDecision`（不可信意图），**执行权在 `Executor`**：名称精确匹配静态白名单，未知名称一律拒绝。
 - 工具参数**不假设**经过结构化解码，`Executor` 自己再做一次有界（≤8 KiB）、单 object、无重复 key、无未知字段的严格解码。
-- 单次调用 2 秒墙钟超时；输出必须是合法 JSON object 且 ≤4 KiB（`search_project_docs` 先结构化裁剪，仍超限才报错）。
-- 两个工具都是内存/本地时区操作：不写文件、不读磁盘、不访问网络。
+- 时间工具保留 2 秒墙钟超时和 4 KiB 输出限制；搜索使用 `DOCUMENT_SEARCH_TIMEOUT`（默认 90s），两者都受整请求预算约束。
+- 搜索通过本机 Ollama 和 PostgreSQL 只读查询，返回 `{"documents":[...],"truncated":false}`。每项包含 `document_id`、`version_id`、`sequence`、`heading_path`、`start_byte`、`end_byte`、`start_line`、`end_line`、`content`、`distance`，不返回向量。
+- 搜索完整 JSON 上限 32 KiB，超限从末尾删除整条 Chunk 并设置 `truncated=true`；首条仍超限则失败，不截断正文或来源。该标志仅表示字节预算裁剪，不代表数据库是否还有候选。无候选返回空数组，不把错误转换为空结果。
+- 搜索参数要求有效 UTF-8，不允许 NUL；仅接受 `query`。失败立即终止 Agent，不回退静态语料。工具 JSON 沿用现有 Run 存储方式，历史结果不迁移；Usage 仍只汇总对话模型 token。
 - 工具结果作为**不可信数据**进入后续 Prompt，最终回答之后没有任何工具执行路径。
 
 **结构化输出**由 `internal/structuredoutput` 严格解码：64 KiB 上限、只接受单个 JSON object、拒绝未知字段与重复 key、仅做有限的代码围栏规范化（语言标记与内容之间允许没有换行，围栏外不得有其它文字）。
@@ -695,9 +734,11 @@ Run(question)
 - **重复 JSON 键一律拒绝**（`internal/jsonstrict`），包括嵌套的 `arguments`，不会出现 last-wins 静默覆盖。
 - **未知字段一律拒绝**：模型多写一个字段就会整条失败。这是「严格契约」的代价，靠提示词约束。
 - Agent 内部不额外限制问题长度；HTTP 入口已将问题限制为最多 4000 runes、请求体最多 16 KiB。
-- 调试提示：工具超时是 **2 秒墙钟时间**，在调试器里停在断点上会让它过期并返回 `context.DeadlineExceeded`；这是预期行为，用 Run 模式跑即可。
+- 调试提示：时间工具超时是 **2 秒墙钟时间**，搜索有独立预算；在调试器里停在断点上也会消耗预算，用 Run 模式验证超时行为。
 
-手动验证：
+`agent.New` 显式接收执行器。server 注入带 Searcher 的执行器，`agent-smoke` 使用 `tool.NewExecutor(nil)`，仅提供时间工具且不连接数据库；请求搜索会返回未知工具错误，没有内置语料回退。文档搜索通过 server 的既有 `/agent` 或创建 Run 入口触发，是否调用由 Agent 决策。
+
+手动验证（`agent-smoke` 会调用配置的真实对话模型）：
 
 ```bash
 # 默认问题就会演示工具路径：输出第一行是 tool_calls[0]

@@ -56,8 +56,8 @@ const (
 	defaultShutdownTimeout   = 10 * time.Second
 
 	// defaultAgentRequestTimeout 覆盖 Agent 理论最坏路径：10 次模型调用 × 30s
-	// 加上 6 次工具 × 2s 约为 5m12s，这里留出调度与本地处理的余量。
-	defaultAgentRequestTimeout   = 6 * time.Minute
+	// 加上 6 次检索 × 90s 约为 14m，这里留出调度与本地处理的余量。
+	defaultAgentRequestTimeout   = 15 * time.Minute
 	defaultDocumentImportTimeout = 5 * time.Minute
 	defaultDocumentSearchTimeout = 90 * time.Second
 

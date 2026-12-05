@@ -58,14 +58,7 @@ func TestIntegrationQueryAfterRestart(t *testing.T) {
 	}
 	var children []*restartProcess
 	fixtures, observer, isolatedDSN := restartDatabase(t, dsn, &children)
-	binary := filepath.Join(t.TempDir(), "server")
-	buildCtx, cancelBuild := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancelBuild()
-	build := exec.CommandContext(buildCtx, restartGo, "build", "-race", "-o", binary, ".")
-	build.Env = append(os.Environ(), "GOROOT="+filepath.Dir(filepath.Dir(restartGo)))
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build race-instrumented server: %v\n%s", err, output)
-	}
+	binary := buildRestartServer(t)
 
 	upstream := &restartUpstream{}
 	fake := httptest.NewServer(upstream)
@@ -436,7 +429,21 @@ type restartProcess struct {
 	err  error // Read only after done is closed.
 }
 
-func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, upstream, key, model string) *restartProcess {
+// buildRestartServer 由时间工具和文档搜索进程测试共用，子进程始终启用竞争检测。
+func buildRestartServer(t *testing.T) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "server")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	build := exec.CommandContext(ctx, restartGo, "build", "-race", "-o", binary, ".")
+	build.Env = append(os.Environ(), "GOROOT="+filepath.Dir(filepath.Dir(restartGo)))
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build race-instrumented server: %v\n%s", err, output)
+	}
+	return binary
+}
+
+func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, upstream, key, model string, overrides ...string) *restartProcess {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -455,6 +462,9 @@ func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, 
 		"LLM_BASE_URL=" + upstream + "/v1", "LLM_API_KEY=" + key, "LLM_MODEL=" + model, "LLM_TIMEOUT=2s",
 		"TZ=UTC", "GORACE=halt_on_error=1",
 	}
+	// 只显式传入测试需要的配置，不继承本地 .env、代理或真实供应商凭据。
+	// exec.Cmd 对重复环境键使用最后一个值，允许超时夹具覆盖上面的默认预算。
+	p.cmd.Env = append(p.cmd.Env, overrides...)
 	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal("start server child failed")
@@ -763,6 +773,8 @@ func restartErrorCode(t *testing.T, response map[string]any, want string) {
 		}
 	}
 	messages := map[string]string{
+		"AGENT_FAILED":           "agent request failed",
+		"REQUEST_TIMEOUT":        "the request timed out",
 		"LLM_RATE_LIMITED":       "the model rate limited the request",
 		"RUN_IN_PROGRESS":        "the run is still in progress",
 		"MODEL_NOT_CONFIGURED":   "model is not configured",

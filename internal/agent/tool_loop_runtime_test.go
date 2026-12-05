@@ -48,7 +48,7 @@ func TestAgentToolLimitReachedAfterSixCalls(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, replies...)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -87,7 +87,7 @@ func TestAgentDecisionLimitReachedWithContinues(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, replies...)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -128,7 +128,7 @@ func TestAgentIgnoresToolCallAfterToolLimit(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, replies...)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -161,7 +161,7 @@ func TestAgentDecisionLimitWithoutTools(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, replies...)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -186,7 +186,7 @@ func TestAgentDecisionLimitWithoutTools(t *testing.T) {
 	}
 }
 
-func TestAgentSearchToolPath(t *testing.T) {
+func TestAgentSearchUnavailableWithoutSearcher(t *testing.T) {
 	upstream, client := newFakeUpstream(t,
 		chatReply(`{"summary":"检索项目文档"}`),
 		toolReply(tool.NameSearchProjectDocs, `{"query":"Eino"}`),
@@ -194,42 +194,20 @@ func TestAgentSearchToolPath(t *testing.T) {
 		chatReply(`{"answer":"agent-v2 用 Go 与 Eino 构建。"}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
 	result, err := agent.Run(context.Background(), "项目用什么技术栈")
-	if err != nil {
-		t.Fatalf("Run() error = %v, want nil", err)
+	if !errors.Is(err, tool.ErrUnknownTool) || result.ToolCalls != nil || result.Answer.Answer != "" {
+		t.Fatalf("Run() = (%+v, %v), want unknown tool and no result", result, err)
 	}
-
-	if len(result.ToolCalls) != 1 {
-		t.Fatalf("ToolCalls = %d, want 1", len(result.ToolCalls))
+	if upstream.count() != 2 {
+		t.Fatal("unavailable search must not continue to a final answer")
 	}
-	if result.ToolCalls[0].ToolName != tool.NameSearchProjectDocs {
-		t.Fatalf("ToolCall.ToolName = %q", result.ToolCalls[0].ToolName)
-	}
-
-	var output struct {
-		Documents []struct {
-			ID      string `json:"id"`
-			Title   string `json:"title"`
-			Snippet string `json:"snippet"`
-		} `json:"documents"`
-		Truncated bool `json:"truncated"`
-	}
-	if err := json.Unmarshal(result.ToolCalls[0].Output, &output); err != nil {
-		t.Fatalf("tool output is not valid JSON: %v", err)
-	}
-	if len(output.Documents) == 0 {
-		t.Fatal("documents = 0, want at least one match from the builtin corpus")
-	}
-
-	// 工具结果必须进入最终回答的 Prompt。
-	final := finalUserMessage(t, upstream, 3)
-	if !strings.Contains(final, "agent-v2-overview") {
-		t.Fatalf("final message = %q, want the retrieved document id", final)
+	if strings.Contains(messagesOf(t, upstream.at(t, 1))[0].Content, tool.NameSearchProjectDocs) {
+		t.Fatal("disabled search appeared in the tool catalog")
 	}
 }
 
@@ -239,7 +217,7 @@ func TestAgentToolInvalidArgumentsFails(t *testing.T) {
 		toolReply(tool.NameGetCurrentTime, `{"zone":"UTC"}`),
 	)
 
-	agent, err := New(context.Background(), client)
+	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}

@@ -88,7 +88,7 @@ func defaultConfig() Config {
 		HTTPAddr:              ":8080",
 		ReadHeaderTimeout:     5 * time.Second,
 		ShutdownTimeout:       10 * time.Second,
-		AgentRequestTimeout:   6 * time.Minute,
+		AgentRequestTimeout:   15 * time.Minute,
 		DocumentImportTimeout: 5 * time.Minute,
 		DocumentSearchTimeout: 90 * time.Second,
 		Database: store.Config{
@@ -721,8 +721,8 @@ func TestAgentRequestTimeoutDefaultsAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v, want nil", err)
 	}
-	if got.AgentRequestTimeout != 6*time.Minute {
-		t.Fatalf("AgentRequestTimeout = %v, want 6m", got.AgentRequestTimeout)
+	if got.AgentRequestTimeout != 15*time.Minute {
+		t.Fatalf("AgentRequestTimeout = %v, want 15m", got.AgentRequestTimeout)
 	}
 
 	writeDotenv(t, dir, "AGENT_REQUEST_TIMEOUT=90s")
