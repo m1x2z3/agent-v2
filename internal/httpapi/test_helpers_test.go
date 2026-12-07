@@ -149,6 +149,7 @@ func (f *fakeConversationStore) StartRun(ctx context.Context, params store.Start
 		UserMessageID:  params.UserMessageID,
 		RequestID:      params.RequestID,
 		Status:         store.RunStatusRunning,
+		Mode:           params.Mode,
 		Model:          params.Model,
 		CreatedAt:      conversationTestTime,
 	}, true, nil
@@ -196,9 +197,11 @@ func (f *fakeConversationStore) FinishRun(_ context.Context, params store.Finish
 		AssistantMessageID: params.AssistantMessageID,
 		RequestID:          "req_1",
 		Status:             store.RunStatusSucceeded,
+		Mode:               params.Mode,
 		Model:              "deepseek-chat",
 		AnalysisSummary:    params.AnalysisSummary,
 		TokenUsage:         params.TokenUsage,
+		DocumentAnswer:     params.DocumentAnswer,
 		CreatedAt:          conversationTestTime,
 		FinishedAt:         &conversationTestTime,
 	}, nil

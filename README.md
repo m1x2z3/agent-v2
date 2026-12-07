@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-**第 2 周已闭环。第 3 周前 3 个阶段已审查通过并提交（`7f182b3`、`7dee659`、`9be3ccb`）。第 4 阶段四步已实现：server 的 Agent 搜索已接到 Searcher，Run 全链路回归与本机真实 Ollama 联合验收均已通过，对话模型为 Fake；总体审查通过，Owner 已确认并授权提交，不代表已具备引用、拒答或完整 RAG 能力。** 实施进度见[第四阶段方案](z_docs/plan/week3-stage4-agent-document-search-integration.md)。
+**第 2 周已闭环。第 3 周第 1～4 阶段已审查通过并提交（`7f182b3`、`7dee659`、`9be3ccb`、`a3013eb`）。第 5 阶段五步已实现：显式文档问答、引用归属校验、两种拒答与 Run 快照已接通，进程回归、本机真实 Ollama 验收和全量验证通过，尚未总体审查。** 对话模型仍使用 Fake 验收，标准问题集和回答质量尚未验收，第 3 周未闭环。实施进度见[第五阶段方案](z_docs/plan/week3-stage5-document-answer-citations-refusal.md)。
 
-当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。四个 GET 可以读取会话、分页消息、最近 Run 和 Run 详情；重启且没有模型 Key 时仍可查询。`/agent` 仍是无状态临时执行，不写数据库。文档检索证据已进入 Agent 决策与回答输入，尚无引用校验、无证据拒答、流式输出、多轮上下文或运行恢复。
+当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。四个 GET 可以读取会话、分页消息、最近 Run 和 Run 详情；重启且没有模型 Key 时仍可查询。`/agent` 仍是无状态临时执行，不写数据库。两个执行入口通过 `mode` 选择原 `auto` 链或新增 `documents` 链；只有 documents 强制一次检索、校验引用并支持固定拒答。尚无流式输出、多轮上下文或运行恢复。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -123,10 +123,11 @@ config.Load -> signal.NotifyContext
 | --- | --- |
 | `0001_core.sql` | 会话、消息、Run、工具调用四张核心表；原文件保持不变。 |
 | `0002_documents.sql` | 首次创建 `documents`、`document_versions`、`chunks` 三张文档表，要求预先安装 `public.vector 0.8.7`。 |
+| `0003_document_answer.sql` | 仅给 `agent_runs` 增加 `mode`、`document_answer` 和模式/状态约束；历史 Run 为 `auto`、引用快照为 SQL NULL。 |
 
 文档、版本和 Chunk 通过包含 `tenant_id` 的复合主外键关联；当前版本外键延迟到事务提交时检查。三表包含内容大小、摘要格式、来源区间、序号及 1024 维向量等基本约束，不增加级联删除或向量索引。
 
-Store 已提供 `GetDocumentImportState` 与 `PublishDocumentVersion`：单次查询读取一致状态，发布前校验原文/摘要及 Chunk 完整性，在短事务内原子保存版本与向量并切换指针，支持重复请求和历史重用、修订号冲突检查；提交确认丢失单独返回结果未知，不自动重试。已有版本和 Chunk 不经 Store 更新，但不禁止持有数据库写权限者直接 SQL 修改。当前有本地导入及检索 CLI，没有文档读写 HTTP API 或 Agent 检索接线。
+Store 已提供 `GetDocumentImportState` 与 `PublishDocumentVersion`：单次查询读取一致状态，发布前校验原文/摘要及 Chunk 完整性，在短事务内原子保存版本与向量并切换指针，支持重复请求和历史重用、修订号冲突检查；提交确认丢失单独返回结果未知，不自动重试。已有版本和 Chunk 不经 Store 更新，但不禁止持有数据库写权限者直接 SQL 修改。当前有本地导入及检索 CLI，Agent 已接入检索，没有文档读写 HTTP API。
 
 `Store.SearchDocumentChunks` 已支持接收 1024 维有限、非全零向量及模型身份，以单条只读 SQL 查询指定租户的当前版本 Chunk。模型名、摘要、维度先过滤，再按余弦距离升序取 1～20 条；同距按文档 ID、版本 ID 的 C 顺序及 Chunk 序号排序。返回完整原文、标题路径、字节/行号来源和距离，不返回向量、不设置相关性阈值；空候选返回非 nil 空切片，查询、扫描、非有限距离或取消失败返回错误和 nil 结果，不返回部分成功。查询不迁移、不写库，结果仅代表该语句快照。步骤与验证记录见[第三阶段计划](z_docs/plan/week3-stage3-document-vector-search.md)。
 
@@ -271,9 +272,9 @@ curl -i -X POST "$BASE/conversations/$CONVERSATION_ID/runs" \
 
 规则：
 
-- 第一个事务写入 user 消息与 running Run；成功执行后第二个事务写入 assistant 消息、`tool_calls`、`analysis_summary`、token 与终态。每个事务内部原子提交，但两次事务之间的模型执行不在数据库事务中；收尾失败仍可能留下 running Run。
-- `Idempotency-Key` **必填**：1~128 字节可见 ASCII。同租户同键、同会话、同问题视为重试：已结束的 Run 直接返回存储结果（不调用模型），仍 `running` 的返回 `409 RUN_IN_PROGRESS`。
-- 同键但换会话或换问题 → `409 IDEMPOTENCY_CONFLICT`；不同键复用 request ID → 安全失败（500），事务回滚。
+- 第一个事务写入 user 消息与 running Run；成功执行后第二个事务写入 assistant 消息、`tool_calls`、`analysis_summary`、token、文档模式的引用快照与终态。每个事务内部原子提交，但两次事务之间的模型执行不在数据库事务中；收尾失败仍可能留下 running Run。
+- `Idempotency-Key` **必填**：1~128 字节可见 ASCII。同租户同键、同会话、同问题、同模式视为重试：已结束的 Run 直接返回存储结果（不调用模型），仍 `running` 的返回 `409 RUN_IN_PROGRESS`。
+- 同键但换会话、问题或模式 → `409 IDEMPOTENCY_CONFLICT`；不同键复用 request ID → 安全失败（500），事务回滚。
 - 无 LLM Key 时在创建之前返回 `503 MODEL_NOT_CONFIGURED`，不写任何记录。
 - 模型失败/超时会先把 Run 收尾为 `failed` 再返回：限流 `429`、超时 `504`、其他 Agent 失败 `502`；客户端取消时 Run 落为 `canceled`，不写响应。
 - 收尾持久化失败返回 `500 RUN_PERSISTENCE_FAILED`，Run 可能停留在 `running`（已知限制，不会自动重试或补偿）。
@@ -390,6 +391,60 @@ env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
 测试专用的回环计数转发器不生成或替换向量，只转发真实 Ollama 响应；读取/重放前禁止转发，再断言没有新增请求。每轮共 3 次真实导入向量化、1 次真实问题向量化，对话 Fake 共 4 次调用。真实模型接口的元数据检查单独计数；服务启动不探测 Ollama。
 
 2026-12-05，在 Ollama `0.40.19`、`bge-m3:latest`（固定摘要、1024 维）、PostgreSQL `17.12`、pgvector `0.8.7/public` 上通过首轮和连续三轮 race 验收。自检索容差不是相关性阈值，也不证明自然语言召回质量、真实对话模型回答质量、引用校验、拒答、崩溃恢复或其他版本兼容。此后总体审查重新执行全量及定向验证并通过，Owner 已确认并授权提交；详见[本阶段验证记录](z_docs/plan/week3-stage4-agent-document-search-integration.md)。
+
+### 文档问答模式：引用与拒答
+
+省略 `mode` 或传 `"auto"` 保持原自动工具决策链和响应形状。传 `"documents"` 才执行：
+
+```text
+分析问题、生成短检索词 -> 固定检索一次 -> 无候选直接拒答
+                                    -> 有候选调用回答模型 -> 严格解码及引用匹配
+```
+
+临时调用不落库，无需幂等键：
+
+```bash
+curl -i http://127.0.0.1:8080/agent \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"文档发布前需要完成什么？","mode":"documents"}'
+```
+
+保存结果时，先通过 `POST /conversations` 获取会话 ID，再调用：
+
+```bash
+CONVERSATION_ID='替换为实际会话ID'
+curl -i "http://127.0.0.1:8080/conversations/$CONVERSATION_ID/runs" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: document-answer-001' \
+  -d '{"question":"文档发布前需要完成什么？","mode":"documents"}'
+```
+
+服务需要已配置的对话模型、Embedding 和数据库；要得到有引用的回答，先用现有 `cmd/docs-import` 导入文档。首次保存成功返回 201，临时请求和终态重放返回 200；拒答也属于成功。
+
+- 成功响应保留 `answer`，另加 `mode:"documents"`、`document_answer`。后者包括 `status` 和非 null 的 `citations` 数组。
+- 有证据回答：`status:"answered"`，引用 1～3 个本次实际检索命中。引用包含 `document_id`、`version_id`、`sequence`、`heading_path`、字节/行号范围；标题与坐标来自工具证据，不接受模型编造。引用存在不等于已证明每句话由证据支持。
+- 无候选：`status:"refused"`、`reason:"no_results"`、`citations:[]`，固定回答“未检索到可用于回答该问题的文档片段。”，不调用回答模型。
+- 证据不足：`status:"refused"`、`reason:"insufficient_evidence"`、`citations:[]`，固定回答“当前检索到的文档证据不足，无法可靠回答该问题。”。
+- 非法引用为 `502 AGENT_FAILED`，Run 记录 `answer/validate`；回答 JSON 非法为 `answer/decode`。Embedding 故障为 `tool/execute`，不包装成成功拒答。失败 Run 没有答案、工具记录或文档成功元数据。
+- 显式 null、空串、错误类型或非法 mode 为 400；问题仍最多 4000 字符，body 仍最多 16 KiB。
+- `GET /runs/{run_id}` 和幂等重放读取保存的引用快照，不依赖文档当前版本，不调用模型。无 Key 时 GET 可用，执行 POST（含重放）仍返回 503。消息列表与最近 Run 列表字段不变。
+- 查询遇到损坏引用快照返回 500，不静默丢弃元数据，也不重新检索。服务启动会自动应用 `0003_document_answer.sql`，不会给历史 auto Run 回填引用。
+
+流程调试入口：`internal/agent/document_flow_test.go` 的 `TestDocumentAnswerFlow`，无需环境变量或外部数据库，模型/工具为 Fake，覆盖正常回答、两种拒答及伪造引用。它不代替 HTTP、真实检索或持久化验收。
+
+新增进程验收及真实 Embedding 验收：
+
+```bash
+env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
+  DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go test ./cmd/server \
+  -run '^(TestIntegrationDocumentAnswerAfterRestart|TestRealDocumentAnswerAcceptance)$' \
+  -race -count=3 -v -timeout=8m
+```
+
+前者使用 Fake Embedding；后者使用真实本机 Ollama/BGE-M3，两者均为真实服务进程、隔离 PostgreSQL、Fake 对话模型。真实开关未启用时明确 Skip；启用后缺少环境则失败。共同验证回答/两种拒答、伪造引用/解码失败、持久化、文档更新后旧引用不变、有 Key 重启重放、无 Key 重启查询、零额外模型调用、日志脱敏及 auto 回归；Fake 用例另注入 Embedding 429。测试不读取项目 `.env`，不写开发库，不重启数据库或 Ollama；不验证真实对话质量、标准问题集或崩溃恢复。
+
+2026-12-07，在本机 PostgreSQL `17.12`、pgvector `0.8.7/public`、Ollama `0.40.19` 和固定摘要的 `bge-m3:latest`（1024 维）上完成首轮及连续三轮 race 验收；原有自动模式进程用例一并三轮通过。显式开启真实开关的全量普通/race、vet、build 和格式检查通过，进程测试 schema 残留为 0。缺配置时的 Skip 不计通过；开关开启但缺数据库的负向探针按预期失败。实施验证通过不等于总体审查通过。
 
 已知限制：
 
@@ -686,7 +741,7 @@ $GO run ./cmd/llm-smoke -prompt "只回复两个字：成功"
 
 ## 结构化调用链与受控工具循环
 
-`internal/agent` 用 Eino `compose.Chain` 串联模型调用，在分析与回答之间插入一个有界决策循环：
+`internal/agent` 用 Eino `compose.Chain` 分别装配自动模式与文档模式。下面是原自动模式 `Run`，在分析与回答之间插入一个有界决策循环：
 
 ```text
 Run(question)
@@ -721,13 +776,15 @@ Run(question)
 
 **结构化输出**由 `internal/structuredoutput` 严格解码：64 KiB 上限、只接受单个 JSON object、拒绝未知字段与重复 key、仅做有限的代码围栏规范化（语言标记与内容之间允许没有换行，围栏外不得有其它文字）。
 
-**失败分类**：`ErrInvalidJSON` / `ErrInvalidSemantics` 区分 JSON 与语义问题；外层 `agent.StageError` 标注 `stage`（`analysis`/`tool_decision`/`tool`/`answer`）与 `op`（`model`/`decode`/`execute`），`errors.Is`/`errors.As` 可穿透到 `llm.Error`、`tool.ErrUnknownTool`/`ErrInvalidArguments`/`ErrToolFailed` 与 Context 错误。
+**失败分类**：`ErrInvalidJSON` / `ErrInvalidSemantics` 区分 JSON 与语义问题；外层 `agent.StageError` 标注 `stage`（`analysis`/`tool_decision`/`tool`/`answer`）与 `op`（`model`/`decode`/`execute`，文档模式另有 `validate`），`errors.Is`/`errors.As` 可穿透到 `llm.Error`、`tool.ErrUnknownTool`/`ErrInvalidArguments`/`ErrToolFailed` 与 Context 错误。
 
 | 类型 | 字段 | 规则 |
 | --- | --- | --- |
 | `TaskAnalysis` | `summary` | 必填、去空白后非空 |
 | `FinalAnswer` | `answer` | 必填、去空白后非空 |
 | `ToolDecision` | `action`、`tool_name`、`arguments` | `call_tool` 要求工具名非空且参数为 JSON object；`answer` 与 `continue` 要求无工具名、参数为 null 或省略 |
+| `DocumentAnalysis` | `summary`、`search_query` | 文档链摘要及短查询；Agent 复用 Searcher 的查询规范化，不允许模型选择工具或租户 |
+| `DocumentAnswer` | `status`、`answer`、`citations` | 模型只可输出 answered 或 insufficient_evidence；引用三元组由 Agent 匹配本次实际证据，来源坐标由程序补全 |
 
 结构化解码的已知边界：
 
@@ -736,7 +793,7 @@ Run(question)
 - Agent 内部不额外限制问题长度；HTTP 入口已将问题限制为最多 4000 runes、请求体最多 16 KiB。
 - 调试提示：时间工具超时是 **2 秒墙钟时间**，搜索有独立预算；在调试器里停在断点上也会消耗预算，用 Run 模式验证超时行为。
 
-`agent.New` 显式接收执行器。server 注入带 Searcher 的执行器，`agent-smoke` 使用 `tool.NewExecutor(nil)`，仅提供时间工具且不连接数据库；请求搜索会返回未知工具错误，没有内置语料回退。文档搜索通过 server 的既有 `/agent` 或创建 Run 入口触发，是否调用由 Agent 决策。
+`agent.New` 显式接收执行器，同时编译 `run` 和 `documents` 两条独立链。server 注入带 Searcher 的执行器，`agent-smoke` 使用 `tool.NewExecutor(nil)`，仅提供时间工具且不连接数据库；请求搜索会返回未知工具错误，没有内置语料回退。server 的 `/agent` 或创建 Run 入口中，auto 是否搜索由模型决策，documents 则调用 `RunDocuments` 固定搜索一次，不进入工具决策循环，也不在失败后回退 auto。
 
 手动验证（`agent-smoke` 会调用配置的真实对话模型）：
 

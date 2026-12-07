@@ -40,6 +40,8 @@ type FinishRunParams struct {
 	AnalysisSummary    string
 	ToolCalls          []FinishToolCallParams
 	TokenUsage         *TokenUsage
+	Mode               RunMode
+	DocumentAnswer     *DocumentAnswer
 }
 
 // FailRunParams 是失败/取消收尾的入参。
@@ -56,7 +58,7 @@ type FailRunParams struct {
 var ErrRunNotRunning = errors.New("store: run is not running")
 
 // FinishRun 在一个事务里把 running Run 收尾为 succeeded：
-// 写 assistant 消息、工具记录，并更新终态与 token。
+// 写 assistant 消息、工具记录、引用快照，并更新终态与 token。
 //
 // 任一步失败整体回滚，Run 保持 running，不会留下半条成功结果。
 func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, error) {
@@ -64,6 +66,12 @@ func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, err
 	if err != nil {
 		return Run{}, err
 	}
+	snapshot, err := encodeDocumentAnswer(params.DocumentAnswer)
+	if err != nil {
+		return Run{}, err
+	}
+	// 在校验后复制，既保留 nil 与空数组的区别，也避免为非法大结果分配副本。
+	params.DocumentAnswer = cloneDocumentAnswer(params.DocumentAnswer)
 	if err := ctx.Err(); err != nil {
 		return Run{}, fmt.Errorf("store: finish run: %w", err)
 	}
@@ -84,6 +92,11 @@ func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, err
 	run, err := lockRunningRun(opCtx, tx, params.TenantID, params.RunID)
 	if err != nil {
 		return Run{}, err
+	}
+	// 必须以已锁定的 Run 模式为准，不能把另一种执行结果写进此 Run。
+	// 在追加消息之前拒绝，避免模式不一致产生任何部分写入。
+	if run.Mode != params.Mode {
+		return Run{}, invalidInput("mode")
 	}
 
 	// assistant 消息与工具记录都挂在同一个 Run 下，必须同一事务提交。
@@ -127,6 +140,7 @@ func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, err
 		    prompt_tokens = $6,
 		    completion_tokens = $7,
 		    total_tokens = $8,
+		    document_answer = $9,
 		    error_code = null,
 		    error_stage = null,
 		    error_op = null,
@@ -135,7 +149,7 @@ func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, err
 		returning finished_at`,
 		params.TenantID, params.RunID, string(RunStatusSucceeded),
 		params.AssistantMessageID, params.AnalysisSummary,
-		promptTokens, completionTokens, totalTokens,
+		promptTokens, completionTokens, totalTokens, snapshot,
 	).Scan(&finishedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, ErrRunNotRunning
@@ -152,6 +166,7 @@ func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, err
 	run.AnalysisSummary = params.AnalysisSummary
 	run.Status = RunStatusSucceeded
 	run.TokenUsage = params.TokenUsage
+	run.DocumentAnswer = params.DocumentAnswer
 	run.FinishedAt = finishedAtTime(finishedAt)
 	return run, nil
 }
@@ -231,13 +246,13 @@ func lockRunningRun(ctx context.Context, tx pgx.Tx, tenantID, runID string) (Run
 	var run Run
 	var status string
 	err := tx.QueryRow(ctx, `
-		select id, conversation_id, user_message_id, request_id, status, model, created_at
+		select id, conversation_id, user_message_id, request_id, status, model, mode, created_at
 		from agent_runs
 		where tenant_id = $1 and id = $2
 		for update`,
 		tenantID, runID,
 	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID,
-		&status, &run.Model, &run.CreatedAt)
+		&status, &run.Model, &run.Mode, &run.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, ErrRunNotFound
 	}
@@ -265,6 +280,14 @@ func finishedAtTime(value any) *time.Time {
 
 // validateFinishRun 校验并规范化成功收尾参数。
 func validateFinishRun(params FinishRunParams) (FinishRunParams, error) {
+	mode, err := normalizeRunMode(params.Mode)
+	if err != nil {
+		return params, err
+	}
+	params.Mode = mode
+	if (mode == RunModeDocuments) != (params.DocumentAnswer != nil) {
+		return params, invalidInput("document_answer")
+	}
 	params.TenantID = strings.TrimSpace(params.TenantID)
 	params.RunID = strings.TrimSpace(params.RunID)
 	params.AssistantMessageID = strings.TrimSpace(params.AssistantMessageID)

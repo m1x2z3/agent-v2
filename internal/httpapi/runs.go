@@ -20,7 +20,7 @@ const (
 	idempotencyKeyHeader = "Idempotency-Key"
 	// maxIdempotencyKeyBytes 是幂等键的最大字节数。
 	maxIdempotencyKeyBytes = 128
-	// codeIdempotencyConflict 表示同键被复用于不同会话或不同问题。
+	// codeIdempotencyConflict 表示同键被复用于不同会话、问题或模式。
 	codeIdempotencyConflict = "IDEMPOTENCY_CONFLICT"
 	// codeRunInProgress 表示重放时原 Run 仍处于 running。
 	codeRunInProgress = "RUN_IN_PROGRESS"
@@ -31,6 +31,7 @@ const (
 // runRequest 用 RawMessage 保留原始类型，便于拒绝 null 与非 string。
 type runRequest struct {
 	Question json.RawMessage `json:"question"`
+	Mode     json.RawMessage `json:"mode"`
 }
 
 // toolCallResponse 是一条工具调用的响应表示。
@@ -49,24 +50,26 @@ type tokenUsageResponse struct {
 
 // runResponse 是创建/重放/终态快照的响应体。
 type runResponse struct {
-	RequestID          string              `json:"request_id"`
-	OriginalRequestID  string              `json:"original_request_id"`
-	RunID              string              `json:"run_id"`
-	ConversationID     string              `json:"conversation_id"`
-	UserMessageID      string              `json:"user_message_id"`
-	AssistantMessageID string              `json:"assistant_message_id,omitempty"`
-	Status             string              `json:"status"`
-	Model              string              `json:"model"`
-	Created            bool                `json:"created"`
-	Answer             string              `json:"answer,omitempty"`
-	AnalysisSummary    string              `json:"analysis_summary,omitempty"`
-	ToolCalls          []toolCallResponse  `json:"tool_calls"`
-	TokenUsage         *tokenUsageResponse `json:"token_usage,omitempty"`
-	ErrorCode          string              `json:"error_code,omitempty"`
-	ErrorStage         string              `json:"error_stage,omitempty"`
-	ErrorOp            string              `json:"error_op,omitempty"`
-	CreatedAt          time.Time           `json:"created_at"`
-	FinishedAt         *time.Time          `json:"finished_at,omitempty"`
+	RequestID          string                  `json:"request_id"`
+	OriginalRequestID  string                  `json:"original_request_id"`
+	RunID              string                  `json:"run_id"`
+	ConversationID     string                  `json:"conversation_id"`
+	UserMessageID      string                  `json:"user_message_id"`
+	AssistantMessageID string                  `json:"assistant_message_id,omitempty"`
+	Status             string                  `json:"status"`
+	Model              string                  `json:"model"`
+	Created            bool                    `json:"created"`
+	Answer             string                  `json:"answer,omitempty"`
+	AnalysisSummary    string                  `json:"analysis_summary,omitempty"`
+	ToolCalls          []toolCallResponse      `json:"tool_calls"`
+	TokenUsage         *tokenUsageResponse     `json:"token_usage,omitempty"`
+	ErrorCode          string                  `json:"error_code,omitempty"`
+	ErrorStage         string                  `json:"error_stage,omitempty"`
+	ErrorOp            string                  `json:"error_op,omitempty"`
+	CreatedAt          time.Time               `json:"created_at"`
+	FinishedAt         *time.Time              `json:"finished_at,omitempty"`
+	Mode               string                  `json:"mode,omitempty"`
+	DocumentAnswer     *documentAnswerResponse `json:"document_answer,omitempty"`
 }
 
 // question 解析必填的 question：必须是 string、去空白后非空、≤4000 runes、无 NUL。
@@ -145,6 +148,11 @@ func (h *Handler) serveCreateRun(w http.ResponseWriter, r *http.Request, convers
 		h.writePersistenceProblem(w, r, state, requestID, problem, true)
 		return
 	}
+	mode, problem := parseRunMode(payload.Mode)
+	if problem != nil {
+		h.writePersistenceProblem(w, r, state, requestID, problem, true)
+		return
+	}
 
 	// 无模型配置：在候选 ID 与 StartRun 之前拒绝，不制造必然失败的 Run。
 	if h.agent == nil {
@@ -178,6 +186,7 @@ func (h *Handler) serveCreateRun(w http.ResponseWriter, r *http.Request, convers
 		IdempotencyKey: idempotencyKey,
 		Model:          h.config.RunModel,
 		Question:       question,
+		Mode:           mode,
 	})
 	if err != nil {
 		h.writeRunError(w, state, requestID, err)
@@ -190,7 +199,7 @@ func (h *Handler) serveCreateRun(w http.ResponseWriter, r *http.Request, convers
 		return
 	}
 
-	agentResult, err := h.agent.Run(ctx, question)
+	agentResult, err := h.executeAgent(ctx, question, mode)
 	if err != nil {
 		h.finishFailedRun(w, state, requestID, ctx, run, err)
 		return
@@ -212,6 +221,8 @@ func (h *Handler) serveCreateRun(w http.ResponseWriter, r *http.Request, convers
 		AnalysisSummary:    summary,
 		ToolCalls:          toolCalls,
 		TokenUsage:         usage,
+		Mode:               mode,
+		DocumentAnswer:     documentAnswerForStore(agentResult.DocumentAnswer),
 	})
 	if err != nil {
 		// FinishRun 失败时不自动 FailRun：事务结果不确定，二次收尾可能覆盖。
@@ -323,7 +334,7 @@ func runResponseFromFinish(
 	answer, summary string,
 	toolCalls []store.FinishToolCallParams,
 ) runResponse {
-	return runResponse{
+	response := runResponse{
 		RequestID:          requestID,
 		OriginalRequestID:  finished.RequestID,
 		RunID:              finished.ID,
@@ -340,11 +351,13 @@ func runResponseFromFinish(
 		CreatedAt:          finished.CreatedAt,
 		FinishedAt:         finished.FinishedAt,
 	}
+	response.setDocumentAnswer(finished)
+	return response
 }
 
 // runResponseFromResult 用存储的完整结果构造重放响应。
 func runResponseFromResult(requestID string, created bool, result store.RunResult) runResponse {
-	return runResponse{
+	response := runResponse{
 		RequestID:          requestID,
 		OriginalRequestID:  result.Run.RequestID,
 		RunID:              result.Run.ID,
@@ -363,6 +376,19 @@ func runResponseFromResult(requestID string, created bool, result store.RunResul
 		ErrorOp:            result.Run.ErrorOp,
 		CreatedAt:          result.Run.CreatedAt,
 		FinishedAt:         result.Run.FinishedAt,
+	}
+	response.setDocumentAnswer(result.Run)
+	return response
+}
+
+// 首次响应、GET 和重放都以 Store 返回的模式与快照为准；auto 不新增响应字段。
+// 文档失败/运行中只标识模式，不把部分执行元数据包装成成功结果。
+func (r *runResponse) setDocumentAnswer(run store.Run) {
+	if run.Mode == store.RunModeDocuments {
+		r.Mode = string(run.Mode)
+		if run.Status == store.RunStatusSucceeded {
+			r.DocumentAnswer = documentAnswerFromStore(run.DocumentAnswer)
+		}
 	}
 }
 

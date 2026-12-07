@@ -780,6 +780,7 @@ func restartErrorCode(t *testing.T, response map[string]any, want string) {
 		"MODEL_NOT_CONFIGURED":   "model is not configured",
 		"CONVERSATION_NOT_FOUND": "conversation not found",
 		"RUN_NOT_FOUND":          "run not found",
+		"IDEMPOTENCY_CONFLICT":   "idempotency key was reused for a different request",
 	}
 	restartEqual(t, "safe error body", body, map[string]any{"code": want, "message": messages[want]})
 }

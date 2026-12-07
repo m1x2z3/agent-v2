@@ -146,8 +146,8 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 		}
 	}
 
-	// 两个已知版本逐条核对，不能依赖无 ORDER BY 的 QueryRow 恰好返回版本 1。
-	for i, wantName := range []string{"0001_core.sql", "0002_documents.sql"} {
+	// 已知版本逐条核对，不能依赖无 ORDER BY 的 QueryRow 恰好返回版本 1。
+	for i, wantName := range []string{"0001_core.sql", "0002_documents.sql", "0003_document_answer.sql"} {
 		var name string
 		var checksumLen int
 		if err := st.pool.QueryRow(ctx,
@@ -168,8 +168,8 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, "select count(*) from schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("applied migrations = %d, want 2", count)
+	if count != 3 {
+		t.Fatalf("applied migrations = %d, want 3", count)
 	}
 }
 
@@ -219,8 +219,8 @@ func TestIntegrationMigrateConcurrent(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, "select count(*) from schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("applied migrations = %d, want 2", count)
+	if count != 3 {
+		t.Fatalf("applied migrations = %d, want 3", count)
 	}
 	for _, table := range []string{"tool_calls", "documents", "document_versions", "chunks"} {
 		if !tableExistsIn(t, st, table) {

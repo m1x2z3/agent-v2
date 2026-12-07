@@ -53,6 +53,12 @@ type fakeUpstream struct {
 
 func newFakeUpstream(t *testing.T, replies ...reply) (*fakeUpstream, *llm.Client) {
 	t.Helper()
+	return newFakeUpstreamWithTimeout(t, 30*time.Second, replies...)
+}
+
+// newFakeUpstreamWithTimeout 允许流程调试单独放宽模型超时，不改变其他测试或生产配置。
+func newFakeUpstreamWithTimeout(t *testing.T, timeout time.Duration, replies ...reply) (*fakeUpstream, *llm.Client) {
+	t.Helper()
 
 	f := &fakeUpstream{replies: replies}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,13 +89,12 @@ func newFakeUpstream(t *testing.T, replies ...reply) (*fakeUpstream, *llm.Client
 	// 假上游是纯内存响应，正常耗时 <1ms。放宽到 30s 是为了让用例在调试器断点、
 	// 机器卡顿或休眠恢复后仍然有意义；真正的超时行为由 internal/llm 自己的用例覆盖。
 	//
-	// 单步调试时如果会在 Chat 调用内停留超过 30 秒，把下面的 Timeout 临时调大即可
-	// （这是测试脚手架，不影响产品行为）。
+	// 流程调试用例可以通过参数放宽超时，不影响其他测试或产品行为。
 	client, err := llm.NewClient(llm.Config{
 		BaseURL: server.URL + "/v1",
 		APIKey:  testAPIKey,
 		Model:   "test-model",
-		Timeout: 30 * time.Second,
+		Timeout: timeout,
 	})
 	if err != nil {
 		t.Fatalf("llm.NewClient() error = %v, want nil", err)

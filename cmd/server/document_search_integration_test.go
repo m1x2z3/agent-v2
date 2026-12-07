@@ -341,6 +341,7 @@ type documentAgentFake struct {
 	checkEvidence   func(map[string]any) bool
 	forbiddenSystem []string
 	observed        map[string]any
+	documents       bool
 }
 
 func (f *documentAgentFake) prepare(t *testing.T, expected map[string]any, failure string) {
@@ -351,6 +352,7 @@ func (f *documentAgentFake) prepare(t *testing.T, expected map[string]any, failu
 		t.Fatal("previous Fake script was invalid or incomplete")
 	}
 	f.step, f.expected, f.failure, f.observed = 0, expected, failure, nil
+	f.documents = false
 	f.replies = []string{`{"summary":"` + restartSummary + `"}`}
 	if expected != nil {
 		decision, err := json.Marshal(map[string]any{
@@ -440,9 +442,13 @@ func (f *documentAgentFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.invalid = true
 			}
 		}
-		// 两次后续调用分别是再决策和最终回答，必须收到整份工具 JSON 及参数。
+		// 自动模式的再决策/回答、文档模式的回答，都必须收到整份工具 JSON 及参数。
 		// 解析结果而非搜索正文子串，才能发现来源遗漏、排序变化或正文截断。
-		if f.expected != nil && f.step >= 2 {
+		evidenceStep := 2
+		if f.documents {
+			evidenceStep = 1
+		}
+		if f.expected != nil && f.step >= evidenceStep {
 			_, tail, found := strings.Cut(user.Content, "   结果：")
 			decoder := json.NewDecoder(strings.NewReader(tail))
 			decoder.UseNumber()
@@ -457,7 +463,7 @@ func (f *documentAgentFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			// 真实距离可有浮点误差，但同一次工具结果在决策和回答间必须完全不变。
-			if f.step == 2 {
+			if f.step == evidenceStep {
 				f.observed = evidence
 			} else if !reflect.DeepEqual(evidence, f.observed) {
 				valid = false
@@ -503,7 +509,11 @@ func (f *documentAgentFake) validateEmbed(r *http.Request) []string {
 		request.Truncate == nil || *request.Truncate {
 		f.invalid = true
 	}
-	if f.step == 2 && !reflect.DeepEqual(request.Input, []string{f.searchQuery()}) {
+	searchStep := 2
+	if f.documents {
+		searchStep = 1
+	}
+	if f.step == searchStep && !reflect.DeepEqual(request.Input, []string{f.searchQuery()}) {
 		f.invalid = true
 	}
 	f.sensitive = append(f.sensitive, request.Input...)

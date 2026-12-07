@@ -10,6 +10,7 @@ import (
 
 	"agent-v2/internal/agent"
 	"agent-v2/internal/llm"
+	"agent-v2/internal/store"
 )
 
 // /agent 与 Run 执行共用的稳定错误码。
@@ -28,7 +29,8 @@ const maxQuestionRunes = 4000
 
 // agentRequest 是 POST /agent 的请求体。
 type agentRequest struct {
-	Question string `json:"question"`
+	Question string          `json:"question"`
+	Mode     json.RawMessage `json:"mode"`
 }
 
 // toolCall 是响应里的单条工具轨迹，字段名与 agent.ToolCall 对齐。
@@ -40,10 +42,12 @@ type toolCall struct {
 
 // agentResponse 是 POST /agent 的成功响应体。
 type agentResponse struct {
-	RequestID string     `json:"request_id"`
-	RunID     string     `json:"run_id"`
-	Answer    string     `json:"answer"`
-	ToolCalls []toolCall `json:"tool_calls"`
+	RequestID      string                  `json:"request_id"`
+	RunID          string                  `json:"run_id"`
+	Answer         string                  `json:"answer"`
+	ToolCalls      []toolCall              `json:"tool_calls"`
+	Mode           string                  `json:"mode,omitempty"`
+	DocumentAnswer *documentAnswerResponse `json:"document_answer,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -70,7 +74,7 @@ func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
 	// MaxBytesReader 通过内部接口在写入方上做 requestTooLarge 标记，
 	// 必须传原始 ResponseWriter；recorder 会遮住该标记，导致服务端不知道
 	// 请求体超限、无法按原生方式关闭连接。
-	question, bodyConsumed, problem := decodeAgentQuestion(ctx, scope.recorder.ResponseWriter, r)
+	question, mode, bodyConsumed, problem := decodeAgentRequest(ctx, scope.recorder.ResponseWriter, r)
 	if problem != nil {
 		if !bodyConsumed {
 			closeUnreadBody(w, r)
@@ -98,7 +102,7 @@ func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	state.runID = runID
 
-	result, err := h.agent.Run(ctx, question)
+	result, err := h.executeAgent(ctx, question, mode)
 	if err != nil {
 		state.err = err
 
@@ -115,38 +119,68 @@ func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
 	state.toolCalls = len(result.ToolCalls)
 	state.counted = true
 
-	writeJSON(w, http.StatusOK, agentResponse{
+	response := agentResponse{
 		RequestID: requestID,
 		RunID:     runID,
 		Answer:    result.Answer.Answer,
 		ToolCalls: toToolCalls(result.ToolCalls),
-	})
+	}
+	if mode == store.RunModeDocuments {
+		response.Mode = string(mode)
+		response.DocumentAnswer = documentAnswerFromAgent(result.DocumentAnswer)
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // ---------------------------------------------------------------------------
 // 请求校验
 // ---------------------------------------------------------------------------
 
-// decodeAgentQuestion 有界、严格地解析请求体并校验 Question。
+// decodeAgentRequest 有界、严格地解析请求体并校验 Question 和模式。
 //
 // ctx 是本请求的总预算：读取期间客户端断开映射为「不写响应」，预算到期映射为
 // 504，两者都不应该变成 400。
-func decodeAgentQuestion(ctx context.Context, w http.ResponseWriter, r *http.Request) (string, bool, *requestProblem) {
+func decodeAgentRequest(ctx context.Context, w http.ResponseWriter, r *http.Request) (string, store.RunMode, bool, *requestProblem) {
 	var payload agentRequest
 	consumed, problem := readStrictJSONObject(ctx, w, r, &payload)
 	if problem != nil {
-		return "", consumed, problem
+		return "", "", consumed, problem
 	}
 
 	question := strings.TrimSpace(payload.Question)
 	if question == "" {
-		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "question must not be empty"}
+		return "", "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "question must not be empty"}
 	}
 	if utf8.RuneCountInString(question) > maxQuestionRunes {
-		return "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "question is too long"}
+		return "", "", true, &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "question is too long"}
 	}
 
-	return question, true, nil
+	mode, problem := parseRunMode(payload.Mode)
+	return question, mode, true, problem
+}
+
+// executeAgent 只接受已校验的模式；两个 HTTP 入口都在模型配置检查之后调用。
+// 文档模式直接进入固定文档链，不经过自动工具决策，也不在失败后回退。
+func (h *Handler) executeAgent(ctx context.Context, question string, mode store.RunMode) (agent.Result, error) {
+	if mode == store.RunModeDocuments {
+		return h.agent.RunDocuments(ctx, question)
+	}
+	return h.agent.Run(ctx, question)
+}
+
+// parseRunMode 不修剪或宽松匹配；RawMessage 让省略与显式 null 保持可区分。
+func parseRunMode(raw json.RawMessage) (store.RunMode, *requestProblem) {
+	if len(raw) == 0 {
+		return store.RunModeAuto, nil
+	}
+	var mode store.RunMode
+	if isJSONNull(raw) || json.Unmarshal(raw, &mode) != nil ||
+		(mode != store.RunModeAuto && mode != store.RunModeDocuments) {
+		return "", &requestProblem{
+			status: http.StatusBadRequest, code: codeInvalidRequest, message: "mode must be auto or documents",
+		}
+	}
+	return mode, nil
 }
 
 // ---------------------------------------------------------------------------

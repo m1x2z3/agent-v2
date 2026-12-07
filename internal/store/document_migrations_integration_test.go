@@ -328,7 +328,10 @@ func TestIntegrationDocumentMigrationUpgradeAndRollback(t *testing.T) {
 	if countMigrations(t, st) != 1 || !reflect.DeepEqual(before, snapshot()) {
 		t.Fatal("failed migration changed v1 data or recorded v2")
 	}
-	if err := st.Migrate(ctx); err != nil {
+	// 此用例固定验证 v1 -> v2，后续迁移不应改变这里的整行历史快照。
+	if err := migrate(ctx, st.pool, st.timeout, mapFSOf(map[string]string{
+		"0001_core.sql": core, "0002_documents.sql": docs,
+	})); err != nil {
 		t.Fatal(err)
 	}
 	if countMigrations(t, st) != 2 || !reflect.DeepEqual(before, snapshot()) {

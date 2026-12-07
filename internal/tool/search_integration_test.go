@@ -123,7 +123,7 @@ func TestIntegrationSearchTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var expected []documentHit
+	var expected []DocumentHit
 	for _, tenant := range []string{"local", "other"} {
 		for _, id := range []string{"a", "b", "c", "d"} {
 			source := "# private-title\nprivate-content-" + id
@@ -137,7 +137,7 @@ func TestIntegrationSearchTool(t *testing.T) {
 			}
 			if tenant == "local" && id != "d" {
 				c := chunks[0]
-				expected = append(expected, documentHit{
+				expected = append(expected, DocumentHit{
 					DocumentID: id, VersionID: published.VersionID, Sequence: c.Sequence,
 					HeadingPath: c.HeadingPath, StartByte: c.StartByte, EndByte: c.EndByte,
 					StartLine: c.StartLine, EndLine: c.EndLine, Content: c.Content, Distance: 0,
@@ -148,7 +148,7 @@ func TestIntegrationSearchTool(t *testing.T) {
 	before := toolSearchSnapshot(t, probe)
 	tags, embeds := f.tags.Load(), f.embeds.Load()
 	result, err = executor.Invoke(context.Background(), NameSearchProjectDocs, raw)
-	var out searchOutput
+	var out SearchOutput
 	if err != nil || json.Unmarshal(result.Output, &out) != nil || out.Truncated ||
 		!reflect.DeepEqual(out.Documents, expected) || result.ToolName != NameSearchProjectDocs {
 		t.Fatal("tool did not preserve top-3 ordering, tenant boundary or full provenance")
@@ -169,7 +169,7 @@ func TestIntegrationSearchTool(t *testing.T) {
 	for range 8 {
 		go func() {
 			res, err := executor.Invoke(t.Context(), NameSearchProjectDocs, raw)
-			var got searchOutput
+			var got SearchOutput
 			if err == nil && (json.Unmarshal(res.Output, &got) != nil || !reflect.DeepEqual(got.Documents, expected)) {
 				err = errors.New("concurrent tool result changed")
 			}

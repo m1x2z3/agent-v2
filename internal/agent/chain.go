@@ -71,11 +71,14 @@ type Result struct {
 	Answer    structuredoutput.FinalAnswer
 	ToolCalls []ToolCall
 	Usage     *llm.Usage
+	// DocumentAnswer 仅在文档模式成功（含合法拒答）时非 nil；自动模式不附加文档元数据。
+	DocumentAnswer *DocumentAnswer
 }
 
-// Agent 是编译好的最小调用链，可被多次 Run 复用。
+// Agent 持有独立编译的自动与文档调用链，可并发复用；调用入口决定执行哪条链。
 type Agent struct {
-	run compose.Runnable[string, Result]
+	run       compose.Runnable[string, Result]
+	documents compose.Runnable[string, Result]
 }
 
 // runState 是节点之间显式传递的状态。
@@ -179,7 +182,11 @@ func New(ctx context.Context, client *llm.Client, executor *tool.Executor) (*Age
 		return nil, fmt.Errorf("agent: compile chain: %w", err)
 	}
 
-	return &Agent{run: run}, nil
+	documents, err := compileDocumentChain(ctx, client, executor)
+	if err != nil {
+		return nil, fmt.Errorf("agent: compile document chain: %w", err)
+	}
+	return &Agent{run: run, documents: documents}, nil
 }
 
 // Run 执行一次「分析 + 决策 + 回答」。

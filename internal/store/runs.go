@@ -38,6 +38,7 @@ type StartRunParams struct {
 	IdempotencyKey string
 	Model          string
 	Question       string
+	Mode           RunMode
 }
 
 // Run 是 Run 的只读模型；收尾字段在未成功/未结束时保持零值。
@@ -48,12 +49,14 @@ type Run struct {
 	AssistantMessageID string
 	RequestID          string
 	Status             RunStatus
+	Mode               RunMode
 	Model              string
 	AnalysisSummary    string
 	ErrorCode          string
 	ErrorStage         string
 	ErrorOp            string
 	TokenUsage         *TokenUsage
+	DocumentAnswer     *DocumentAnswer
 	CreatedAt          time.Time
 	FinishedAt         *time.Time
 }
@@ -87,7 +90,7 @@ type RunResult struct {
 	ToolCalls []ToolCall
 }
 
-// ErrIdempotencyConflict 表示同 tenant 下幂等键已存在，但会话或问题不同。
+// ErrIdempotencyConflict 表示同 tenant 下幂等键已存在，但会话、问题或模式不同。
 var ErrIdempotencyConflict = errors.New("store: idempotency key conflict")
 
 // ErrRunNotFound 表示 Run 不存在，或不属于当前 tenant。
@@ -106,7 +109,7 @@ type rowQuerier interface {
 // 事务很小：不调用模型，也不写 assistant 消息、工具记录或 token。
 // 关键顺序：校验 -> 锁会话 -> 查幂等键 -> 追加消息 + 插入 Run -> 提交。
 // 返回 created=false 表示命中完全相同的已有请求（不会插入任何新行）；
-// 同 tenant 下幂等键已存在但会话或问题不同时返回 ErrIdempotencyConflict。
+// 同 tenant 下幂等键已存在但会话、问题或模式不同时返回 ErrIdempotencyConflict。
 func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool, error) {
 	// 1. 参数校验：错误只带字段名，不回显问题、幂等键等原值。
 	params, err := validateStartRun(params)
@@ -159,12 +162,12 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 		return Run{}, false, storeOpError(opCtx, "start run")
 	}
 	if found {
-		if existing.ConversationID == params.ConversationID && existingQuestion == params.Question {
-			// 同会话 + 同问题 = 同一个逻辑请求的重试：返回原 Run，零写入。
+		if existing.ConversationID == params.ConversationID && existingQuestion == params.Question && existing.Mode == params.Mode {
+			// 同会话 + 同问题 + 同模式才是同一个逻辑请求的重试：返回原 Run，零写入。
 			// 这里只做了只读查询，defer 会把空事务回滚。
 			return existing, false, nil
 		}
-		// 键相同但会话或问题不同 = 幂等键被复用于另一个请求，不能返回旧结果。
+		// 键相同但会话、问题或模式不同，不能返回旧结果。
 		return Run{}, false, ErrIdempotencyConflict
 	}
 
@@ -189,16 +192,17 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 		RequestID:      params.RequestID,
 		Status:         RunStatusRunning,
 		Model:          params.Model,
+		Mode:           params.Mode,
 	}
 	// 插入 running Run：created_at 由数据库生成；
 	// finished_at、assistant_message_id、error_code 保持 NULL，满足 CHECK 约束。
 	err = tx.QueryRow(opCtx, `
 		insert into agent_runs
-			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model)
-		values ($1, $2, $3, $4, $5, $6, $7, $8)
+			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, mode)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		returning created_at`,
 		params.TenantID, params.RunID, params.ConversationID, params.UserMessageID,
-		params.RequestID, params.IdempotencyKey, string(RunStatusRunning), params.Model,
+		params.RequestID, params.IdempotencyKey, string(RunStatusRunning), params.Model, params.Mode,
 	).Scan(&run.CreatedAt)
 	if err != nil {
 		if isIdempotencyConflict(err) {
@@ -221,9 +225,13 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 
 // replayAfterConflict 在幂等键唯一冲突回滚后重查一次。
 //
-// 只重查一次、不循环；查到后仍然要比较会话与问题，
+// 只重查一次、不循环；查到后仍然要比较会话、问题与模式，
 // 不能因为键相同就把另一个会话的 Run 当作本次请求的成功重放。
 func (s *Store) replayAfterConflict(ctx context.Context, params StartRunParams) (Run, bool, error) {
+	mode, err := normalizeRunMode(params.Mode)
+	if err != nil {
+		return Run{}, false, err
+	}
 	existing, existingQuestion, found, err := findRunByKey(ctx, s.pool, params.TenantID, params.IdempotencyKey)
 	if err != nil {
 		return Run{}, false, storeOpError(ctx, "start run")
@@ -231,7 +239,7 @@ func (s *Store) replayAfterConflict(ctx context.Context, params StartRunParams) 
 	if !found {
 		return Run{}, false, errors.New("store: start run failed")
 	}
-	if existing.ConversationID == params.ConversationID && existingQuestion == params.Question {
+	if existing.ConversationID == params.ConversationID && existingQuestion == params.Question && existing.Mode == mode {
 		return existing, false, nil
 	}
 	return Run{}, false, ErrIdempotencyConflict
@@ -244,7 +252,7 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, idempotencyKey st
 	var question string
 
 	err := q.QueryRow(ctx, `
-		select r.id, r.conversation_id, r.user_message_id, r.request_id, r.status, r.model, r.created_at, m.content
+		select r.id, r.conversation_id, r.user_message_id, r.request_id, r.status, r.model, r.mode, r.created_at, m.content
 		from agent_runs r
 		join messages m
 		  on m.tenant_id = r.tenant_id
@@ -252,7 +260,7 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, idempotencyKey st
 		 and m.id = r.user_message_id
 		where r.tenant_id = $1 and r.idempotency_key = $2`,
 		tenantID, idempotencyKey,
-	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID, &status, &run.Model, &run.CreatedAt, &question)
+	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID, &status, &run.Model, &run.Mode, &run.CreatedAt, &question)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, "", false, nil
 	}
@@ -275,6 +283,11 @@ func isIdempotencyConflict(err error) bool {
 
 // validateStartRun 校验并规范化入参；错误只含字段名，不回显值。
 func validateStartRun(params StartRunParams) (StartRunParams, error) {
+	mode, err := normalizeRunMode(params.Mode)
+	if err != nil {
+		return params, err
+	}
+	params.Mode = mode
 	params.TenantID = strings.TrimSpace(params.TenantID)
 	params.ConversationID = strings.TrimSpace(params.ConversationID)
 	params.RunID = strings.TrimSpace(params.RunID)
@@ -356,11 +369,12 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, runID string) (RunRe
 	var status string
 	var result RunResult
 	var answer string
+	var documentAnswer []byte
 
 	err := s.pool.QueryRow(opCtx, `
 		select r.id, r.conversation_id, r.user_message_id,
 		       coalesce(r.assistant_message_id, ''),
-		       r.request_id, r.status, r.model,
+		       r.request_id, r.status, r.model, r.mode, r.document_answer,
 		       coalesce(r.analysis_summary, ''),
 		       coalesce(r.error_code, ''),
 		       coalesce(r.error_stage, ''),
@@ -378,7 +392,7 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, runID string) (RunRe
 	).Scan(
 		&result.Run.ID, &result.Run.ConversationID, &result.Run.UserMessageID,
 		&result.Run.AssistantMessageID,
-		&result.Run.RequestID, &status, &result.Run.Model,
+		&result.Run.RequestID, &status, &result.Run.Model, &result.Run.Mode, &documentAnswer,
 		&result.Run.AnalysisSummary,
 		&result.Run.ErrorCode, &result.Run.ErrorStage, &result.Run.ErrorOp,
 		&promptTokens, &completionTokens, &totalTokens,
@@ -393,6 +407,11 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, runID string) (RunRe
 	}
 
 	result.Run.Status = RunStatus(status)
+	// 只读已存快照；即使文档已更新，也不能用新检索结果替换历史引用。
+	result.Run.DocumentAnswer, err = decodeRunDocumentAnswer(result.Run.Mode, result.Run.Status, documentAnswer)
+	if err != nil {
+		return RunResult{}, err
+	}
 
 	// token 三列必须同时有值或同时为 NULL。
 	nonNull := 0

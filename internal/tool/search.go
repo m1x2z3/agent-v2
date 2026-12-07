@@ -20,8 +20,9 @@ type searchArguments struct {
 	Query string `json:"query"`
 }
 
-// documentHit 是工具的完整来源契约，不把 Store 的字段命名直接暴露为 JSON。
-type documentHit struct {
+// DocumentHit 是工具的完整来源契约，不把 Store 的字段命名直接暴露为 JSON。
+// Agent 复用此类型读取实际返回的证据，引用坐标只能从这里复制，不能相信模型生成的坐标。
+type DocumentHit struct {
 	DocumentID  string   `json:"document_id"`
 	VersionID   string   `json:"version_id"`
 	Sequence    int      `json:"sequence"`
@@ -34,8 +35,9 @@ type documentHit struct {
 	Distance    float64  `json:"distance"`
 }
 
-type searchOutput struct {
-	Documents []documentHit `json:"documents"`
+// SearchOutput 是经过完整 Chunk 裁剪后的工具输出；被裁掉的片段不属于模型可引用的证据。
+type SearchOutput struct {
+	Documents []DocumentHit `json:"documents"`
 	Truncated bool          `json:"truncated"`
 }
 
@@ -62,9 +64,9 @@ func (e *Executor) searchProjectDocs(ctx context.Context, raw json.RawMessage) (
 
 // encodeSearchOutput 只从结果尾部移除完整 Chunk；正文及定位信息保持成套、原样返回。
 func encodeSearchOutput(hits []store.DocumentSearchHit) (json.RawMessage, error) {
-	output := searchOutput{Documents: make([]documentHit, len(hits))}
+	output := SearchOutput{Documents: make([]DocumentHit, len(hits))}
 	for i, hit := range hits {
-		output.Documents[i] = documentHit{
+		output.Documents[i] = DocumentHit{
 			DocumentID: hit.DocumentID, VersionID: hit.VersionID, Sequence: hit.Sequence,
 			HeadingPath: hit.HeadingPath, StartByte: hit.StartByte, EndByte: hit.EndByte,
 			StartLine: hit.StartLine, EndLine: hit.EndLine, Content: hit.Content, Distance: hit.Distance,

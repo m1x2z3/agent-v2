@@ -246,11 +246,11 @@ func TestSearchOutputPreservesFullHits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out searchOutput
+	var out SearchOutput
 	if json.Unmarshal(encoded, &out) != nil || len(out.Documents) != 1 || out.Truncated {
 		t.Fatal("unexpected search output")
 	}
-	want := documentHit{
+	want := DocumentHit{
 		DocumentID: hits[0].DocumentID, VersionID: hits[0].VersionID, Sequence: 2,
 		HeadingPath: []string{"标题", "小节"}, StartByte: 40, EndByte: hits[0].EndByte,
 		StartLine: 3, EndLine: 4, Content: hits[0].Content, Distance: 0.125,
@@ -278,7 +278,7 @@ func TestSearchOutputByteBudget(t *testing.T) {
 	}
 	before, _ := json.Marshal(hits)
 	encoded, err := encodeSearchOutput(hits)
-	var out searchOutput
+	var out SearchOutput
 	if err != nil || len(encoded) > maxSearchOutputBytes || json.Unmarshal(encoded, &out) != nil ||
 		!out.Truncated || len(out.Documents) != 1 || out.Documents[0].Content != hits[0].Content {
 		t.Fatal("budget must account for JSON escaping and remove whole trailing hits")
