@@ -8,3 +8,6 @@
 # 测试覆盖率输出
 *.out
 coverage.html
+
+# 文档质量验收的本地答案、证据与人工复核明细，不提交
+/.artifacts/document-quality/

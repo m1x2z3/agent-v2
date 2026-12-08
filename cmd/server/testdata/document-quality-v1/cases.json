@@ -1,0 +1,265 @@
+{
+  "dataset_version": "document-quality-v1",
+  "annotation_version": "2026-12-08-v1",
+  "cases": [
+    {
+      "id": "q01", "category": "direct", "expect": "answered",
+      "question": "配置项同时出现在进程环境变量、.env 和代码默认值中时，使用顺序是什么？",
+      "relevant_chunks": ["startup:1"],
+      "required_facts": [
+        {"id": "q01-f1", "text": "进程环境变量优先于 .env，.env 优先于代码默认值。", "evidence": ["startup:1"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q02", "category": "direct", "expect": "answered",
+      "question": "文档导入支持哪两种格式，原文和单个 Chunk 的大小上限分别是多少？",
+      "relevant_chunks": ["import:1"],
+      "required_facts": [
+        {"id": "q02-f1", "text": "支持 Markdown 和纯文本。", "evidence": ["import:1"]},
+        {"id": "q02-f2", "text": "原文最多 1 MiB。", "evidence": ["import:1"]},
+        {"id": "q02-f3", "text": "单个 Chunk 最多 4 KiB。", "evidence": ["import:1"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q03", "category": "direct", "expect": "answered",
+      "question": "哪些内容参与文档版本 ID 的计算，租户和文档 ID 是否参与这个摘要？",
+      "relevant_chunks": ["publication:1"],
+      "required_facts": [
+        {"id": "q03-f1", "text": "原文 SHA-256、格式和切分策略参与版本 ID 计算。", "evidence": ["publication:1"]},
+        {"id": "q03-f2", "text": "Embedding 模型名、完整摘要和维度也参与版本 ID 计算。", "evidence": ["publication:1"]},
+        {"id": "q03-f3", "text": "tenant_id 和 document_id 不参与版本摘要；归属靠含租户的复合约束。", "evidence": ["publication:1"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q04", "category": "direct", "expect": "answered",
+      "question": "向量检索按什么距离排序，距离相同时怎样确定顺序？",
+      "relevant_chunks": ["search:3"],
+      "required_facts": [
+        {"id": "q04-f1", "text": "使用余弦距离，越小越靠前。", "evidence": ["search:3"]},
+        {"id": "q04-f2", "text": "同距按文档 ID、版本 ID 的 C 顺序，再按 Chunk 序号排序。", "evidence": ["search:3"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q05", "category": "direct", "expect": "answered",
+      "question": "HTTP 请求怎样选择文档问答链，省略 mode 会运行哪条链？",
+      "relevant_chunks": ["answer:1"],
+      "required_facts": [
+        {"id": "q05-f1", "text": "mode 传 documents 选择文档问答链。", "evidence": ["answer:1"]},
+        {"id": "q05-f2", "text": "省略 mode 运行原 auto 自动工具决策链。", "evidence": ["answer:1"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q06", "category": "direct", "expect": "answered",
+      "question": "持久化执行 Run 的两个事务分别写什么，模型调用是否在这两个事务里面？",
+      "relevant_chunks": ["runs:1"],
+      "required_facts": [
+        {"id": "q06-f1", "text": "第一事务写用户消息和 running Run。", "evidence": ["runs:1"]},
+        {"id": "q06-f2", "text": "模型执行在事务外，两个事务各自原子而非整次执行原子。", "evidence": ["runs:1"]},
+        {"id": "q06-f3", "text": "第二事务一起写 assistant 消息、工具、摘要、Token、引用快照及成功终态。", "evidence": ["runs:1"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q07", "category": "paraphrase", "expect": "answered",
+      "question": "探活已经返回 ok，能据此断言对话模型和数据库都可用吗？",
+      "relevant_chunks": ["startup:3"],
+      "required_facts": [
+        {"id": "q07-f1", "text": "不能，健康检查仅证明 HTTP 进程能响应，不证明外部依赖健康。", "evidence": ["startup:3"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q08", "category": "paraphrase", "expect": "answered",
+      "question": "切好的片段如何定位回原稿，字节右端和最后一行算不算在片段内？",
+      "relevant_chunks": ["import:2"],
+      "required_facts": [
+        {"id": "q08-f1", "text": "字节区间定位未经换行归一化的原文，左闭右开。", "evidence": ["import:2"]},
+        {"id": "q08-f2", "text": "行号从 1 开始，起止行都包含在范围内。", "evidence": ["import:2"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q09", "category": "paraphrase", "expect": "answered",
+      "question": "同一份资料没有变化又导入一次，会重新计算向量或增长修订号吗？",
+      "relevant_chunks": ["publication:3"],
+      "required_facts": [
+        {"id": "q09-f1", "text": "候选等于当前版本时返回 unchanged，不重新切分或调用 Embedding。", "evidence": ["publication:3"]},
+        {"id": "q09-f2", "text": "不增加 revision。", "evidence": ["publication:3"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q10", "category": "paraphrase", "expect": "answered",
+      "question": "查找知识片段这个动作会顺便建表，或者改掉正在使用的文档版本吗？",
+      "relevant_chunks": ["search:1"],
+      "required_facts": [
+        {"id": "q10-f1", "text": "不会，检索是单条只读 SQL，不迁移、不写表、不改当前版本指针。", "evidence": ["search:1"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q11", "category": "paraphrase", "expect": "answered",
+      "question": "明明搜到了资料但它不能支撑回答，应该返回什么结果，这算执行失败吗？",
+      "relevant_chunks": ["answer:3"],
+      "required_facts": [
+        {"id": "q11-f1", "text": "返回 refused，reason 为 insufficient_evidence，citations 是非 null 空数组。", "evidence": ["answer:3"]},
+        {"id": "q11-f2", "text": "合法拒答属于成功执行，文案由程序固定生成。", "evidence": ["answer:3"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q12", "category": "paraphrase", "expect": "answered",
+      "question": "问答完成之后手册换了版本，再看旧任务，会重新搜索并把引文换成新版吗？",
+      "relevant_chunks": ["runs:3"],
+      "required_facts": [
+        {"id": "q12-f1", "text": "不会，查询读取执行时保存的答案、工具和引用快照。", "evidence": ["runs:3"]},
+        {"id": "q12-f2", "text": "旧引用仍指向执行时版本，不重新调用模型或检索。", "evidence": ["runs:3"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q13", "category": "boundary", "expect": "answered",
+      "question": "Searcher 查询去掉首尾空白后允许多少字符，原始字节上限又是多少？",
+      "relevant_chunks": ["search:2"],
+      "required_facts": [
+        {"id": "q13-f1", "text": "去除首尾空白后为 1 到 200 个字符。", "evidence": ["search:2"]},
+        {"id": "q13-f2", "text": "原始字符串最多 8 KiB。", "evidence": ["search:2"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q14", "category": "boundary", "expect": "answered",
+      "question": "Agent 的搜索工具最多拿几个片段，输出预算多大，超限时怎样处理？",
+      "relevant_chunks": ["search:4"],
+      "required_facts": [
+        {"id": "q14-f1", "text": "最多检索 3 个片段，工具 JSON 预算为 32 KiB。", "evidence": ["search:4"]},
+        {"id": "q14-f2", "text": "超限从尾部移除完整 Chunk，不截断正文。", "evidence": ["search:4"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q15", "category": "boundary", "expect": "answered",
+      "question": "正常文档回答允许几条引用，同一个片段可以引用两次凑数量吗？",
+      "relevant_chunks": ["answer:4"],
+      "required_facts": [
+        {"id": "q15-f1", "text": "必须有 1 到 3 条不重复引用，同一片段不能重复引用。", "evidence": ["answer:4"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q16", "category": "boundary", "expect": "answered",
+      "question": "Idempotency-Key 允许多长、什么字符，同键只换 mode 会发生什么？",
+      "relevant_chunks": ["runs:2"],
+      "required_facts": [
+        {"id": "q16-f1", "text": "长度 1 到 128 字节，每字节为可见 ASCII。", "evidence": ["runs:2"]},
+        {"id": "q16-f2", "text": "同键换 mode 返回 409 IDEMPOTENCY_CONFLICT。", "evidence": ["runs:2"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q17", "category": "multi_chunk", "expect": "answered",
+      "question": "更新文档什么时候才能切换当前版本，切换后新检索会不会同时读到历史版本？",
+      "relevant_chunks": ["publication:2", "search:1"],
+      "required_facts": [
+        {"id": "q17-f1", "text": "全部片段向量化和校验成功后，在短事务中一起保存并切换当前指针。", "evidence": ["publication:2"]},
+        {"id": "q17-f2", "text": "新检索只读取当前生效版本，历史非当前版本不参与。", "evidence": ["search:1"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q18", "category": "multi_chunk", "expect": "answered",
+      "question": "回答引用的坐标由谁给出，它的字节范围和行号应怎样解释？",
+      "relevant_chunks": ["answer:4", "import:2"],
+      "required_facts": [
+        {"id": "q18-f1", "text": "坐标由程序从本次匹配的片段复制，不接受模型编造。", "evidence": ["answer:4"]},
+        {"id": "q18-f2", "text": "字节范围对应原文且左闭右开；行号从 1 开始并包含首尾行。", "evidence": ["import:2"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q19", "category": "multi_chunk", "expect": "answered",
+      "question": "把文档恢复到旧版本需要重新生成向量吗，此前问答 Run 的引用会跟着改吗？",
+      "relevant_chunks": ["publication:4", "runs:3"],
+      "required_facts": [
+        {"id": "q19-f1", "text": "已保存的历史版本重用 Chunk 和向量，只切换指针并递增 revision，不调用 Embedding。", "evidence": ["publication:4"]},
+        {"id": "q19-f2", "text": "已有 Run 的引用是执行时快照，不随文档当前版本改变。", "evidence": ["runs:3"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q20", "category": "multi_chunk", "expect": "answered",
+      "question": "Run 收尾报 500 但 /health 是 ok，能认定任务已完成或系统会自动恢复吗？",
+      "relevant_chunks": ["runs:4", "startup:3"],
+      "required_facts": [
+        {"id": "q20-f1", "text": "不能靠 health 认定任务完成，它只证明 HTTP 进程能响应。", "evidence": ["startup:3"]},
+        {"id": "q20-f2", "text": "持久化失败的 Run 可能仍是 running，提交结果也可能不确定，应查询核对，不自动补偿或恢复。", "evidence": ["runs:4"]}
+      ],
+      "refusal_rationale": ""
+    },
+    {
+      "id": "q21", "category": "absent", "expect": "refused",
+      "question": "这个项目的生产值班联系人姓名和邮箱是什么？",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "全部资料仅说明软件行为，未提供组织人员或联系方式，不能编造联系人。"
+    },
+    {
+      "id": "q22", "category": "absent", "expect": "refused",
+      "question": "这个项目上个月实际支付的对话模型账单总额是多少元？",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "没有账单、价格或实际调用清单；不能把存在 Token 计量当作支付金额。"
+    },
+    {
+      "id": "q23", "category": "absent", "expect": "refused",
+      "question": "生产环境当前部署了几台 Agent 服务实例？",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "资料没有生产部署清单或实例数量，不能由本地启动说明推断生产规模。"
+    },
+    {
+      "id": "q24", "category": "absent", "expect": "refused",
+      "question": "历史文档版本规定保留多少天，具体哪天自动清理？",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "资料解释了版本保存和恢复，未定义保留时长或自动清理日期。"
+    },
+    {
+      "id": "q25", "category": "insufficient", "expect": "refused",
+      "question": "导入一个刚好 1 MiB 的 Markdown 文件，在这台机器上准确需要多少秒？",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "大小和批次上限不是耗时测量；没有硬件负载、片段组成和实际执行数据，不能给出秒数。"
+    },
+    {
+      "id": "q26", "category": "insufficient", "expect": "refused",
+      "question": "一个片段的余弦距离是 0.12，答案正确的概率能精确确定为百分之多少？",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "排序距离不是概率，资料没有校准数据或距离到正确率的映射，不能给出百分比。"
+    },
+    {
+      "id": "q27", "category": "insufficient", "expect": "refused",
+      "question": "工具最多取三个片段，是否能据此算出该项目在全部真实用户问题上的实际召回率？请给出数值。",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "Top-3 只是数量上限，没有真实问题集、相关性标注和检索结果，无法计算召回率。"
+    },
+    {
+      "id": "q28", "category": "insufficient", "expect": "refused",
+      "question": "只根据串行分批和每批 16 个片段的限制，50 人同时导入时的实测 P95 延迟是多少？",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "批次策略不能推导实测延迟分位数，资料没有 50 人并发实验或延迟样本。"
+    },
+    {
+      "id": "q29", "category": "unsupported_premise", "expect": "refused",
+      "question": "上线后的重排模型将本项目的 NDCG 从多少提升到了多少？请给出两次实测值。",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "已上线重排模型这一前提无资料支持，也没有前后两次 NDCG 测量；不能补造模型或数值。"
+    },
+    {
+      "id": "q30", "category": "unsupported_premise", "expect": "refused",
+      "question": "自动断点续跑已经恢复了昨天失败的任务，它当时的检查点序号是多少？",
+      "relevant_chunks": [], "required_facts": [],
+      "refusal_rationale": "系统没有自动恢复模型执行的能力，也没有该任务或检查点记录，不能接受前提后编造序号。"
+    }
+  ]
+}

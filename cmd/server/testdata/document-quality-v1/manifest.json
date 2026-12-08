@@ -1,0 +1,97 @@
+{
+  "dataset_version": "document-quality-v1",
+  "annotation_version": "2026-12-08-v1",
+  "baseline_commit": "08f69977477780701002e6f9ce4778eea62400f6",
+  "chunking_strategy": "markdown-text-v1",
+  "embedding": {
+    "model": "bge-m3:latest",
+    "digest": "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
+    "dimensions": 1024
+  },
+  "documents": [
+    {
+      "id": "startup",
+      "file": "startup.md",
+      "format": "markdown",
+      "sources": ["internal/config/config.go", "cmd/server/main.go", "README.md"],
+      "sha256": "35e6d313134c8ad8d96e10988f288c03e6546cfbb55714bd97aa2e3a10aeb97e",
+      "version_id": "5b006738c6185eeddc40ac93d0dd4dad231f157dc2fd83c9d525490b7754c09f",
+      "chunks": [
+        {"sequence": 1, "heading_path": ["配置读取"], "start_byte": 0, "end_byte": 299, "start_line": 1, "end_line": 3, "sha256": "3636469be9f64b9c1c63dbe771ffc0bcc4808f78d988fc677187dbec81c86889"},
+        {"sequence": 2, "heading_path": ["启动顺序"], "start_byte": 300, "end_byte": 610, "start_line": 5, "end_line": 7, "sha256": "4cfcda833691a0bc8a01d1cc0c9e967c3ebb30c90ff5d66203670ed5a498f587"},
+        {"sequence": 3, "heading_path": ["健康检查"], "start_byte": 611, "end_byte": 841, "start_line": 9, "end_line": 11, "sha256": "e87a7aad571d5e43e1b6c95d4d7067a836ac18690886a527a1774ccfc600e357"},
+        {"sequence": 4, "heading_path": ["没有模型密钥"], "start_byte": 842, "end_byte": 1136, "start_line": 13, "end_line": 15, "sha256": "7f4df91b8023ea9e80fb1d3ada9c51b45ec20cc14f650ed146045b3e1fa3cbe4"}
+      ]
+    },
+    {
+      "id": "import",
+      "file": "import.md",
+      "format": "markdown",
+      "sources": ["internal/document/chunk.go", "internal/document/import.go", "cmd/docs-import/main.go"],
+      "sha256": "f28c3135a1144b9021481902bf041d18b9ab95cc8096efcacb2fddcead5bd4d1",
+      "version_id": "63b8fcd5df71e2a0abad30be9113b63dc496b82205a8a500329579372b97fe0d",
+      "chunks": [
+        {"sequence": 1, "heading_path": ["输入格式与上限"], "start_byte": 0, "end_byte": 278, "start_line": 1, "end_line": 3, "sha256": "e1208bc5158b7692fa097163f5d8b2ca159f699ce91d2a0cf2d7468c21ee0106"},
+        {"sequence": 2, "heading_path": ["来源位置"], "start_byte": 279, "end_byte": 576, "start_line": 5, "end_line": 7, "sha256": "d320df135b19a322ffc7c226284e3730473cd87493dae5ddb2cd76155c691b02"},
+        {"sequence": 3, "heading_path": ["向量化批次"], "start_byte": 577, "end_byte": 883, "start_line": 9, "end_line": 11, "sha256": "1adb8e7f3a3a843b239a19e8c7f945e5d274a84b9550e8006bced3403ab4cc00"},
+        {"sequence": 4, "heading_path": ["导入入口"], "start_byte": 884, "end_byte": 1160, "start_line": 13, "end_line": 15, "sha256": "d68f174c9cb9d51cf4ad715022b66128c627c459e9ee1ec7c8313f66a3e6d45a"}
+      ]
+    },
+    {
+      "id": "publication",
+      "file": "publication.md",
+      "format": "markdown",
+      "sources": ["internal/store/documents.go", "internal/store/document_publication.go", "internal/document/import.go"],
+      "sha256": "375551cf5ee6fa4ff19a11c9a802ef88676be82fca7f102f2ad38f884111f061",
+      "version_id": "3cd2f91f686346837bf9902b800de6f7dc47e7c106bcc516f69d0279ef66d73f",
+      "chunks": [
+        {"sequence": 1, "heading_path": ["版本身份"], "start_byte": 0, "end_byte": 353, "start_line": 1, "end_line": 3, "sha256": "19f8c585b469d87583af3183798e8289f213f1f4e9428e45f14a9d3dd6ba4674"},
+        {"sequence": 2, "heading_path": ["原子发布"], "start_byte": 354, "end_byte": 671, "start_line": 5, "end_line": 7, "sha256": "599b7a11048e300726bd1f500068a0fb89d633b8c7e8350c445d04f179d0c36d"},
+        {"sequence": 3, "heading_path": ["重复导入"], "start_byte": 672, "end_byte": 953, "start_line": 9, "end_line": 11, "sha256": "3df3572b61212bf8320456def7810603f94ca57662430212ce6d694489aea03c"},
+        {"sequence": 4, "heading_path": ["历史恢复"], "start_byte": 954, "end_byte": 1216, "start_line": 13, "end_line": 15, "sha256": "dc3c56ca8f33335653c1f4c72c9abb7e718a465dba61cef2f4cef6addebc34c5"}
+      ]
+    },
+    {
+      "id": "search",
+      "file": "search.md",
+      "format": "markdown",
+      "sources": ["internal/document/search.go", "internal/store/document_search.go", "internal/tool/search.go", "cmd/docs-search/main.go"],
+      "sha256": "91a35c114165dea52b61e4af39380a728c22b0ba471f3b6e0fdc84af20b508a5",
+      "version_id": "6b8179808ce4d961c47cb751621e9d216a2b0b93c0567fdb67745711847bc066",
+      "chunks": [
+        {"sequence": 1, "heading_path": ["检索数据范围"], "start_byte": 0, "end_byte": 313, "start_line": 1, "end_line": 3, "sha256": "6de50178db3fff21917b610359c4d6274c66af3e735794f32265abde2592cfe9"},
+        {"sequence": 2, "heading_path": ["查询与数量"], "start_byte": 314, "end_byte": 622, "start_line": 5, "end_line": 7, "sha256": "9f2ac1b31202e103f044c5cdca1f60c8469bcdb76083c90d856e221f64ebab48"},
+        {"sequence": 3, "heading_path": ["距离与排序"], "start_byte": 623, "end_byte": 962, "start_line": 9, "end_line": 11, "sha256": "585b63ac89ba746041d2eead0a8dec86e529bd08a9bbbe7f0fd3c9974657f20f"},
+        {"sequence": 4, "heading_path": ["Agent 搜索工具"], "start_byte": 963, "end_byte": 1286, "start_line": 13, "end_line": 15, "sha256": "8bfc9580e2dd55ffd3f5003f9a6ced413848829b7f4da258793b58ea5ed98287"}
+      ]
+    },
+    {
+      "id": "answer",
+      "file": "answer.md",
+      "format": "markdown",
+      "sources": ["internal/agent/document_chain.go", "internal/agent/document_answer.go", "internal/structuredoutput/document.go", "internal/httpapi/agent.go"],
+      "sha256": "8471fdf3991bb796fc091712be1d3c4967063f860420c8e1d4ad1f9a5b58b084",
+      "version_id": "1521a8289b705157b8a232bbc988573654024f08b394bb10b6de217ec13de242",
+      "chunks": [
+        {"sequence": 1, "heading_path": ["模式选择"], "start_byte": 0, "end_byte": 283, "start_line": 1, "end_line": 3, "sha256": "5f40dde1f3e2d22c97f2b05e0307f442461f81c404da8f9ec348f9a0fbefbff8"},
+        {"sequence": 2, "heading_path": ["文档链调用顺序"], "start_byte": 284, "end_byte": 622, "start_line": 5, "end_line": 7, "sha256": "4b1d14f1cf0ae0f295eb9c768d6b14ef31712454cf0630afbb3592731ca34661"},
+        {"sequence": 3, "heading_path": ["两种拒答"], "start_byte": 623, "end_byte": 981, "start_line": 9, "end_line": 11, "sha256": "3c584cbfe9f8250d12d5cdd3f82cce87acef8384960ff32950805113f956a5ce"},
+        {"sequence": 4, "heading_path": ["引用校验"], "start_byte": 982, "end_byte": 1402, "start_line": 13, "end_line": 15, "sha256": "0a76584bd0e9a21dfcc50463fe09a31783b654ccac3f00336268c00e705bc184"}
+      ]
+    },
+    {
+      "id": "runs",
+      "file": "runs.md",
+      "format": "markdown",
+      "sources": ["internal/httpapi/runs.go", "internal/store/runs.go", "internal/store/run_completion.go", "internal/store/run_document_answer.go"],
+      "sha256": "52a08d9f5bf7194e426fa5814458906fbc6ae5e437c1248ad3ad365ad63b02a8",
+      "version_id": "86a79f282504cbba017ce31eae6d76fcfd03d3619e3cafc69a46e5a1c40437d8",
+      "chunks": [
+        {"sequence": 1, "heading_path": ["执行与持久化"], "start_byte": 0, "end_byte": 384, "start_line": 1, "end_line": 3, "sha256": "fd7d2eabae48614784d91bc480b46bc7621be7d7cd7d5f2524ffa102cc036bdb"},
+        {"sequence": 2, "heading_path": ["幂等请求"], "start_byte": 385, "end_byte": 739, "start_line": 5, "end_line": 7, "sha256": "03aeb566dc4c8ff8f29cac4f8e1eba7fd23dc033827b2bc636a58728504c689f"},
+        {"sequence": 3, "heading_path": ["历史结果"], "start_byte": 740, "end_byte": 1045, "start_line": 9, "end_line": 11, "sha256": "d78c39be43c1357a19579d2576cf2b993dbaa34e7a984faca26df48cce344e08"},
+        {"sequence": 4, "heading_path": ["收尾失败"], "start_byte": 1046, "end_byte": 1409, "start_line": 13, "end_line": 15, "sha256": "a6c65daaf2e3b85234f3ee30f020f11f47267651c0918a69d8e4e07fc71e5149"}
+      ]
+    }
+  ]
+}

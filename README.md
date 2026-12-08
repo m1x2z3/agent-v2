@@ -4,7 +4,13 @@
 
 ## 当前状态
 
-**第 2 周已闭环。第 3 周第 1～4 阶段已审查通过并提交（`7f182b3`、`7dee659`、`9be3ccb`、`a3013eb`）。第 5 阶段五步已实现：显式文档问答、引用归属校验、两种拒答与 Run 快照已接通，进程回归、本机真实 Ollama 验收和全量验证通过，尚未总体审查。** 对话模型仍使用 Fake 验收，标准问题集和回答质量尚未验收，第 3 周未闭环。实施进度见[第五阶段方案](z_docs/plan/week3-stage5-document-answer-citations-refusal.md)。
+**第 2、3 周均已获 Owner 确认闭环。第 3 周第 1～5 阶段对应提交为 `7f182b3`、`7dee659`、`9be3ccb`、`a3013eb`、`08f6997`。** 第 5 阶段贯通显式文档问答、引用归属校验、两种拒答与 Run 快照，当时对话模型仍为 Fake。第 6 阶段已完成真实三轮采集，Owner 了解模型辅助初审方式后确认沿用评分，三项主指标达标；收尾、全量验证和总体审查已通过，Owner 已确认并授权提交。记录见[第六阶段方案](z_docs/plan/week3-stage6-rag-quality-baseline.md)，不自动推进第四周。
+
+第 6 阶段已完成[固定题集与标注规则](cmd/server/testdata/document-quality-v1/README.md)、纯函数计分及确定性 Fake 采集回归：六份脱敏资料、24 个 Chunk、30 道题和 39 条必答事实；固定三轮分母，校验结果与语义评分绑定并输出脱敏摘要。`go test ./cmd/server -run '^TestDocumentQuality' -count=1 -v` 运行题集、计分和本地采集反例，不连接数据库或真实模型。
+
+显式设置本机 `DATABASE_TEST_URL` 后，运行 `go test ./cmd/server -run '^TestIntegrationDocumentQualityCollection$' -count=1 -timeout=5m`，会使用真实服务进程、随机隔离 PostgreSQL schema、Fake 对话与 Embedding，覆盖三轮采集、失败继续、取消、权限、脱敏和清理。该入口产物仅是 Fake 结果，未配置数据库时明确 Skip。
+
+2026-12-08 已另行显式执行真实入口 `TestRealDocumentAnswerQuality`：DeepSeek + 本机 Ollama/PostgreSQL，90 项、180 次对话调用。已确认评分为 Recall@5 100%、引用正确率 93.02%、无答案拒答准确率 100%；完整回答正确率 83.33%，仍有遗漏和错误拒答。[脱敏基线摘要](cmd/server/testdata/document-quality-v1/baseline-summary.json)包含全部 90 项逐题分数，状态为 `passed`；这只表示该冻结题集按约定门槛通过，不代表所有回答都正确，第三周闭环另经 Owner 确认。原始结果与评审理由保存在 Git 忽略的 `.artifacts/document-quality/collection-4181699462/`。语义判断由本会话模型阅读后填写，Owner 确认采用，不是独立人类逐题复评，也不是 Go 或脚本自动判语义。真实入口默认 Skip，启用方法和仅离线复核命令见[阶段实施记录](z_docs/plan/week3-stage6-rag-quality-baseline.md)；重新执行真实入口会再次产生费用。
 
 当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。四个 GET 可以读取会话、分页消息、最近 Run 和 Run 详情；重启且没有模型 Key 时仍可查询。`/agent` 仍是无状态临时执行，不写数据库。两个执行入口通过 `mode` 选择原 `auto` 链或新增 `documents` 链；只有 documents 强制一次检索、校验引用并支持固定拒答。尚无流式输出、多轮上下文或运行恢复。
 
@@ -444,7 +450,7 @@ env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
 
 前者使用 Fake Embedding；后者使用真实本机 Ollama/BGE-M3，两者均为真实服务进程、隔离 PostgreSQL、Fake 对话模型。真实开关未启用时明确 Skip；启用后缺少环境则失败。共同验证回答/两种拒答、伪造引用/解码失败、持久化、文档更新后旧引用不变、有 Key 重启重放、无 Key 重启查询、零额外模型调用、日志脱敏及 auto 回归；Fake 用例另注入 Embedding 429。测试不读取项目 `.env`，不写开发库，不重启数据库或 Ollama；不验证真实对话质量、标准问题集或崩溃恢复。
 
-2026-12-07，在本机 PostgreSQL `17.12`、pgvector `0.8.7/public`、Ollama `0.40.19` 和固定摘要的 `bge-m3:latest`（1024 维）上完成首轮及连续三轮 race 验收；原有自动模式进程用例一并三轮通过。显式开启真实开关的全量普通/race、vet、build 和格式检查通过，进程测试 schema 残留为 0。缺配置时的 Skip 不计通过；开关开启但缺数据库的负向探针按预期失败。实施验证通过不等于总体审查通过。
+2026-12-07，在本机 PostgreSQL `17.12`、pgvector `0.8.7/public`、Ollama `0.40.19` 和固定摘要的 `bge-m3:latest`（1024 维）上完成首轮及连续三轮 race 验收；原有自动模式进程用例一并三轮通过。2026-12-08 总体审查重新执行全量普通/race、三轮进程验收、vet、build 和格式检查，均通过；Owner 已确认。进程测试 schema 残留为 0。缺配置时的 Skip 不计通过；开关开启但缺数据库的负向探针按预期失败。该结论不包含真实对话模型的语义质量。
 
 已知限制：
 
