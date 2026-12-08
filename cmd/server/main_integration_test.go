@@ -42,6 +42,7 @@ const (
 
 // This is a real process/DB test, not a real provider test. No project .env is read.
 func TestIntegrationQueryAfterRestart(t *testing.T) {
+	skipBusinessHTTPAcceptance(t)
 	dsn := strings.TrimSpace(os.Getenv("DATABASE_TEST_URL"))
 	if dsn == "" {
 		t.Skip("DATABASE_TEST_URL is not set; real process/PostgreSQL verification not run")
@@ -405,6 +406,7 @@ func restartDBSnapshot(t *testing.T, conn *pgx.Conn) map[string]any {
 	for _, table := range []string{
 		"conversations", "messages", "agent_runs", "tool_calls", "schema_migrations",
 		"documents", "document_versions", "chunks",
+		"users", "tenants", "memberships",
 	} {
 		var data []byte
 		err := conn.QueryRow(ctx, `select coalesce(jsonb_agg(to_jsonb(r) order by to_jsonb(r)::text), '[]'::jsonb) from `+
@@ -429,7 +431,7 @@ type restartProcess struct {
 	err  error // Read only after done is closed.
 }
 
-// buildRestartServer 由时间工具和文档搜索进程测试共用，子进程始终启用竞争检测。
+// buildRestartServer 由真实服务进程验收共用，子进程始终启用竞争检测。
 func buildRestartServer(t *testing.T) string {
 	t.Helper()
 	binary := filepath.Join(t.TempDir(), "server")
@@ -461,6 +463,7 @@ func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, 
 		"AGENT_REQUEST_TIMEOUT=10s", "DATABASE_URL=" + dsn, "DATABASE_TIMEOUT=5s", "DATABASE_MAX_CONNS=3",
 		"LLM_BASE_URL=" + upstream + "/v1", "LLM_API_KEY=" + key, "LLM_MODEL=" + model, "LLM_TIMEOUT=2s",
 		"TZ=UTC", "GORACE=halt_on_error=1",
+		"AUTH_JWT_SECRET=" + authenticationTestSecret, "AUTH_JWT_ISSUER=test", "AUTH_JWT_AUDIENCE=test",
 	}
 	// 只显式传入测试需要的配置，不继承本地 .env、代理或真实供应商凭据。
 	// exec.Cmd 对重复环境键使用最后一个值，允许超时夹具覆盖上面的默认预算。
@@ -491,8 +494,9 @@ func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, 
 			t.Fatal("server exited before readiness (logs withheld)")
 		default:
 		}
-		// The child must log the very response we saw; a different listener cannot pass.
-		if requestID != "" && p.logs.hasRequest("conversation query", requestID, "", 404) {
+		// 当前用门禁日志关联子进程与 HTTP 响应，不能把其他进程的响应当成启动成功。
+		// 后续恢复业务入口时同步恢复旧查询探针；旧业务验收在本阶段显式暂停。
+		if requestID != "" && p.logs.hasRequest("authorization gate", requestID, "", 503) {
 			return p
 		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url+"/conversations/readiness-probe", nil)
@@ -503,7 +507,7 @@ func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, 
 		if err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 			_ = response.Body.Close()
-			if response.StatusCode == 404 {
+			if response.StatusCode == 503 {
 				requestID = response.Header.Get("X-Request-ID")
 			}
 		}
@@ -773,14 +777,15 @@ func restartErrorCode(t *testing.T, response map[string]any, want string) {
 		}
 	}
 	messages := map[string]string{
-		"AGENT_FAILED":           "agent request failed",
-		"REQUEST_TIMEOUT":        "the request timed out",
-		"LLM_RATE_LIMITED":       "the model rate limited the request",
-		"RUN_IN_PROGRESS":        "the run is still in progress",
-		"MODEL_NOT_CONFIGURED":   "model is not configured",
-		"CONVERSATION_NOT_FOUND": "conversation not found",
-		"RUN_NOT_FOUND":          "run not found",
-		"IDEMPOTENCY_CONFLICT":   "idempotency key was reused for a different request",
+		"AUTHORIZATION_NOT_READY": "business authorization is not ready",
+		"AGENT_FAILED":            "agent request failed",
+		"REQUEST_TIMEOUT":         "the request timed out",
+		"LLM_RATE_LIMITED":        "the model rate limited the request",
+		"RUN_IN_PROGRESS":         "the run is still in progress",
+		"MODEL_NOT_CONFIGURED":    "model is not configured",
+		"CONVERSATION_NOT_FOUND":  "conversation not found",
+		"RUN_NOT_FOUND":           "run not found",
+		"IDEMPOTENCY_CONFLICT":    "idempotency key was reused for a different request",
 	}
 	restartEqual(t, "safe error body", body, map[string]any{"code": want, "message": messages[want]})
 }

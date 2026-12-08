@@ -85,7 +85,7 @@ func writeDotenv(t *testing.T, dir, content string) {
 // defaultConfig 返回与代码默认值一致的期望配置。
 func defaultConfig() Config {
 	return Config{
-		HTTPAddr:              ":8080",
+		HTTPAddr:              "127.0.0.1:18080",
 		ReadHeaderTimeout:     5 * time.Second,
 		ShutdownTimeout:       10 * time.Second,
 		AgentRequestTimeout:   15 * time.Minute,
@@ -123,6 +123,114 @@ func TestLoadUsesDefaults(t *testing.T) {
 
 	if want := defaultConfig(); got != want {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
+	}
+}
+
+func TestHTTPAddrValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		wantErr bool
+	}{
+		{name: "IPv4 loopback", raw: "127.0.0.1:8080"},
+		{name: "IPv4 loopback range", raw: "127.255.255.254:18080"},
+		{name: "IPv6 loopback", raw: "[::1]:8080"},
+		{name: "expanded IPv6", raw: "[0:0:0:0:0:0:0:1]:8080"},
+		{name: "IPv4 mapped loopback", raw: "[::ffff:127.0.0.1]:8080"},
+		{name: "ephemeral port", raw: "127.0.0.1:0"},
+		{name: "lowest fixed port", raw: "[::1]:1"},
+		{name: "highest port", raw: "127.0.0.1:65535"},
+		{name: "trimmed whitespace", raw: " 127.0.0.1:18080 "},
+		{name: "missing host", raw: ":8080", wantErr: true},
+		{name: "IPv4 wildcard", raw: "0.0.0.0:8080", wantErr: true},
+		{name: "IPv6 wildcard", raw: "[::]:8080", wantErr: true},
+		{name: "LAN address", raw: "192.168.1.10:8080", wantErr: true},
+		{name: "public address", raw: "8.8.8.8:8080", wantErr: true},
+		{name: "IPv6 private address", raw: "[fd00::1]:8080", wantErr: true},
+		{name: "mapped wildcard", raw: "[::ffff:0.0.0.0]:8080", wantErr: true},
+		{name: "mapped LAN address", raw: "[::ffff:192.168.1.10]:8080", wantErr: true},
+		{name: "localhost name", raw: "localhost:8080", wantErr: true},
+		{name: "other host name", raw: "private-host.example:8080", wantErr: true},
+		{name: "missing port", raw: "127.0.0.1", wantErr: true},
+		{name: "empty port", raw: "127.0.0.1:", wantErr: true},
+		{name: "port overflow", raw: "127.0.0.1:65536", wantErr: true},
+		{name: "negative port", raw: "127.0.0.1:-1", wantErr: true},
+		{name: "signed port", raw: "127.0.0.1:+80", wantErr: true},
+		{name: "service name port", raw: "127.0.0.1:http", wantErr: true},
+		{name: "fractional port", raw: "127.0.0.1:80.5", wantErr: true},
+		{name: "IPv6 without brackets", raw: "::1:8080", wantErr: true},
+		{name: "IPv4 with brackets", raw: "[127.0.0.1]:8080", wantErr: true},
+		{name: "IPv6 zone", raw: "[::1%lo0]:8080", wantErr: true},
+		{name: "short IPv4", raw: "127.1:8080", wantErr: true},
+		{name: "IPv4 leading zero", raw: "127.0.0.01:8080", wantErr: true},
+		{name: "invalid IPv4 octet", raw: "127.0.0.256:8080", wantErr: true},
+		{name: "inner whitespace", raw: "127.0.0.1: 8080", wantErr: true},
+		{name: "URL instead of address", raw: "http://127.0.0.1:8080", wantErr: true},
+		{name: "sensitive invalid value", raw: "private-token@127.0.0.1:8080", wantErr: true},
+	}
+	for _, source := range []string{"environment", "dotenv"} {
+		for _, tt := range tests {
+			t.Run(source+"/"+tt.name, func(t *testing.T) {
+				dir := useTempWorkdir(t)
+				clearConfigEnv(t)
+				if source == "environment" {
+					t.Setenv(envHTTPAddr, tt.raw)
+				} else {
+					writeDotenv(t, dir, fmt.Sprintf("HTTP_ADDR=%q\n", tt.raw))
+				}
+
+				got, err := Load()
+				if tt.wantErr {
+					if err == nil || !strings.Contains(err.Error(), envHTTPAddr) {
+						t.Fatalf("expected HTTP_ADDR validation error, got %v", err)
+					}
+					if got != (Config{}) {
+						t.Fatal("invalid HTTP address returned partial configuration")
+					}
+					if strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), tt.raw) {
+						t.Fatal("HTTP address validation error leaked its input")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Load() error = %v, want nil", err)
+				}
+				if want := strings.TrimSpace(tt.raw); got.HTTPAddr != want {
+					t.Fatalf("HTTPAddr = %q, want %q", got.HTTPAddr, want)
+				}
+			})
+		}
+	}
+}
+
+func TestHTTPAddrSourcePrecedence(t *testing.T) {
+	for _, tt := range []struct {
+		name, dotenv, env, want string
+		setEnv, wantErr         bool
+	}{
+		{name: "empty dotenv", dotenv: " ", want: "127.0.0.1:18080"},
+		{name: "valid env overrides unsafe dotenv", dotenv: ":8080", env: "[::1]:18080", setEnv: true, want: "[::1]:18080"},
+		{name: "empty env overrides unsafe dotenv", dotenv: ":8080", env: " ", setEnv: true, want: "127.0.0.1:18080"},
+		{name: "unsafe env does not fall back", dotenv: "127.0.0.1:8080", env: ":18080", setEnv: true, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := useTempWorkdir(t)
+			clearConfigEnv(t)
+			writeDotenv(t, dir, fmt.Sprintf("HTTP_ADDR=%q\n", tt.dotenv))
+			if tt.setEnv {
+				t.Setenv(envHTTPAddr, tt.env)
+			}
+			got, err := Load()
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), envHTTPAddr) {
+					t.Fatalf("expected HTTP_ADDR validation error, got %v", err)
+				}
+				return
+			}
+			if err != nil || got.HTTPAddr != tt.want {
+				t.Fatalf("HTTPAddr = %q, err = %v, want %q", got.HTTPAddr, err, tt.want)
+			}
+		})
 	}
 }
 
@@ -236,7 +344,7 @@ func TestLoadReadsDotenv(t *testing.T) {
 	clearConfigEnv(t)
 
 	writeDotenv(t, dir, strings.Join([]string{
-		"HTTP_ADDR=:18080",
+		"HTTP_ADDR=127.0.0.1:18081",
 		"HTTP_READ_HEADER_TIMEOUT=3s",
 		"HTTP_SHUTDOWN_TIMEOUT=7s",
 		"",
@@ -248,7 +356,7 @@ func TestLoadReadsDotenv(t *testing.T) {
 	}
 
 	want := defaultConfig()
-	want.HTTPAddr = ":18080"
+	want.HTTPAddr = "127.0.0.1:18081"
 	want.ReadHeaderTimeout = 3 * time.Second
 	want.ShutdownTimeout = 7 * time.Second
 	if got != want {
@@ -260,7 +368,7 @@ func TestLoadDotenvTrimsWhitespace(t *testing.T) {
 	dir := useTempWorkdir(t)
 	clearConfigEnv(t)
 
-	writeDotenv(t, dir, "HTTP_ADDR=  :18081  \n")
+	writeDotenv(t, dir, "HTTP_ADDR=  127.0.0.1:18081  \n")
 
 	got, err := Load()
 	if err != nil {
@@ -269,7 +377,7 @@ func TestLoadDotenvTrimsWhitespace(t *testing.T) {
 
 	// 只出现一个键时，其余两项走默认值。
 	want := defaultConfig()
-	want.HTTPAddr = ":18081"
+	want.HTTPAddr = "127.0.0.1:18081"
 	if got != want {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
 	}
@@ -280,13 +388,13 @@ func TestProcessEnvOverridesDotenv(t *testing.T) {
 	clearConfigEnv(t)
 
 	writeDotenv(t, dir, strings.Join([]string{
-		"HTTP_ADDR=:18080",
+		"HTTP_ADDR=127.0.0.1:18081",
 		"HTTP_READ_HEADER_TIMEOUT=3s",
 		"HTTP_SHUTDOWN_TIMEOUT=7s",
 		"",
 	}, "\n"))
 
-	t.Setenv(envHTTPAddr, ":19090")
+	t.Setenv(envHTTPAddr, "127.0.0.1:19090")
 	t.Setenv(envHTTPReadHeaderTimeout, "9s")
 
 	got, err := Load()
@@ -296,7 +404,7 @@ func TestProcessEnvOverridesDotenv(t *testing.T) {
 
 	// 进程环境变量覆盖同名配置，其余项仍来自 .env。
 	want := defaultConfig()
-	want.HTTPAddr = ":19090"
+	want.HTTPAddr = "127.0.0.1:19090"
 	want.ReadHeaderTimeout = 9 * time.Second
 	want.ShutdownTimeout = 7 * time.Second
 	if got != want {
@@ -308,7 +416,7 @@ func TestEmptyValueFallsBackToDefault(t *testing.T) {
 	dir := useTempWorkdir(t)
 	clearConfigEnv(t)
 
-	writeDotenv(t, dir, "HTTP_ADDR=:18080\n")
+	writeDotenv(t, dir, "HTTP_ADDR=127.0.0.1:18081\n")
 
 	t.Setenv(envHTTPAddr, "")
 	t.Setenv(envHTTPReadHeaderTimeout, "   ")
@@ -354,7 +462,7 @@ func TestLoadUnreadableDotenvReturnsError(t *testing.T) {
 	dir := useTempWorkdir(t)
 	clearConfigEnv(t)
 
-	writeDotenv(t, dir, "HTTP_ADDR=:18080\n")
+	writeDotenv(t, dir, "HTTP_ADDR=127.0.0.1:18080\n")
 
 	path := filepath.Join(dir, dotenvFile)
 	if err := os.Chmod(path, 0o000); err != nil {
@@ -576,7 +684,7 @@ func TestLoadReadsLLMFromDotenv(t *testing.T) {
 		t.Fatalf("LLM = %+v, want %+v", got.LLM, want)
 	}
 	// 没有提供的 HTTP 配置仍使用默认值。
-	if got.HTTPAddr != ":8080" {
+	if got.HTTPAddr != "127.0.0.1:18080" {
 		t.Fatalf("HTTPAddr = %q, want the default", got.HTTPAddr)
 	}
 }

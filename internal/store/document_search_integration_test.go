@@ -177,6 +177,7 @@ func documentSearchSnapshot(t *testing.T, st *Store) []string {
 	for _, table := range []string{
 		"conversations", "messages", "agent_runs", "tool_calls", "schema_migrations",
 		"documents", "document_versions", "chunks",
+		"users", "tenants", "memberships",
 	} {
 		var rows string
 		err := st.pool.QueryRow(ctx, `select coalesce(jsonb_agg(row order by row::text collate "C"),'[]'::jsonb)::text

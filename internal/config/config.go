@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -51,7 +52,7 @@ const (
 // 客户端会在其后拼接 /chat/completions。LLM_API_KEY 没有默认值：
 // 空表示「未配置模型」，服务仍可启动。
 const (
-	defaultHTTPAddr          = ":8080"
+	defaultHTTPAddr          = "127.0.0.1:18080"
 	defaultReadHeaderTimeout = 5 * time.Second
 	defaultShutdownTimeout   = 10 * time.Second
 
@@ -82,7 +83,7 @@ const dotenvFile = ".env"
 
 // Config 是服务启动所需的全部配置。
 type Config struct {
-	// HTTPAddr 是 http.Server 的监听地址，例如 ":8080"。
+	// HTTPAddr 是数字回环 IP 与端口，例如 "127.0.0.1:18080" 或 "[::1]:18080"。
 	HTTPAddr string
 	// ReadHeaderTimeout 是读取请求头的超时时间，必须大于 0。
 	ReadHeaderTimeout time.Duration
@@ -109,6 +110,11 @@ type Config struct {
 // 调用方需要在拿到错误时放弃启动。
 func Load() (Config, error) {
 	dotenvValues, err := readDotenv(dotenvFile)
+	if err != nil {
+		return Config{}, err
+	}
+
+	httpAddr, err := httpAddrValue(dotenvValues)
 	if err != nil {
 		return Config{}, err
 	}
@@ -162,7 +168,7 @@ func Load() (Config, error) {
 	}
 
 	return Config{
-		HTTPAddr:              stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr),
+		HTTPAddr:              httpAddr,
 		ReadHeaderTimeout:     readHeaderTimeout,
 		ShutdownTimeout:       shutdownTimeout,
 		AgentRequestTimeout:   agentRequestTimeout,
@@ -238,6 +244,20 @@ func stringValue(key string, dotenvValues map[string]string, fallback string) st
 		return fallback
 	}
 	return raw
+}
+
+// httpAddrValue 在任何外部连接前限制服务只能监听本机回环地址。
+func httpAddrValue(dotenvValues map[string]string) (string, error) {
+	raw := stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr)
+
+	// 直接解析数字 IP 与端口，不执行 DNS 或服务名解析，避免主机名解析结果
+	// 改变监听范围。回环地址不需要 zone；端口 0 保留系统分配临时端口的语义。
+	addr, err := netip.ParseAddrPort(raw)
+	if err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" {
+		// 标准库解析错误会包含原配置值，只返回字段与约束，不回显误填的敏感内容。
+		return "", fmt.Errorf("config: %s must be a loopback IP address and numeric port (0-65535), without a zone", envHTTPAddr)
+	}
+	return raw, nil
 }
 
 // int32Value 解析 int32 配置项，未设置或为空时返回默认值。

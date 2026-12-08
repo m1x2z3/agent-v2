@@ -77,8 +77,10 @@ func TestIntegrationRunDocumentMigrationUpgradeAndRollback(t *testing.T) {
 	if !reflect.DeepEqual(before, snapshot()) {
 		t.Fatal("failed migration changed historical data")
 	}
+	// 固定验证 v2 -> v3；后续身份迁移不应改变本用例的版本数和验证范围。
+	history["0003_document_answer.sql"] = string(script)
 	for i := 0; i < 2; i++ {
-		if err := st.Migrate(ctx); err != nil {
+		if err := migrate(ctx, st.pool, st.timeout, mapFSOf(history)); err != nil {
 			t.Fatal(err)
 		}
 		if countMigrations(t, st) != 3 || !reflect.DeepEqual(before, snapshot()) {

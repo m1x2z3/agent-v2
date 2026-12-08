@@ -1,6 +1,7 @@
 // Command server 启动 agent-v2 的 HTTP 服务。
 //
-// 启动顺序：配置 -> PostgreSQL 连接与迁移 -> Agent/检索器（可选）-> HTTP 监听。
+// 启动顺序：配置及 JWT 校验 -> PostgreSQL 连接与迁移 -> 认证 HTTP 入口 -> HTTP 监听。
+// 隔离尚未完成，当前不构造 Agent/检索器，只开放健康检查、登录和当前身份。
 // 数据库是必需依赖：连接或迁移失败时服务在监听端口前退出。
 package main
 
@@ -16,6 +17,7 @@ import (
 	"syscall"
 
 	"agent-v2/internal/agent"
+	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
 	"agent-v2/internal/document"
 	"agent-v2/internal/httpapi"
@@ -34,11 +36,10 @@ func main() {
 	}
 }
 
-// buildAgent 在配置了 API Key 时构造一次 Agent。
+// buildAgent 保留已有 Agent 装配逻辑供组件回归，当前生产启动不调用它。
 //
 // 未配置模型时返回 nil（不构造模型客户端或检索器、不发起网络请求），
-// 服务仍可启动，/health 返回 200，/agent 与 POST /conversations/{id}/runs
-// 返回 503 MODEL_NOT_CONFIGURED。
+// 原业务 Handler 的执行接口返回 MODEL_NOT_CONFIGURED；生产入口始终先拒绝业务请求。
 func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, logger *slog.Logger) (*agent.Agent, error) {
 	if strings.TrimSpace(cfg.LLM.APIKey) == "" {
 		logger.Info("model is not configured",
@@ -68,11 +69,21 @@ func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, logger 
 // run 启动 HTTP 服务并阻塞，直到收到 SIGINT/SIGTERM 或监听失败。
 //
 // 返回 nil 表示按信号正常退出；返回错误表示配置、监听或优雅退出失败。
-// 启动顺序固定为：配置 -> 数据库连接与迁移 -> Agent/检索器（可选）-> HTTP 监听。
+// 启动顺序固定为：配置及 JWT 校验 -> 数据库连接与迁移 -> 认证入口 -> HTTP 监听。
 func run(logger *slog.Logger) error {
 	// 配置：进程环境变量 > 项目根目录 .env > 代码默认值。
 	// 这一层只解析与校验，不建立任何连接；失败直接放弃启动。
 	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	// 认证服务器必须显式加载签名配置；缺失或非法时在连库/迁移前拒绝，
+	// 不能退回仅健康检查模式，更不能提供默认密钥或关闭认证开关。
+	jwtConfig, err := config.LoadJWT()
+	if err != nil {
+		return err
+	}
+	tokens, err := auth.NewTokenManager(jwtConfig)
 	if err != nil {
 		return err
 	}
@@ -92,39 +103,35 @@ func run(logger *slog.Logger) error {
 	// 连接池必须在 HTTP 优雅退出之后释放：先让在途请求结束，再 Close。
 	defer storeDB.Close()
 
-	// 迁移：依次创建核心表与文档表，文档迁移要求事先安装 public.vector 0.8.7；
+	// 迁移：依次创建核心表、文档表与身份表，文档迁移要求事先安装 public.vector 0.8.7；
 	// 重复启动按版本号与 checksum 跳过。失败同样在监听前返回。
 	if err := storeDB.Migrate(ctx); err != nil {
 		return err
 	}
 	logger.Info("database migrated")
 
-	// 检索器复用已准备好的 Store；构造失败时 defer 仍释放连接池，不进入监听。
-	// 无 Key 时不构造 Agent/Searcher，但健康检查和持久化查询仍可使用。
-	agentRunner, err := buildAgent(ctx, cfg, storeDB, logger)
+	// 只向登录服务注入身份读取能力；共享保护组件，不为每次请求重置额度。
+	// HTTP 不持有业务 Store 或 Agent，尚未隔离的业务仍由门禁直接拒绝。
+	login, err := auth.NewLoginService(storeDB, tokens, auth.NewLoginGuard())
 	if err != nil {
 		return err
 	}
-
-	// HTTP 处理链：NewHandler 校验 AGENT_REQUEST_TIMEOUT 必须大于 0；
-	// 该值同时约束请求体读取与 Agent 执行的总预算。
-	handler, err := httpapi.NewHandler(agentRunner, storeDB, logger, httpapi.HandlerConfig{
-		AgentRequestTimeout: cfg.AgentRequestTimeout,
-		PersistenceTimeout:  cfg.Database.Timeout,
-		RunModel:            cfg.LLM.Model,
-	})
+	identity, err := auth.NewIdentityService(storeDB, tokens)
+	if err != nil {
+		return err
+	}
+	handler, err := httpapi.NewAuthenticationHandler(login, identity, logger)
 	if err != nil {
 		return err
 	}
 
 	server := &http.Server{
-		// 监听地址（HTTP_ADDR），默认 :8080。
+		// 监听地址（HTTP_ADDR），默认 127.0.0.1:18080；配置加载时已限制为数字回环地址。
 		Addr: cfg.HTTPAddr,
-		// 复用上面的根 Handler：/health 与 POST /agent。
+		// 当前开放 /health、/auth/login 和 /auth/me；已注册业务路径仍统一返回 503。
 		Handler: handler,
 		// 只等待请求头读完（HTTP_READ_HEADER_TIMEOUT，默认 5s），
-		// 防止慢速连接长期占住 goroutine；请求体读取由 /agent 的
-		// 连接读 deadline 单独约束（见 httpapi/agent.go）。
+		// 登录 body 另受固定 5 秒整请求预算保护；不读取 body 的路径按需关闭连接。
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		// 让 net/http 的内部错误（例如 handler panic）也走结构化日志，
 		// 否则会以标准库文本行写到 stderr，和其余日志格式不一致。

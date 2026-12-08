@@ -102,7 +102,10 @@ func (db *cliDatabase) snapshot(t *testing.T) []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var result []string
-	for _, table := range []string{"schema_migrations", "documents", "document_versions", "chunks", "conversations", "agent_runs", "messages", "tool_calls"} {
+	for _, table := range []string{
+		"schema_migrations", "documents", "document_versions", "chunks",
+		"conversations", "agent_runs", "messages", "tool_calls", "users", "tenants", "memberships",
+	} {
 		var value string
 		if err := db.probe.QueryRow(ctx, "select coalesce(jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text),'[]'::jsonb)::text from "+
 			pgx.Identifier{table}.Sanitize()+" t").Scan(&value); err != nil {

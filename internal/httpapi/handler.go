@@ -1,7 +1,7 @@
-// Package httpapi 提供本服务的 HTTP 入口。
+// Package httpapi 提供本服务的 HTTP 入口与已有业务处理组件。
 //
-// GET /health 表示进程可以响应；POST /agent 执行临时请求；
-// conversations 与 runs 路由负责持久化写入及只读查询。
+// 当前生产使用 NewAuthenticationHandler，开放健康检查、登录和当前身份；原 Handler 保留业务组件回归，
+// 不能直接装配到生产以绕过尚未完成的身份与隔离检查。
 package httpapi
 
 import (
@@ -28,11 +28,30 @@ const (
 // 路由路径，精确匹配："/agent/" 与 "/agent/x" 都属于未注册路径。
 const (
 	healthPath        = "/health"
+	loginPath         = "/auth/login"
+	identityPath      = "/auth/me"
 	agentPath         = "/agent"
 	conversationsPath = "/conversations"
+	runsPath          = "/runs"
 
 	// messagesSuffix 是追加消息路径的固定后缀。
 	messagesSuffix = "/messages"
+)
+
+// routeKind 只描述已经存在的路径，让业务分发与生产门禁共用同一份识别规则。
+type routeKind uint8
+
+const (
+	routeUnknown routeKind = iota
+	routeHealth
+	routeLogin
+	routeIdentity
+	routeAgent
+	routeConversations
+	routeConversation
+	routeMessages
+	routeRuns
+	routeRun
 )
 
 // 会话子资源名。只允许这两个固定值，避免把任意路径当成资源。
@@ -88,12 +107,16 @@ type HandlerConfig struct {
 	RunModel string
 }
 
-// Handler 是服务的根 Handler。
+// Handler 持有 HTTP 处理所需依赖；生产门禁不注入 Agent 或业务 Store。
 type Handler struct {
 	// agent 为 nil 表示模型未配置：影响执行请求，不影响健康检查和查询。
 	agent *agent.Agent
 	// store 是会话/消息/Run 的持久化入口，构造时保证非 nil。
 	store persistenceStore
+	// login 仅供认证入口使用；原业务组件和独立门禁组件不装配它。
+	login loginService
+	// identity 完成验签和当前身份检查，不提供业务资源授权或缓存权限。
+	identity identityService
 	// logger 用于每个请求的结束日志，构造时保证非 nil。
 	logger *slog.Logger
 	// config 是请求超时与 Run 模型等运行参数。
@@ -106,7 +129,7 @@ type Handler struct {
 	newMessageID      func() (string, error)
 }
 
-// NewHandler 返回服务的根 Handler。
+// NewHandler 构造已有业务处理组件；当前生产入口必须使用 NewAuthenticationHandler。
 //
 // agentRunner 为 nil 表示未配置模型；logger 为 nil 时退回 slog.Default()，
 // 避免调用方忘记传入时 panic；requestTimeout 必须大于 0，否则返回错误，
@@ -146,46 +169,67 @@ func NewHandler(
 	}, nil
 }
 
-// ServeHTTP 按精确路径分发请求。
+// ServeHTTP 按精确路径分发已有业务请求，仅用于保留组件行为及其回归验证。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	switch {
-	case r.URL.Path == healthPath:
+	route, id := routeForPath(r.URL.Path)
+	switch route {
+	case routeHealth:
 		h.serveHealth(w, r)
-	case r.URL.Path == agentPath:
+	case routeAgent:
 		h.serveAgent(w, r)
-	case r.URL.Path == conversationsPath:
+	case routeConversations:
 		h.serveCreateConversation(w, r)
+	case routeMessages:
+		if r.Method == http.MethodPost {
+			h.serveCreateMessage(w, r, id)
+		} else {
+			h.serveQueryMessages(w, r, id)
+		}
+	case routeRuns:
+		if r.Method == http.MethodPost {
+			h.serveCreateRun(w, r, id)
+		} else {
+			h.serveQueryRuns(w, r, id)
+		}
+	case routeConversation:
+		h.serveQueryConversation(w, r, id)
+	case routeRun:
+		h.serveQueryRun(w, r, id)
 	default:
-		if conversationID, resource, ok := conversationSubresourcePath(r.URL.Path); ok {
-			switch resource {
-			case conversationMessagesResource:
-				if r.Method == http.MethodPost {
-					h.serveCreateMessage(w, r, conversationID)
-				} else {
-					h.serveQueryMessages(w, r, conversationID)
-				}
-			case conversationRunsResource:
-				if r.Method == http.MethodPost {
-					h.serveCreateRun(w, r, conversationID)
-				} else {
-					h.serveQueryRuns(w, r, conversationID)
-				}
-			}
-			return
-		}
-		if id, ok := queryDetailPath(r.URL.Path, conversationsPath); ok {
-			h.serveQueryConversation(w, r, id)
-			return
-		}
-		if id, ok := queryDetailPath(r.URL.Path, "/runs"); ok {
-			h.serveQueryRun(w, r, id)
-			return
-		}
 		closeUnreadBody(w, r)
-		writeJSON(w, http.StatusNotFound, errorResponse{
-			Error: errorDetail{Code: codeNotFound, Message: "route not found"},
-		})
+		writeError(w, http.StatusNotFound, "", "", codeNotFound, "route not found")
 	}
+}
+
+// routeForPath 不清洗或重定向路径，保留既有精确匹配及非法 ID 的 404 行为。
+func routeForPath(path string) (routeKind, string) {
+	switch path {
+	case healthPath:
+		return routeHealth, ""
+	case loginPath:
+		return routeLogin, ""
+	case identityPath:
+		return routeIdentity, ""
+	case agentPath:
+		return routeAgent, ""
+	case conversationsPath:
+		return routeConversations, ""
+	}
+	if id, resource, ok := conversationSubresourcePath(path); ok {
+		switch resource {
+		case conversationMessagesResource:
+			return routeMessages, id
+		case conversationRunsResource:
+			return routeRuns, id
+		}
+	}
+	if id, ok := queryDetailPath(path, conversationsPath); ok {
+		return routeConversation, id
+	}
+	if id, ok := queryDetailPath(path, runsPath); ok {
+		return routeRun, id
+	}
+	return routeUnknown, ""
 }
 
 // serveHealth 只表示 HTTP 进程可以响应，不检查模型或其它外部依赖。

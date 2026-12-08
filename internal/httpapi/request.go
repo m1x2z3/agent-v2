@@ -35,7 +35,7 @@ type requestOptions struct {
 
 // requestScope 持有一次请求的 recorder、日志状态、request ID 与请求 Context。
 //
-// 由 beginJSONRequest 或 beginQueryRequest 创建，调用方必须 defer scope.finish()：
+// 由 JSON 请求、查询请求或生产门禁创建，调用方必须 defer scope.finish()：
 // 无论成功、失败还是提前返回，都只写一条结束日志。
 type requestScope struct {
 	handler   *Handler

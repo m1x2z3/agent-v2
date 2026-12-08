@@ -238,8 +238,8 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(embedded) error = %v, want nil", err)
 	}
-	if len(migrations) != 3 {
-		t.Fatalf("embedded migrations = %d, want 3", len(migrations))
+	if len(migrations) != 4 {
+		t.Fatalf("embedded migrations = %d, want 4", len(migrations))
 	}
 	if migrations[0].name != "0001_core.sql" {
 		t.Fatalf("first migration = %s, want 0001_core.sql", migrations[0].name)
@@ -253,9 +253,17 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	if migrations[2].version != 3 || migrations[2].name != "0003_document_answer.sql" {
 		t.Fatal("third migration must be 0003_document_answer.sql")
 	}
+	if migrations[3].version != 4 || migrations[3].name != "0004_identity.sql" {
+		t.Fatal("fourth migration must be 0004_identity.sql")
+	}
 	for _, table := range []string{"documents", "document_versions", "chunks"} {
 		if !strings.Contains(migrations[1].sql, "create table "+table+" (") {
 			t.Fatalf("0002_documents.sql does not create %s", table)
+		}
+	}
+	for _, table := range []string{"users", "tenants", "memberships"} {
+		if !strings.Contains(migrations[3].sql, "create table "+table+" (") {
+			t.Fatalf("0004_identity.sql does not create %s", table)
 		}
 	}
 }

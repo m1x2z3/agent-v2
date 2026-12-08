@@ -25,6 +25,7 @@ import (
 
 // 只在显式开启后读取真实配置。Fake 入口不能经过此函数或继承真实凭据。
 func TestRealDocumentAnswerQuality(t *testing.T) {
+	skipBusinessHTTPAcceptance(t)
 	if os.Getenv("DOCUMENT_QUALITY_REAL_TEST") != "1" {
 		t.Skip("DOCUMENT_QUALITY_REAL_TEST is not enabled; real quality collection not run")
 	}

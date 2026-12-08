@@ -22,6 +22,7 @@ import (
 
 // 真实服务与 PostgreSQL、Fake 对话与向量：验证采集，不宣称真实模型质量。
 func TestIntegrationDocumentQualityCollection(t *testing.T) {
+	skipBusinessHTTPAcceptance(t)
 	data := qualityDatasetFixture(t) // 冻结题集必须在任何外部 I/O 前校验。
 	dsn := strings.TrimSpace(os.Getenv("DATABASE_TEST_URL"))
 	if dsn == "" {

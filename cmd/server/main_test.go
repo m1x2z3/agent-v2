@@ -32,6 +32,26 @@ func agentBuildConfig(url string) config.Config {
 	}
 }
 
+func TestRunRejectsInvalidHTTPAddrBeforeDatabase(t *testing.T) {
+	for _, addr := range []string{":8080", "0.0.0.0:8080", "[::]:8080", "localhost:8080", "127.0.0.1:65536"} {
+		t.Run(addr, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("HTTP_ADDR", addr)
+			// 故意设置无效 DSN：若地址校验被挪到连库之后，返回的将是数据库错误，
+			// 本断言会失败；用例不需要连接真实数据库或读取项目 .env。
+			t.Setenv("DATABASE_URL", "private-invalid-database")
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			err := run(logger)
+			if err == nil || !strings.Contains(err.Error(), "HTTP_ADDR") {
+				t.Fatalf("expected HTTP address rejection before database setup, got %v", err)
+			}
+			if strings.Contains(err.Error(), addr) || strings.Contains(err.Error(), "private-invalid-database") {
+				t.Fatal("startup error leaked configuration")
+			}
+		})
+	}
+}
+
 func TestBuildAgentDoesNotProbeDependencies(t *testing.T) {
 	var calls atomic.Int32
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

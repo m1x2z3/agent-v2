@@ -19,6 +19,7 @@ import (
 
 // 本用例使用真实服务进程、客户端和隔离 PostgreSQL；两个模型端点均为 HTTP Fake。
 func TestIntegrationAgentDocumentSearch(t *testing.T) {
+	skipBusinessHTTPAcceptance(t)
 	dsn := strings.TrimSpace(os.Getenv("DATABASE_TEST_URL"))
 	if dsn == "" {
 		t.Skip("DATABASE_TEST_URL is not set; Agent document search process/PostgreSQL verification not run")

@@ -4,15 +4,17 @@
 
 ## 当前状态
 
-**第 2、3 周均已获 Owner 确认闭环。第 3 周第 1～5 阶段对应提交为 `7f182b3`、`7dee659`、`9be3ccb`、`a3013eb`、`08f6997`。** 第 5 阶段贯通显式文档问答、引用归属校验、两种拒答与 Run 快照，当时对话模型仍为 Fake。第 6 阶段已完成真实三轮采集，Owner 了解模型辅助初审方式后确认沿用评分，三项主指标达标；收尾、全量验证和总体审查已通过，Owner 已确认并授权提交。记录见[第六阶段方案](z_docs/plan/week3-stage6-rag-quality-baseline.md)，不自动推进第四周。
+**第四周第一阶段第 19、20 步已完成：认证专项测试、完整 Debug 流程、隔离 PostgreSQL/真实进程验收及全量回归通过，业务门禁保持不变。** 本轮没有升级开发库或创建实际 Owner 账号。当前 `cmd/server` 默认只监听 `127.0.0.1:18080`，配置只接受数字回环 IP；启动必须提供合法 JWT 配置，随后连接 PostgreSQL 并执行嵌入迁移，不构造 Agent、对话模型客户端或 Searcher。`GET /health`、`POST /auth/login` 和 `GET /auth/me` 已接线，已注册业务路径统一返回 `503 AUTHORIZATION_NOT_READY`，无论是否配置模型 Key。未知路径返回 404。门禁没有配置绕过方式；认证验收通过不代表业务隔离或第四周整体完成。
 
-第 6 阶段已完成[固定题集与标注规则](cmd/server/testdata/document-quality-v1/README.md)、纯函数计分及确定性 Fake 采集回归：六份脱敏资料、24 个 Chunk、30 道题和 39 条必答事实；固定三轮分母，校验结果与语义评分绑定并输出脱敏摘要。`go test ./cmd/server -run '^TestDocumentQuality' -count=1 -v` 运行题集、计分和本地采集反例，不连接数据库或真实模型。
+既有 Agent、Store、业务 HTTP 组件及其测试保留，本机导入、检索和 smoke CLI 不受本次 HTTP 门禁影响，仍只面向可信本机操作者。旧业务进程验收共七项已显式暂停，设置外部开关也会 Skip；待下一阶段完成隔离后恢复，不能把暂停算作通过。步骤和名单见[第一阶段方案](z_docs/plan/week4-stage1-local-authentication.md)。
 
-显式设置本机 `DATABASE_TEST_URL` 后，运行 `go test ./cmd/server -run '^TestIntegrationDocumentQualityCollection$' -count=1 -timeout=5m`，会使用真实服务进程、随机隔离 PostgreSQL schema、Fake 对话与 Embedding，覆盖三轮采集、失败继续、取消、权限、脱敏和清理。该入口产物仅是 Fake 结果，未配置数据库时明确 Skip。
+**第 2、3 周均已获 Owner 确认闭环。** 第 3 周第 1～5 阶段对应提交为 `7f182b3`、`7dee659`、`9be3ccb`、`a3013eb`、`08f6997`。第 5 阶段贯通显式文档问答、引用归属校验、两种拒答与 Run 快照，当时对话模型仍为 Fake。第 6 阶段已完成真实三轮采集和总体审查；历史结果不等于当前生产入口仍然开放，记录见[第六阶段方案](z_docs/plan/week3-stage6-rag-quality-baseline.md)。
 
-2026-12-08 已另行显式执行真实入口 `TestRealDocumentAnswerQuality`：DeepSeek + 本机 Ollama/PostgreSQL，90 项、180 次对话调用。已确认评分为 Recall@5 100%、引用正确率 93.02%、无答案拒答准确率 100%；完整回答正确率 83.33%，仍有遗漏和错误拒答。[脱敏基线摘要](cmd/server/testdata/document-quality-v1/baseline-summary.json)包含全部 90 项逐题分数，状态为 `passed`；这只表示该冻结题集按约定门槛通过，不代表所有回答都正确，第三周闭环另经 Owner 确认。原始结果与评审理由保存在 Git 忽略的 `.artifacts/document-quality/collection-4181699462/`。语义判断由本会话模型阅读后填写，Owner 确认采用，不是独立人类逐题复评，也不是 Go 或脚本自动判语义。真实入口默认 Skip，启用方法和仅离线复核命令见[阶段实施记录](z_docs/plan/week3-stage6-rag-quality-baseline.md)；重新执行真实入口会再次产生费用。
+第 6 阶段已完成[固定题集与标注规则](cmd/server/testdata/document-quality-v1/README.md)、纯函数计分及确定性 Fake 采集回归：六份脱敏资料、24 个 Chunk、30 道题和 39 条必答事实。`go test ./cmd/server -run '^TestDocumentQuality' -count=1 -v` 仍可运行题集、计分和本地采集反例，不连接数据库或真实模型。`TestIntegrationDocumentQualityCollection` 属于上述七项暂停入口，当前提供 `DATABASE_TEST_URL` 也不会采集。
 
-当前 `cmd/server` 启动时连接 PostgreSQL 并自动执行迁移，随后提供健康检查、同步 `POST /agent`，以及三个写接口：`POST /conversations`（建会话）、`POST /conversations/{id}/messages`（追加用户消息）、`POST /conversations/{id}/runs`（创建 Run、同步执行 Agent 并落库结果，支持幂等重放）。四个 GET 可以读取会话、分页消息、最近 Run 和 Run 详情；重启且没有模型 Key 时仍可查询。`/agent` 仍是无状态临时执行，不写数据库。两个执行入口通过 `mode` 选择原 `auto` 链或新增 `documents` 链；只有 documents 强制一次检索、校验引用并支持固定拒答。尚无流式输出、多轮上下文或运行恢复。
+2026-12-08 在关闭业务入口之前已另行显式执行 `TestRealDocumentAnswerQuality`：DeepSeek + 本机 Ollama/PostgreSQL，90 项、180 次对话调用。已确认评分为 Recall@5 100%、引用正确率 93.02%、无答案拒答准确率 100%；完整回答正确率 83.33%，仍有遗漏和错误拒答。[脱敏基线摘要](cmd/server/testdata/document-quality-v1/baseline-summary.json)包含全部 90 项逐题分数，状态为 `passed`；这只表示冻结题集按约定门槛通过，不代表所有回答都正确。原始结果与评审理由保存在 Git 忽略的 `.artifacts/document-quality/collection-4181699462/`。语义判断由本会话模型阅读后填写，Owner 确认采用，不是独立人类逐题复评，也不是 Go 或脚本自动判语义。该真实入口现在显式暂停；仅离线复核命令见[阶段实施记录](z_docs/plan/week3-stage6-rag-quality-baseline.md)。
+
+下文旧业务成功响应、调用示例与历史验收均保留为组件契约参考，**当前生产服务不会执行这些业务请求**。本阶段按步确认，不自动推进登录或下一阶段隔离。
 
 完整计划见：[`z_docs/plan/agent-v2-mainline-first-17-weeks.md`](z_docs/plan/agent-v2-mainline-first-17-weeks.md)。
 
@@ -44,10 +46,10 @@ GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
 env -u GOROOT "$GO" run ./cmd/server
 ```
 
-默认监听 `:8080`。健康检查：
+默认只监听 `127.0.0.1:18080`。健康检查：
 
 ```bash
-curl -i http://localhost:8080/health
+curl -i http://127.0.0.1:18080/health
 ```
 
 ```text
@@ -65,31 +67,31 @@ Content-Type: application/json
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `HTTP_ADDR` | `:8080` | HTTP 监听地址 |
+| `HTTP_ADDR` | `127.0.0.1:18080` | 仅允许数字回环 IP 与端口，例如 `127.0.0.1:18080` 或 `[::1]:18080`；端口 0～65535，0 表示系统分配临时端口；不接受主机名、通配/非回环 IP 或 zone |
 | `HTTP_READ_HEADER_TIMEOUT` | `5s` | 读取请求头超时，必须大于 0 |
 | `HTTP_SHUTDOWN_TIMEOUT` | `10s` | 收到退出信号后等待在途请求结束的上限，必须大于 0 |
-| `AGENT_REQUEST_TIMEOUT` | `15m` | 单个 `POST /agent` 或创建 Run 的整请求上限，必须大于 0；显式环境配置和已有 `.env` 不被覆盖 |
+| `AGENT_REQUEST_TIMEOUT` | `15m` | 保留业务组件的整请求上限，必须大于 0；当前生产门禁不执行 Agent、不读业务 body |
 
 数据库配置（`cmd/server` 和 `embedding-smoke -check-db` 使用；其余 smoke 模式不连接数据库）：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://agent_v2:agent_v2_local@127.0.0.1:5432/agent_v2?sslmode=disable` | 连接串；连接或迁移失败会导致服务在监听端口前退出。真实 DSN 只放本地 `.env`，不提交 |
-| `DATABASE_TIMEOUT` | `10s` | 单次数据库操作与迁移上限；也用于会话/消息写请求及四个 GET 的请求预算，必须大于 0 |
+| `DATABASE_TIMEOUT` | `10s` | 单次数据库操作与迁移上限，也供保留的业务组件使用；当前门禁不查业务库，必须大于 0 |
 | `DATABASE_MAX_CONNS` | `10` | 连接池最大连接数，必须为正整数 |
 
 连接串不会出现在错误信息或日志里（`String`/`GoString` 只显示是否设置）。
 
-模型配置（`cmd/server`、`cmd/llm-smoke`、`cmd/agent-smoke` 都使用）：
+模型配置（供 smoke 与保留的业务组件使用；`cmd/server` 当前只加载配置，不构造模型客户端）：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口根路径，客户端在其后拼接 `/chat/completions`；明文 `http://` 只允许回环地址（`localhost`/`127.0.0.1`/`::1`）；路径中不允许出现查询或片段（含 `%3F`/`%23` 编码形式） |
-| `LLM_API_KEY` | 空 | **空表示未配置模型**：服务仍可启动，健康检查和四个 GET 可用；`POST /agent` 和创建/重放 Run 返回 503，不落库；真实 Key 只放本地 `.env` |
+| `LLM_API_KEY` | 空 | 空表示未配置模型；当前生产业务门禁与 Key 无关，配置 Key 也不能恢复业务接口；真实 Key 只放本地 `.env` |
 | `LLM_MODEL` | `deepseek-chat` | 模型名 |
 | `LLM_TIMEOUT` | `30s` | 单次调用超时，必须大于 0 |
 
-`.env` 为可选文件：不存在时正常启动；存在但无法解析时启动失败。`.env` 已被 `.gitignore` 忽略，不要提交。需要本地覆盖时复制模板：
+`.env` 为可选文件：不存在时从进程环境和默认值加载，但服务器仍要求提供合法 `AUTH_JWT_SECRET`；文件存在但无法解析时启动失败。`.env` 已被 `.gitignore` 忽略，不要提交。需要本地覆盖时复制模板（模板密钥为空，不能直接启动认证服务器）：
 
 ```bash
 cp .env.example .env
@@ -98,20 +100,72 @@ cp .env.example .env
 自定义端口启动：
 
 ```bash
-HTTP_ADDR=:18080 $GO run ./cmd/server
+HTTP_ADDR=127.0.0.1:18081 env -u GOROOT "$GO" run ./cmd/server
 ```
 
+已有 `.env` 中的 `HTTP_ADDR=:8080` 等旧通配地址现在会在连接数据库之前报错；请改为数字回环地址，或用上面的进程环境变量覆盖。程序不会自动改写已有 `.env`，也不会将非法地址悄悄替换为默认值。该校验属于共用的配置加载流程，读取同一配置的本机 CLI 也需要有效的 `HTTP_ADDR`。
+
 Duration 解析失败或不大于 0 时，进程输出错误并以非零状态退出；错误只指出环境变量名，不回显配置值。
+
+### JWT 配置
+
+`config.LoadJWT()` 返回 `auth.JWTConfig`，由 `cmd/server` 在连接数据库前强制调用；缺失或无效时拒绝启动，不降级为无认证模式。它不由通用 `config.Load()` 自动调用，文档/维护 CLI 仍不要求 JWT 配置。专项启动测试待最后一步补齐。
+
+| 环境变量 | 默认值 | 约束 |
+| --- | --- | --- |
+| `AUTH_JWT_SECRET` | 无 | 标准带填充 Base64，解码后恰为 32 字节；不接受缺失、空值、非规范编码 |
+| `AUTH_JWT_ISSUER` | `agent-v2` | 非空有效 UTF-8，不含控制字符 |
+| `AUTH_JWT_AUDIENCE` | `agent-v2-api` | 非空有效 UTF-8，不含控制字符 |
+
+沿用进程环境优先于 `.env`、修剪首尾空白的规则；进程空值不回退 `.env`。Issuer/Audience 空值取默认值，Secret 空值报错，不提供默认密钥或关闭认证的开关。配置整体的普通/Go 格式化及 JSON 不输出原值，但禁止直接记录 `Secret` 字段。
+
+准备实际认证环境时，可手动运行 `openssl rand -base64 32` 生成密钥，仅保存到受保护的进程环境或被 Git 忽略的本地 `.env`；不要粘贴到聊天、提交或日志。该命令会显示密钥，请在可信终端执行。本步没有代为生成密钥；格式检查不能证明随机熵，不能使用示例常量代替安全随机生成。
+
+`internal/auth/token.go` 已提供 `NewTokenManager`、`Sign` 和 `Verify`：固定 HS256，签发有效期 1 小时，凭证上限 4 KiB，无额外时钟宽限。签发由登录 HTTP 使用，验签及数据库身份检查已接入 `/auth/me`。第 20 步已验证字段、编码、签名、时间边界及并发；第 19 步已验证同密钥重启与换密钥拒绝。
+
+`internal/auth/login_guard.go` 已接入登录 HTTP：滚动 60 秒全局最多 60 次、每个规范化账号最多 5 次，最多同时放行 2 个验证流程，不排队。`Acquire` 成功后调用方立即 `defer release()`，同步完成密码计算后才归还名额；取消不会自动提前释放。限流响应提供重试秒数，重启清空额度。可控时钟、并发释放、取消和 race 测试已通过；这不是容量压测或分布式限流。
+
+`internal/auth/login.go` 已通过 HTTP 串联输入校验、共享登录保护、Store 账号读取、真实密码验证、团队选择和 Token 签发。账号不存在时执行占位哈希；账号不存在、禁用或密码错误统一拒绝。密码通过后才读取本人团队，单团队自动选择，多团队未选择时返回选项且不签发，选择未加入的团队则拒绝。不能把登录时快照当成持续有效的权限；新增逻辑尚未完成专项验收。
+
+`internal/auth/identity.go` 的 `IdentityService.Authenticate` 先验签，再用签名中的用户/团队 ID 查询当前身份。账号不存在或禁用时拒绝认证，成员关系缺失时拒绝团队访问；成功返回数据库当前用户名、团队及角色，不缓存、不刷新 Token。恢复账号或成员关系后，未过期旧凭证可按当前状态恢复使用。该服务已接入 `/auth/me`，仅返回本次查询快照，不中断在途业务；生命周期单测、race 和真实进程验收已通过。
+
+### 登录接口
+
+`POST /auth/login`，`Content-Type: application/json`，请求体为 `{"username":"账号","password":"密码","tenant_id":"可选团队ID"}`。只接受这三个精确字段；拒绝重复、未知字段、null 和非字符串，用户名与密码必填。未提供或空 `tenant_id` 表示未选择。整请求预算 5 秒，请求体上限 16 KiB。
+
+- 200：返回 `request_id/access_token/token_type/expires_in/user/tenant/role`；`user` 包含 `id/username`，`tenant` 包含 `id/name`，`token_type=Bearer`，`expires_in=3600`。
+- 409 `TENANT_SELECTION_REQUIRED`：统一错误信封顶层增加 `tenants: [{id,name}]`，不返回 Token；携带原账号密码和选定团队重新登录。
+- 400 输入非法，401 `INVALID_CREDENTIALS`，403 `TENANT_ACCESS_DENIED`，429 `LOGIN_RATE_LIMITED` 附 `Retry-After`，内部故障 500，超时 504；方法/媒体类型/体积错误分别 405/415/413。
+- 全部登录响应设置 `Cache-Control: no-store`，不记录凭据、请求体或团队选项。Token 是敏感数据，不要粘贴到聊天或日志。当前没有可用的业务授权接口，登录成功也不能绕过业务门禁。
+
+实际使用前需在受保护本机环境配置密钥，并用维护命令创建账号及成员关系；本轮没有代为创建。上述为已接线行为，专项单测及真实数据库/进程验收尚未完成。
+
+### 当前身份接口
+
+`GET /auth/me`，只接受一个 `Authorization: Bearer <Token>` 请求头，不读取 Cookie 或查询参数中的凭证，不接受请求体。Bearer scheme 大小写不敏感，凭证前后不允许额外空白；重复认证头或合并多个凭证会被拒绝。
+
+200 返回 `request_id/user{id,username}/tenant{id,name}/role`，没有 Token、密码或哈希。身份由认证服务确认后放入私有 Context 再构造响应，普通参数或身份请求头不能切换用户/团队。无效凭证、账号不存在或禁用返回 401 `UNAUTHENTICATED`，附 `WWW-Authenticate: Bearer`；成员缺失返回 403 `TENANT_ACCESS_DENIED`，内部错误 500，超时 504。预算固定 5 秒，所有响应 no-store。
+
+完整 Debug 入口为 `internal/httpapi/authentication_flow_test.go` 的 `TestAuthenticationDebugFlow`，可直接在 IDE Debug，或运行：
+
+```bash
+env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go \
+  test ./internal/httpapi -run '^TestAuthenticationDebugFlow$' -count=1 -v
+```
+
+此用例使用真实 HTTP 处理器、Argon2id 和 JWT，只有身份 Store 是 Fake；不需要 PostgreSQL 或模型。精确到期边界见 `internal/auth/identity_test.go` 的 `TestIdentityLifecycleWithControlledClock`。真实数据库/进程验收另见下文，不能用 Debug 用例代替。
 
 ## 数据库与迁移
 
 迁移文件在 `internal/store/migrations/`，通过 `//go:embed` 打进二进制，运行时不依赖工作目录。`cmd/server` 启动顺序：
 
 ```text
-config.Load -> signal.NotifyContext
+config.Load -> config.LoadJWT -> auth.NewTokenManager -> signal.NotifyContext
   -> store.Open（Ping）
   -> store.Migrate（首次建表，重复启动幂等）
-  -> buildAgent（有 Key 时构造 Searcher 与 Agent，无 Key 时跳过）
+  -> auth.NewLoginService（共享 LoginGuard，读取身份 Store）
+  -> auth.NewIdentityService（复用同一 Store/TokenManager，每次重新检查身份）
+  -> httpapi.NewAuthenticationHandler（不注入业务 Store，不构造 Agent 或模型客户端）
   -> ListenAndServe
 ```
 
@@ -130,6 +184,62 @@ config.Load -> signal.NotifyContext
 | `0001_core.sql` | 会话、消息、Run、工具调用四张核心表；原文件保持不变。 |
 | `0002_documents.sql` | 首次创建 `documents`、`document_versions`、`chunks` 三张文档表，要求预先安装 `public.vector 0.8.7`。 |
 | `0003_document_answer.sql` | 仅给 `agent_runs` 增加 `mode`、`document_answer` 和模式/状态约束；历史 Run 为 `auto`、引用快照为 SQL NULL。 |
+| `0004_identity.sql` | 创建 `users`、`tenants`、`memberships` 三张身份表；不创建账号或团队，不向旧业务表追加外键。 |
+
+身份表的基本关系为：用户可加入多个团队，角色属于成员关系；每个团队记录创建者用户 ID。`users` 保存唯一的小写 ASCII 用户名、密码哈希文本和禁用状态；身份读取、初始化、维护、密码模块及账号命令已通过对应单测与隔离数据库验收，未创建实际账号。数据库只检查哈希非空，密码格式及参数验证由认证模块承担。
+
+`internal/auth/password.go` 提供用户名规范化、密码输入校验、Argon2id 哈希生成/验证及不存在账号时的占位校验。用户名修剪首尾空白后限定 3～64 个可见 ASCII 字符并转小写；密码保留原文，限定有效 UTF-8、15～128 个码点且不超过 512 字节。哈希固定为 19 MiB、2 次迭代、并行度 1、随机盐 16 字节及输出 32 字节；验证只接受固定版本、参数和规范编码。密码不匹配与损坏哈希分别返回不同结果，错误不包含凭据。登录已使用同参数占位计算，不授予不存在账号访问权限；计算同步执行并受共享 LoginGuard 保护。
+
+身份读取集中在 `internal/store/identity_queries.go`，不写库、不做认证或授权：
+
+- `GetUserByUsername` 精确匹配已规范化用户名，返回凭据与禁用状态；账号不存在返回 `ErrUserNotFound`。凭据整体格式化和 JSON 脱敏，但仍禁止直接记录密码哈希字段。
+- `ListUserMemberships` 返回按团队 ID 排序的成员列表；账号存在但无团队返回非 nil 空切片，账号不存在返回 `ErrUserNotFound`。
+- `GetUserIdentity` 用一条 SQL 读取账号状态与指定团队成员关系，不读取密码哈希；非成员时 `Membership=nil`，仍保留禁用状态，交由后续认证层判断。
+- 三个读取遵守数据库超时和取消约定；非法角色或不完整成员数据明确失败，不返回部分结果，不缓存角色。
+
+成员主键 `(user_id, tenant_id)` 支撑用户的团队列表和指定身份查询，用户名唯一约束支持登录账号定位；不额外创建后续业务索引或 Token 表。外键不级联删除；账号禁用、成员角色变化或成员移除不会自动改写团队创建者。创建者不变由后续 Store 的写入契约保证，不用触发器阻止持有数据库权限者直接 SQL 修改。
+
+`Store.BootstrapOwner` 接收已生成哈希，在事务内创建 Owner、固定 `local` 团队及 Admin 成员关系；通过团队表锁串行初始化，已有 `local` 明确拒绝，不覆盖初始 Owner。提交结果未知单独报错，不自动重试。真实数据库已验证并发初始化只有一个成功、约束失败完整回滚；提交响应丢失分类使用事务 Fake，不代表实际断网实验。启动服务不会自动调用它。
+
+身份维护 Store 已提供并验证 `CreateUser`、`CreateTenant`、`SetMembership`、`RemoveMembership`、`SetUserDisabled`。每次写入均在事务内检查初始化标记，只锁必要的父记录，不使用初始化的整表排他锁。创建团队不自动赋权，成员设置与移除单独进行；重复设置相同角色或禁用状态保留原 `updated_at`。不存在的用户、团队、成员关系分别报错，维护不会改变初始 Owner、密码或旧业务记录。上述操作均已接入可信本机维护命令，未接入 HTTP，不能当作普通团队 Admin 授权接口使用。
+
+### 本机账号命令
+
+`cmd/auth-admin` 当前支持初始化、创建账号、创建团队、设置/移除成员及账号启停，尚待专项测试及真实数据库验收。仅供有数据库访问权限的可信本机操作者使用；不会自动迁移，必须先通过现有迁移入口准备目标库。复用 `.env`/环境中的数据库配置及共用配置校验，不需要模型 Key，也不连接模型。
+
+先运行帮助（不读取密码、不联网）：
+
+```bash
+env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/auth-admin -help
+```
+
+手动初始化示例（zsh；**会写入所配置数据库**，本步骤尚未代为执行）：
+
+```zsh
+read -rs 'AUTH_ADMIN_PASSWORD?输入至少 15 个字符的密码：'
+printf '\n'
+export AUTH_ADMIN_PASSWORD
+env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/auth-admin \
+  bootstrap -username owner -tenant-name '本地团队'
+unset AUTH_ADMIN_PASSWORD
+```
+
+创建其他账号时重新输入并 export 新密码，把子命令改为 `create-user -username new-user`，执行后同样 unset。密码仅取进程环境，不从 `.env` 读取，不接受密码/哈希命令参数；环境变量仍须由可信本机操作者保护。用户名会规范化，密码不修剪。
+
+成功输出 `{"status":"created","user_id":"生成的ID"}`，不回显用户名、团队名称、密码或哈希。`bootstrap` 同时创建 `local` 团队及 Admin 关系，重复初始化拒绝；`create-user` 要求先初始化，只建账号，不分配成员。命令退出码为 0（成功/帮助）或 1（失败）；提交结果未知或提交后输出失败时，先核对数据库状态，不直接重试。stdout/stderr 沿用同步输出，阻塞输出的强制超时尚未实现。
+
+其他维护命令不读取 `AUTH_ADMIN_PASSWORD`，不计算哈希，参数如下（放在 `go run ./cmd/auth-admin` 后；执行会写库）：
+
+```text
+create-tenant -tenant-id <团队ID> -tenant-name <团队名称> -created-by <已有用户ID>
+set-membership -user-id <用户ID> -tenant-id <团队ID> -role <viewer|developer|maintainer|admin>
+remove-membership -user-id <用户ID> -tenant-id <团队ID>
+set-user-status -user-id <用户ID> -status <enabled|disabled>
+```
+
+ID 精确匹配，不会自动修剪或把用户名当作用户 ID；用户 ID 可取自账号创建输出。创建团队只记录创建者，角色通过 `set-membership` 显式分配。禁用不删除成员，重新启用不改变成员角色；不增加最后一个 Admin 保护。创建团队成功输出 `{"status":"created"}`，设置角色/状态输出 `{"status":"updated"}`（包括相同值的无变化成功），移除输出 `{"status":"removed"}`；不回显目标 ID、名称或角色。缺失用户、团队、成员及重复团队分别报错。
+
+第 4 步仅在随机隔离测试 schema 中验证，未启动开发服务或升级开发库。以后手动启动 `cmd/server` 或运行会迁移的 `cmd/docs-import` 时，将自动应用 `0004_identity.sql`；不会自动创建 Owner、`local` 团队或迁移旧数据归属。
 
 文档、版本和 Chunk 通过包含 `tenant_id` 的复合主外键关联；当前版本外键延迟到事务提交时检查。三表包含内容大小、摘要格式、来源区间、序号及 1024 维向量等基本约束，不增加级联删除或向量索引。
 
@@ -139,7 +249,7 @@ Store 已提供 `GetDocumentImportState` 与 `PublishDocumentVersion`：单次�
 
 `document.NewSearcher(st, embeddingConfig, timeout)` 构造内部检索器，`Search(ctx, tenantID, query, limit)` 串联单条问题向量化与 Store 查询。问题必须为有效 UTF-8、无 NUL，原始输入最多 8 KiB，修剪首尾空白后为 1～200 个字符；Limit 为 1～20，非法输入在联网前拒绝。租户按原值匹配，问题不拼接提示词、不拆批或截断。导入器和检索器共用固定模型身份及批次校验；模型故障不会变成成功空结果，不重试、不在推理期间持有数据库事务。
 
-`DOCUMENT_SEARCH_TIMEOUT` 默认 `90s`，覆盖整次问题向量化与数据库查询；`docs-search` 从配置加载后、打开数据库前开始计时，并覆盖结果管道写入。模型和数据库的单次超时仍独立生效，进入数据库阶段不重置总预算。`cmd/server` 在配置对话模型 Key 时构造 Searcher，Agent 选择 `search_project_docs` 后才真正检索，继承整请求剩余预算。无 Key 时不构造 Agent/Searcher；构造不探测 Ollama，但非法检索配置会使有 Key 的服务启动失败。确定性测试使用真实客户端 + HTTP Fake + PostgreSQL/pgvector 隔离 schema；真实 Ollama 检索验收另行显式开启，不能将此前 CLI 验收算作 Agent 联合验收。
+`DOCUMENT_SEARCH_TIMEOUT` 默认 `90s`，覆盖整次问题向量化与数据库查询；`docs-search` 从配置加载后、打开数据库前开始计时，并覆盖结果管道写入。模型和数据库的单次超时仍独立生效，进入数据库阶段不重置总预算。保留的 `buildAgent` 组件在有 Key 时构造 Searcher，Agent 选择 `search_project_docs` 后才真正检索；**当前生产启动不调用 `buildAgent`，无论是否有 Key 都不构造 Agent/Searcher**。客户端配置校验与组件测试保留，共用配置加载的基本校验仍执行。确定性检索测试使用真实客户端 + HTTP Fake + PostgreSQL/pgvector 隔离 schema；真实 Ollama CLI 验收仍需另行显式开启，不能等同于已暂停的 Agent 进程验收。
 
 本地检索已导入的当前文档：
 
@@ -230,6 +340,8 @@ psql agent_v2 -c '\dt'
 
 ### 会话与消息写入
 
+以下为保留的组件契约；当前生产入口对这些路径返回 `503 AUTHORIZATION_NOT_READY`，不写库。
+
 | 接口 | 说明 |
 | --- | --- |
 | `POST /conversations` | 建会话；`title` 可选（≤200 runes），返回 `conv_` ID |
@@ -243,8 +355,10 @@ psql agent_v2 -c '\dt'
 
 ### 创建 Run（同步执行 + 幂等）
 
+以下为保留的组件契约与请求示例；当前调用只返回门禁 503，不创建或重放 Run。
+
 ```bash
-BASE=${BASE:-http://127.0.0.1:8080}
+BASE=${BASE:-http://127.0.0.1:18080}
 CONVERSATION_ID=conv_替换为已创建的会话ID
 curl -i -X POST "$BASE/conversations/$CONVERSATION_ID/runs" \
   -H 'Content-Type: application/json' \
@@ -297,6 +411,8 @@ DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
 
 ### 查询与无 Key 重启
 
+以下为原组件契约和历史演示。当前四个查询均返回门禁 503，无 Key 也不能查询；重启验收 `TestIntegrationQueryAfterRestart` 已显式暂停，下面的成功流程当前不可复现。
+
 | 接口 | 返回内容 |
 | --- | --- |
 | `GET /conversations/{id}` | 会话 ID、标题及创建/更新时间 |
@@ -307,7 +423,7 @@ DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
 四个查询都不需要模型 Key、问题、幂等键或请求体，并设置 `Cache-Control: no-store`。每次响应的 `request_id` 都重新生成；Run 的 `original_request_id` 始终来自原执行。成功详情查询日志可以关联本次 request ID 与原 run ID，不记录业务内容。
 
 ```bash
-BASE=${BASE:-http://127.0.0.1:8080}
+BASE=${BASE:-http://127.0.0.1:18080}
 CONVERSATION_ID=conv_替换为已创建的会话ID
 
 curl -fsS "$BASE/conversations/$CONVERSATION_ID"
@@ -350,7 +466,7 @@ SERVER_PID=$!
 
 第二次启动成功后，重新执行四个 GET：旧结果、原模型名与时间保持不变，只有本次 request ID 改变；创建 Run 和 `/agent` 返回 503，GET 不产生模型调用或业务写入。演示结束后仍用 `kill -TERM "$SERVER_PID"` 和 `wait "$SERVER_PID"` 退出。
 
-可重复的真实进程验收：
+历史真实进程验收命令（当前显式 Skip，不计通过）：
 
 ```bash
 DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
@@ -358,11 +474,13 @@ DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
   -run '^TestIntegrationQueryAfterRestart$'
 ```
 
-该测试构建带 `-race` 的真实服务，使用真实 PostgreSQL、独占随机 schema、无 `.env` 的临时工作目录及确定性 Fake 上游。覆盖重启、分页、幂等重放、429 失败快照、local 租户接线、`/agent` 不落库、GET 零写入/零模型调用、迁移不增加、日志关联和敏感信息保护。running 来自 `Store.StartRun` 夹具，**不代表验证了崩溃恢复**。未设置 `DATABASE_TEST_URL` 时明确 Skip；有设置但无法连接时失败。为保护隔离边界，该进程测试的 URL 只允许回环主机与 `sslmode`、`connect_timeout` 参数。
+该测试恢复后构建带 `-race` 的真实服务，使用真实 PostgreSQL、独占随机 schema、无 `.env` 的临时工作目录及确定性 Fake 上游。原断言覆盖重启、分页、幂等重放、429 失败快照、local 租户接线、`/agent` 不落库、GET 零写入/零模型调用、迁移不增加、日志关联和敏感信息保护。running 来自 `Store.StartRun` 夹具，**不代表验证了崩溃恢复**。当前在连接数据库前无条件 Skip。为保护隔离边界，恢复后的测试 URL 仍只允许回环主机与 `sslmode`、`connect_timeout` 参数。
 
 2026-12-02 实测：本机 PostgreSQL 17.12（Homebrew）下，重启验收连续三次 race 通过，全量普通/race、Store 专项、vet、build、格式与 diff 检查通过，测试 schema 残留为 0。显式移除数据库配置时，集成验收按预期 Skip，不计为通过。此轮未验证真实模型或 Compose PostgreSQL 16；此前的真实模型调用记录不能代替本阶段验收。详细命令与边界见[阶段进度记录](z_docs/plan/week2-stage5-query-api-restart-verification.md)。
 
 ### Agent 文档检索链路回归
+
+本节两个旧业务进程测试当前均显式暂停；命令和覆盖范围保留作恢复参考，不是当前通过记录。
 
 ```bash
 env -u GOROOT DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
@@ -383,6 +501,8 @@ env -u GOROOT DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode
 
 ### Agent 真实 Embedding 验收
 
+此入口当前显式暂停，设置 `AGENT_DOCUMENT_SEARCH_REAL_TEST=1` 也会 Skip；下文描述恢复后的入口行为与历史验收。
+
 ```bash
 env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
   DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
@@ -400,6 +520,8 @@ env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
 
 ### 文档问答模式：引用与拒答
 
+以下为保留的组件能力；当前两种 mode 都先被生产门禁拒绝，不检索、不调用模型。组件调试单测仍可执行，本节两个进程验收均显式暂停。
+
 省略 `mode` 或传 `"auto"` 保持原自动工具决策链和响应形状。传 `"documents"` 才执行：
 
 ```text
@@ -410,7 +532,7 @@ env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
 临时调用不落库，无需幂等键：
 
 ```bash
-curl -i http://127.0.0.1:8080/agent \
+curl -i http://127.0.0.1:18080/agent \
   -H 'Content-Type: application/json' \
   -d '{"question":"文档发布前需要完成什么？","mode":"documents"}'
 ```
@@ -419,7 +541,7 @@ curl -i http://127.0.0.1:8080/agent \
 
 ```bash
 CONVERSATION_ID='替换为实际会话ID'
-curl -i "http://127.0.0.1:8080/conversations/$CONVERSATION_ID/runs" \
+curl -i "http://127.0.0.1:18080/conversations/$CONVERSATION_ID/runs" \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: document-answer-001' \
   -d '{"question":"文档发布前需要完成什么？","mode":"documents"}'
@@ -438,7 +560,7 @@ curl -i "http://127.0.0.1:8080/conversations/$CONVERSATION_ID/runs" \
 
 流程调试入口：`internal/agent/document_flow_test.go` 的 `TestDocumentAnswerFlow`，无需环境变量或外部数据库，模型/工具为 Fake，覆盖正常回答、两种拒答及伪造引用。它不代替 HTTP、真实检索或持久化验收。
 
-新增进程验收及真实 Embedding 验收：
+历史进程验收及真实 Embedding 验收命令（当前均显式 Skip）：
 
 ```bash
 env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
@@ -459,20 +581,25 @@ env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
 
 ## HTTP 接口
 
+当前生产行为如下。已注册业务路径的门禁先于方法、请求体、查询参数、模型和数据库校验，不存在由 Header、mode 或配置放行的方式。
+
 | 请求 | 状态码 | 响应体 |
 | --- | --- | --- |
 | `GET /health` | `200` | `{"status":"ok"}` |
 | 其他方法请求 `/health` | `405`（带 `Allow: GET`） | `{"error":{"code":"METHOD_NOT_ALLOWED","message":"method not allowed"}}` |
-| `POST /agent` | `200` | 见下方成功响应 |
-| 其他方法请求 `/agent` | `405`（带 `Allow: POST`） | `{"error":{"code":"METHOD_NOT_ALLOWED","message":"method not allowed"}}` |
-| 未注册路径（含 `/agent/`、`/health/`） | `404` | `{"error":{"code":"NOT_FOUND","message":"route not found"}}` |
+| 任意方法请求 `/agent`、`/conversations`、`/conversations/{id}`、`/conversations/{id}/messages`、`/conversations/{id}/runs`、`/runs/{id}` | `503` | `{"request_id":"req_...","error":{"code":"AUTHORIZATION_NOT_READY","message":"business authorization is not ready"}}` |
+| 未注册路径（含 `/agent/`、`/health/`、`/auth/login`、`/auth/me`） | `404` | `{"error":{"code":"NOT_FOUND","message":"route not found"}}` |
 
-所有响应都是 `Content-Type: application/json`。错误体只包含稳定的 `code` 和可读的 `message`，不暴露内部堆栈。
+所有响应都是 `Content-Type: application/json`，并设置 `Cache-Control: no-store`。门禁拒绝生成新的 `X-Request-ID`，不生成 Run；随机源失败返回安全的 `500 INTERNAL_ERROR`。每次业务拒绝只记录一条脱敏结束日志，不记录请求路径中的资源 ID、请求头或 body。有未读 body 时关闭连接，避免自动 drain 阻塞拒绝响应；无 body 时可复用连接。
+
+### 旧业务组件契约
+
+下面的成功响应和业务错误仅描述保留的 `NewHandler` 组件，不是当前生产行为。生产入口固定装配 `NewAuthenticationHandler`，不能为了运行示例改接旧 Handler 绕过门禁。
 
 ### POST /conversations 与 POST /conversations/{id}/messages
 
 ```bash
-BASE=${BASE:-http://127.0.0.1:8080}
+BASE=${BASE:-http://127.0.0.1:18080}
 curl -i -X POST "$BASE/conversations" \
   -H 'Content-Type: application/json' \
   --data '{"title":"项目排查"}'
@@ -565,15 +692,17 @@ HTTP/1.1 200 OK
  "request_id":"req_82c04a00-...","run_id":"run_51bbe58d-...","tool_call_count":1}
 ```
 
-未配置 `LLM_API_KEY` 时：`GET /health` 仍返回 200，`POST /agent` 返回 503 `MODEL_NOT_CONFIGURED`，进程不退出。
+上述历史版本未配置 `LLM_API_KEY` 时，`POST /agent` 返回 `503 MODEL_NOT_CONFIGURED`。当前无论是否配置 Key，均返回 `503 AUTHORIZATION_NOT_READY`。
 
 ### HTTP 入口的已知限制
 
 - **handler panic 时日志信息有限**：结束日志写在 `defer` 里，panic 时仍会写出**一条** `status=0`、没有 `code` 的记录，但 panic 原因本身不会进入日志；net/http 负责恢复 panic 并关闭连接。
-- **优雅退出可能被长请求拖长**：`HTTP_SHUTDOWN_TIMEOUT` 默认 `10s`，而在途 `/agent` 请求上限是 `AGENT_REQUEST_TIMEOUT`（默认 15m）。退出时若正好有长请求，`Shutdown` 会超时并以非零状态退出；服务端的短超时与请求级长超时目前没有联动。
-- **无并发上限与认证**：只保证并发正确性，不限制同时进行的请求数；认证、租户与配额属于后续阶段。
+- **原业务长请求退出限制仍未解决**：`HTTP_SHUTDOWN_TIMEOUT` 默认 `10s`，旧业务请求预算默认 15m；业务恢复后仍需注意优雅退出超时。当前门禁不执行这些长请求。
+- **尚无登录、业务隔离及并发上限**：当前通过回环监听与业务关闭限制暴露面，不能将其描述为已实现用户授权；认证与隔离按后续步骤推进。
 
 ### 请求超时
+
+本节描述保留的业务组件预算；当前生产门禁不读取业务 body、不执行模型或业务数据库操作，请求头仍受 `HTTP_READ_HEADER_TIMEOUT` 约束。
 
 `AGENT_REQUEST_TIMEOUT` 是单个 `POST /agent` 或创建 Run 的整请求上限，默认 `15m`：覆盖默认配置下 10 次模型调用 × 30s 加 6 次检索 × 90s，并留出余量。所有轮次共享预算，不在每轮重置；显式环境配置和本地 `.env` 的原值仍优先生效。超过后返回 504 并取消在途的模型/工具工作。该上限同时约束**请求体读取**（连接级读超时），慢速上传的 body 不会无限期占住请求。单次模型调用仍受 `LLM_TIMEOUT` 独立约束。Run 收尾使用脱离请求取消、受 `DATABASE_TIMEOUT` 约束的数据库操作。四个 GET 使用独立的 `DATABASE_TIMEOUT`，不执行 Agent。搜索自身超时或 Embedding 429 属于工具失败，返回 `502 AGENT_FAILED`，不是对话模型限流。
 
@@ -838,17 +967,29 @@ env -u GOROOT "$GO" build ./...
 /Users/mengxiangzhi/sdk/go1.25.1/bin/gofmt -l cmd internal
 git diff --check
 
-# 包含 Store 集成测试和真实服务重启；未设置 DATABASE_TEST_URL 时外部用例会 SKIP。
+# 包含 Store/CLI 集成测试和新门禁进程验收；七项旧业务进程验收始终 SKIP。
+# 未设置 DATABASE_TEST_URL 时，其余数据库用例也会 SKIP，不能记为通过。
 DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
   env -u GOROOT "$GO" test -race -count=1 ./...
+
+# 真实认证生命周期及门禁进程验收；只使用测试专用密钥与隔离 schema。
+DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  env -u GOROOT "$GO" test ./cmd/server -run '^TestIntegration(AuthenticationLifecycle|AuthorizationGate)$' \
+  -race -count=1 -v -timeout=5m
 ```
 
-真实服务冒烟（启动后）：
+`TestIntegrationAuthenticationLifecycle` 使用真实 `auth-admin` 和 `server` 子进程验证两团队、四角色、禁用/移除/恢复、角色变化、同密钥重启与换密钥拒绝；`TestIntegrationAuthorizationGate` 已更新 JWT 夹具及认证路由断言，保留旧业务零写入、模型零调用和日志安全断言。第 19～20 步在本机 PostgreSQL 17.12、pgvector 0.8.7 上通过，不证明其他版本或公网部署。数据库未设置时明确 Skip，不将 Skip 算作通过。
+
+真实服务冒烟（手动启动后）：
 
 ```bash
-curl -s -X POST http://127.0.0.1:8080/conversations \
+curl -i http://127.0.0.1:18080/health
+# 预期 200 {"status":"ok"}
+curl -i -X POST http://127.0.0.1:18080/conversations \
   -H 'Content-Type: application/json' -d '{"title":"冒烟"}'
-psql agent_v2 -c "select id, title, updated_at from conversations order by created_at desc limit 1;"
+# 预期 503 AUTHORIZATION_NOT_READY，不创建会话。
+curl -i http://127.0.0.1:18080/auth/me
+# 预期 401 UNAUTHENTICATED；没有提供 Bearer 凭证。
 ```
 
 ## 推进顺序
@@ -877,4 +1018,4 @@ psql agent_v2 -c "select id, title, updated_at from conversations order by creat
 
 ## 下一步
 
-第 2 周计划内的实施步骤及审查已完成，Owner 已确认闭环并授权进入第 3 周。当前进度见本文开头，不自动展开后续阶段。
+第四周第一阶段 20 步已完成，本阶段认证范围复审通过，Owner 已授权复审无问题后提交。实际结果与八维度证据见[第一阶段方案](z_docs/plan/week4-stage1-local-authentication.md)末尾，提交记录以 Git 历史为准。业务隔离、角色权限矩阵及研发只读工具仍属于第四周后续阶段，不能把认证闭环当作整周完成。

@@ -17,6 +17,7 @@ import (
 
 // 普通回归使用真实服务子进程和隔离 PostgreSQL，两个模型端点均为 HTTP Fake。
 func TestIntegrationDocumentAnswerAfterRestart(t *testing.T) {
+	skipBusinessHTTPAcceptance(t)
 	runDocumentAnswerAcceptance(t, false)
 }
 

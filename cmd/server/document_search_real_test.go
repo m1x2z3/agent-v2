@@ -23,8 +23,9 @@ import (
 
 const agentRealOllamaURL = "http://127.0.0.1:11434"
 
-// 与自动模式共用显式开关；开启后缺少数据库或真实 Ollama 必须失败，不能回退 Fake。
+// 与自动模式共用显式开关；恢复验收后，开启但缺少数据库或真实 Ollama 必须失败，不能回退 Fake。
 func TestRealDocumentAnswerAcceptance(t *testing.T) {
+	skipBusinessHTTPAcceptance(t)
 	switch os.Getenv("AGENT_DOCUMENT_SEARCH_REAL_TEST") {
 	case "", "0":
 		t.Skip("AGENT_DOCUMENT_SEARCH_REAL_TEST=1 is required; real document answer acceptance not run")
@@ -37,6 +38,7 @@ func TestRealDocumentAnswerAcceptance(t *testing.T) {
 
 // 本用例只在显式开启时调用本机真实 Ollama，对话模型仍为有限脚本 Fake。
 func TestRealAgentDocumentSearchAcceptance(t *testing.T) {
+	skipBusinessHTTPAcceptance(t)
 	switch os.Getenv("AGENT_DOCUMENT_SEARCH_REAL_TEST") {
 	case "", "0":
 		t.Skip("AGENT_DOCUMENT_SEARCH_REAL_TEST=1 is required; real Agent/Ollama acceptance not run")
