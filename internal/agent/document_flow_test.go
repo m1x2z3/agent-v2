@@ -86,7 +86,7 @@ func TestDocumentAnswerFlow(t *testing.T) {
 
 	// 3. 正常回答：从这里 Step Into RunDocuments，沿三个节点观察中间状态。
 	// 推荐断点：parseDocumentAnalysis、searchDocumentEvidence、resolveDocumentAnswer。
-	answered, err := a.RunDocuments(t.Context(), question)
+	answered, err := a.RunDocuments(withTestIdentity(t.Context()), question)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestDocumentAnswerFlow(t *testing.T) {
 	}
 
 	// 4. 无候选：仍然是成功结果，但直接生成固定拒答，模型调用累计只增加一次。
-	noResults, err := a.RunDocuments(t.Context(), question)
+	noResults, err := a.RunDocuments(withTestIdentity(t.Context()), question)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestDocumentAnswerFlow(t *testing.T) {
 	}
 
 	// 5. 有候选但证据不足：由回答模型给出结构化拒答，再由程序生成固定文案。
-	insufficient, err := a.RunDocuments(t.Context(), question)
+	insufficient, err := a.RunDocuments(withTestIdentity(t.Context()), question)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestDocumentAnswerFlow(t *testing.T) {
 
 	// 6. 伪造引用：在 resolveDocumentAnswer 观察三元组匹配失败。
 	// 这是执行错误，不是合法拒答；即使已调用模型，也不能向调用方返回部分结果。
-	rejected, err := a.RunDocuments(t.Context(), question)
+	rejected, err := a.RunDocuments(withTestIdentity(t.Context()), question)
 	requireDocumentStageError(t, err, StageAnswer, opValidate)
 	if !errors.Is(err, errInvalidDocumentCitation) {
 		t.Fatal("伪造引用丢失了错误分类")

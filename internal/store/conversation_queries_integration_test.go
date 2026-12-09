@@ -19,7 +19,10 @@ func TestIntegrationConversationQueriesIsolation(t *testing.T) {
 	for _, tenant := range []string{"local", "other"} {
 		want := createTestConversation(t, st, tenant, "shared", tenant+" title")
 		message := appendTestMessage(t, st, tenant, "shared", "shared_message", tenant+" content")
-		got, err := st.GetConversation(ctx, " "+tenant+" ", " shared ")
+		if _, err := st.GetConversation(ctx, " "+tenant+" ", testUserID, "shared"); !errors.Is(err, ErrConversationNotFound) {
+			t.Fatal("团队身份被修剪后匹配")
+		}
+		got, err := st.GetConversation(ctx, tenant, testUserID, " shared ")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -34,22 +37,25 @@ func TestIntegrationConversationQueriesIsolation(t *testing.T) {
 		if !got.UpdatedAt.Equal(updatedAt) {
 			t.Fatalf("updated_at = %v, want stored value %v", got.UpdatedAt, updatedAt)
 		}
-		page, err := st.ListMessages(ctx, ListMessagesParams{TenantID: tenant, ConversationID: "shared", Limit: 20})
+		page, err := st.ListMessages(ctx, ListMessagesParams{TenantID: tenant,
+			UserID: testUserID, ConversationID: "shared", Limit: 20})
 		if err != nil || !equalQueryMessages(page.Messages, []Message{message}) {
 			t.Fatalf("page = %+v, error = %v, want only tenant's message %+v", page, err, message)
 		}
 	}
 	// Recheck local after both tenants exist, including identical business IDs.
-	page, err := st.ListMessages(ctx, ListMessagesParams{TenantID: "local", ConversationID: "shared", Limit: 20})
+	page, err := st.ListMessages(ctx, ListMessagesParams{TenantID: "local",
+		UserID: testUserID, ConversationID: "shared", Limit: 20})
 	if err != nil || len(page.Messages) != 1 || page.Messages[0].Content != "local content" {
 		t.Fatalf("local page = %+v, error = %v", page, err)
 	}
 	createTestConversation(t, st, "other", "private", "other only")
 	for _, id := range []string{"private", "missing"} {
-		if _, err := st.GetConversation(ctx, "local", id); !errors.Is(err, ErrConversationNotFound) {
+		if _, err := st.GetConversation(ctx, "local", testUserID, id); !errors.Is(err, ErrConversationNotFound) {
 			t.Fatalf("GetConversation(%s) error = %v, want not found", id, err)
 		}
-		page, err := st.ListMessages(ctx, ListMessagesParams{TenantID: "local", ConversationID: id, Limit: 20})
+		page, err := st.ListMessages(ctx, ListMessagesParams{TenantID: "local",
+			UserID: testUserID, ConversationID: id, Limit: 20})
 		if !errors.Is(err, ErrConversationNotFound) || page.Messages != nil {
 			t.Fatalf("ListMessages(%s) = %+v, %v, want no result and not found", id, page, err)
 		}
@@ -57,7 +63,8 @@ func TestIntegrationConversationQueriesIsolation(t *testing.T) {
 	createTestConversation(t, st, "local", "empty", "")
 	for _, after := range []int64{0, 10, math.MaxInt64} {
 		page, err := st.ListMessages(ctx, ListMessagesParams{
-			TenantID: "local", ConversationID: "empty", Limit: 20, AfterSequence: after,
+			TenantID: "local",
+			UserID:   testUserID, ConversationID: "empty", Limit: 20, AfterSequence: after,
 		})
 		if err != nil || page.Messages == nil || len(page.Messages) != 0 ||
 			page.HasMore || page.NextAfterSequence != after {
@@ -78,7 +85,8 @@ func TestIntegrationListMessagesPagination(t *testing.T) {
 			role = MessageRoleAssistant
 		}
 		message, err := st.AppendMessage(ctx, AppendMessageParams{
-			TenantID: "local", ConversationID: "messages", ID: fmt.Sprintf("m_%03d", i),
+			TenantID: "local",
+			UserID:   testUserID, ConversationID: "messages", ID: fmt.Sprintf("m_%03d", i),
 			Role: role, Content: fmt.Sprintf("content %d", i),
 		})
 		if err != nil {
@@ -110,7 +118,8 @@ func TestIntegrationListMessagesPagination(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			page, err := st.ListMessages(ctx, ListMessagesParams{
-				TenantID: "local", ConversationID: "messages", AfterSequence: tc.after, Limit: tc.limit,
+				TenantID: "local",
+				UserID:   testUserID, ConversationID: "messages", AfterSequence: tc.after, Limit: tc.limit,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -129,7 +138,8 @@ func TestIntegrationListMessagesPagination(t *testing.T) {
 	var cursor int64
 	for n := 0; n < 10; n++ {
 		page, err := st.ListMessages(ctx, ListMessagesParams{
-			TenantID: "local", ConversationID: "messages", AfterSequence: cursor, Limit: 17,
+			TenantID: "local",
+			UserID:   testUserID, ConversationID: "messages", AfterSequence: cursor, Limit: 17,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -144,13 +154,15 @@ func TestIntegrationListMessagesPagination(t *testing.T) {
 		t.Fatal("page traversal duplicated, omitted, reordered, or changed messages")
 	}
 	collected[0].Content = "caller mutation"
-	again, err := st.ListMessages(ctx, ListMessagesParams{TenantID: "local", ConversationID: "messages", Limit: 1})
+	again, err := st.ListMessages(ctx, ListMessagesParams{TenantID: "local",
+		UserID: testUserID, ConversationID: "messages", Limit: 1})
 	if err != nil || len(again.Messages) != 1 || again.Messages[0].Content != want[0].Content {
 		t.Fatalf("caller mutation affected subsequent query: %+v, %v", again, err)
 	}
 	newMessage := appendTestMessage(t, st, "local", "messages", "new", "new content")
 	page, err := st.ListMessages(ctx, ListMessagesParams{
-		TenantID: "local", ConversationID: "messages", AfterSequence: cursor, Limit: 17,
+		TenantID: "local",
+		UserID:   testUserID, ConversationID: "messages", AfterSequence: cursor, Limit: 17,
 	})
 	if err != nil || len(page.Messages) != 1 || page.Messages[0].ID != newMessage.ID ||
 		page.NextAfterSequence != newMessage.Sequence || page.HasMore {
@@ -174,21 +186,22 @@ func equalQueryMessages(a, b []Message) bool {
 func queryReadChecks() map[string]func(context.Context, *Store) error {
 	return map[string]func(context.Context, *Store) error{
 		"conversation": func(ctx context.Context, st *Store) error {
-			result, err := st.GetConversation(ctx, "local", "query")
+			result, err := st.GetConversation(ctx, "local", testUserID, "query")
 			if err != nil && result != (Conversation{}) {
 				return fmt.Errorf("conversation returned partial data on error")
 			}
 			return err
 		},
 		"messages": func(ctx context.Context, st *Store) error {
-			result, err := st.ListMessages(ctx, ListMessagesParams{TenantID: "local", ConversationID: "query", Limit: 20})
+			result, err := st.ListMessages(ctx, ListMessagesParams{TenantID: "local",
+				UserID: testUserID, ConversationID: "query", Limit: 20})
 			if err != nil && (result.Messages != nil || result.HasMore || result.NextAfterSequence != 0) {
 				return fmt.Errorf("messages returned partial data on error")
 			}
 			return err
 		},
 		"runs": func(ctx context.Context, st *Store) error {
-			result, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", ConversationID: "query", Limit: 20})
+			result, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", UserID: testUserID, ConversationID: "query", Limit: 20})
 			if err != nil && result != nil {
 				return fmt.Errorf("runs returned partial data on error")
 			}

@@ -3,6 +3,9 @@ package tool
 import (
 	"context"
 	"encoding/json"
+
+	"agent-v2/internal/auth"
+	"agent-v2/internal/store"
 	"errors"
 	"strings"
 	"testing"
@@ -11,7 +14,7 @@ import (
 
 func newFixedExecutor(t *testing.T) *Executor {
 	t.Helper()
-	executor := NewExecutor(nil)
+	executor := NewExecutor(nil, testRechecker{})
 	executor.now = func() time.Time {
 		return time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	}
@@ -27,7 +30,7 @@ func requireToolError(t *testing.T, err error, want error) {
 
 func TestDefinitionsAreCopies(t *testing.T) {
 	for _, configured := range []bool{false, true} {
-		executor := NewExecutor(nil)
+		executor := NewExecutor(nil, testRechecker{})
 		want := 1
 		if configured {
 			executor = searchTestExecutor(t, nil, newSearchFake(t, nil), time.Minute)
@@ -55,7 +58,7 @@ func TestDefinitionsAreCopies(t *testing.T) {
 
 func TestInvokeUnknownTool(t *testing.T) {
 	for _, name := range []string{"rm_rf", strings.Repeat("n", 200), NameSearchProjectDocs} {
-		result, err := NewExecutor(nil).Invoke(context.Background(), name, json.RawMessage(`{}`))
+		result, err := NewExecutor(nil, testRechecker{}).Invoke(authedContext(), name, json.RawMessage(`{}`))
 		requireToolError(t, err, ErrUnknownTool)
 		if result.Output != nil || result.ToolName != "" || len([]rune(err.Error())) > 200 {
 			t.Fatal("unknown tool returned output or an unbounded error")
@@ -66,7 +69,7 @@ func TestInvokeUnknownTool(t *testing.T) {
 func TestConfiguredClockDoesNotUseSearcher(t *testing.T) {
 	f := newSearchFake(t, nil)
 	executor := searchTestExecutor(t, nil, f, time.Minute)
-	_, err := executor.Invoke(context.Background(), NameGetCurrentTime, json.RawMessage(`{}`))
+	_, err := executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
 	if err != nil || f.tags.Load() != 0 || f.embeds.Load() != 0 {
 		t.Fatal("time tool unexpectedly used document search")
 	}
@@ -82,7 +85,7 @@ func TestInvokeRejectsInvalidArguments(t *testing.T) {
 		strings.Repeat(`{"a":`, 40) + "1" + strings.Repeat("}", 40),
 		`{"timezone":"UTC","TIMEZONE":"Asia/Shanghai"}`, `{"Timezone":"UTC"}`,
 	} {
-		_, err := executor.Invoke(context.Background(), NameGetCurrentTime, json.RawMessage(raw))
+		_, err := executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(raw))
 		requireToolError(t, err, ErrInvalidArguments)
 	}
 }
@@ -95,7 +98,7 @@ func TestGetCurrentTime(t *testing.T) {
 		{`{}`, "UTC", "2026-11-30T10:00:00Z"},
 		{`{"timezone":"Asia/Shanghai"}`, "Asia/Shanghai", "2026-11-30T18:00:00+08:00"},
 	} {
-		result, err := executor.Invoke(context.Background(), NameGetCurrentTime, json.RawMessage(tc.args))
+		result, err := executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(tc.args))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,14 +116,14 @@ func TestGetCurrentTime(t *testing.T) {
 		`{"timezone":"` + strings.Repeat("a", 200) + `"}`,
 		`{"timezone":"UTC","timezone":"UTC"}`,
 	} {
-		_, err := executor.Invoke(context.Background(), NameGetCurrentTime, json.RawMessage(args))
+		_, err := executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(args))
 		requireToolError(t, err, ErrInvalidArguments)
 	}
 }
 
 func TestResultOutputIsCopy(t *testing.T) {
 	executor := newFixedExecutor(t)
-	first, err := executor.Invoke(context.Background(), NameGetCurrentTime, json.RawMessage(`{}`))
+	first, err := executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +131,7 @@ func TestResultOutputIsCopy(t *testing.T) {
 	for i := range first.Output {
 		first.Output[i] = 'x'
 	}
-	second, err := executor.Invoke(context.Background(), NameGetCurrentTime, json.RawMessage(`{}`))
+	second, err := executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
 	if err != nil || string(second.Output) != original {
 		t.Fatal("caller changed subsequent tool output")
 	}
@@ -136,7 +139,7 @@ func TestResultOutputIsCopy(t *testing.T) {
 
 func TestInvokeRespectsCanceledContext(t *testing.T) {
 	executor := newFixedExecutor(t)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(authedContext())
 	cancel()
 	_, err := executor.Invoke(ctx, NameGetCurrentTime, json.RawMessage(`{}`))
 	requireToolError(t, err, context.Canceled)
@@ -148,9 +151,43 @@ func TestTimeToolKeepsOwnBudget(t *testing.T) {
 		time.Sleep(toolTimeout + 50*time.Millisecond)
 		return time.Now()
 	}
-	result, err := executor.Invoke(context.Background(), NameGetCurrentTime, json.RawMessage(`{}`))
+	result, err := executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
 	requireToolError(t, err, context.DeadlineExceeded)
 	if result.Output != nil {
 		t.Fatal("expired time tool returned a result")
+	}
+}
+
+type viewerRechecker struct{}
+
+func (viewerRechecker) Recheck(context.Context) (auth.CurrentIdentity, error) {
+	identity := testIdentity()
+	identity.Membership.Role = store.RoleViewer
+	return identity, nil
+}
+
+type deniedRechecker struct{}
+
+func (deniedRechecker) Recheck(context.Context) (auth.CurrentIdentity, error) {
+	return auth.CurrentIdentity{}, auth.ErrTenantAccessDenied
+}
+
+func TestInvokeRequiresCurrentPermission(t *testing.T) {
+	executor := NewExecutor(nil, viewerRechecker{})
+	_, err := executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
+	if !errors.Is(err, auth.ErrPermissionDenied) {
+		t.Fatalf("viewer time tool error = %v, want permission denied", err)
+	}
+
+	executor = NewExecutor(nil, deniedRechecker{})
+	_, err = executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
+	if !errors.Is(err, auth.ErrTenantAccessDenied) {
+		t.Fatalf("denied recheck error = %v, want tenant access denied", err)
+	}
+
+	// 缺少复查依赖时默认拒绝，不提供匿名兜底。
+	_, err = NewExecutor(nil, nil).Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
+	if !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("missing rechecker error = %v, want unauthenticated", err)
 	}
 }

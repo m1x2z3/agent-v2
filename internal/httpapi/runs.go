@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"agent-v2/internal/agent"
+	"agent-v2/internal/auth"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
 )
@@ -124,11 +125,19 @@ func (h *Handler) serveCreateRun(w http.ResponseWriter, r *http.Request, convers
 	if !ok {
 		return
 	}
+	h.handleCreateRun(scope, r, conversationID)
+}
 
-	w = scope.recorder
+// handleCreateRun 在已认证的生产 scope 上执行；身份缺失时按未认证拒绝。
+func (h *Handler) handleCreateRun(scope *requestScope, r *http.Request, conversationID string) {
+	w := scope.recorder
 	state := scope.state
 	requestID := scope.requestID
 	ctx := scope.ctx
+	identity, ok := scope.requireIdentity()
+	if !ok {
+		return
+	}
 
 	idempotencyKey, problem := parseIdempotencyKey(r.Header.Get(idempotencyKeyHeader))
 	if problem != nil {
@@ -178,7 +187,8 @@ func (h *Handler) serveCreateRun(w http.ResponseWriter, r *http.Request, convers
 	}
 
 	run, created, err := h.store.StartRun(ctx, store.StartRunParams{
-		TenantID:       localTenantID,
+		TenantID:       identity.Membership.TenantID,
+		UserID:         identity.UserID,
 		ConversationID: conversationID,
 		RunID:          runID,
 		UserMessageID:  userMessageID,
@@ -195,13 +205,13 @@ func (h *Handler) serveCreateRun(w http.ResponseWriter, r *http.Request, convers
 	state.runID = run.ID
 
 	if !created {
-		h.serveRunReplay(w, state, requestID, ctx, run)
+		h.serveRunReplay(w, state, requestID, ctx, identity, run)
 		return
 	}
 
 	agentResult, err := h.executeAgent(ctx, question, mode)
 	if err != nil {
-		h.finishFailedRun(w, state, requestID, ctx, run, err)
+		h.finishFailedRun(w, state, requestID, ctx, identity, run, err)
 		return
 	}
 
@@ -214,7 +224,8 @@ func (h *Handler) serveCreateRun(w http.ResponseWriter, r *http.Request, convers
 	summary := strings.TrimSpace(agentResult.Analysis.Summary)
 
 	finished, err := h.store.FinishRun(context.WithoutCancel(ctx), store.FinishRunParams{
-		TenantID:           localTenantID,
+		TenantID:           identity.Membership.TenantID,
+		UserID:             identity.UserID,
 		RunID:              run.ID,
 		AssistantMessageID: assistantMessageID,
 		Answer:             answer,
@@ -241,14 +252,14 @@ func (h *Handler) serveCreateRun(w http.ResponseWriter, r *http.Request, convers
 }
 
 // serveRunReplay 处理 created=false：running 返回 409，终态读取并返回原结果。
-func (h *Handler) serveRunReplay(w http.ResponseWriter, state *requestLog, requestID string, ctx context.Context, run store.Run) {
+func (h *Handler) serveRunReplay(w http.ResponseWriter, state *requestLog, requestID string, ctx context.Context, identity auth.CurrentIdentity, run store.Run) {
 	if run.Status == store.RunStatusRunning {
 		state.code = codeRunInProgress
 		writeError(w, http.StatusConflict, requestID, run.ID, codeRunInProgress, "the run is still in progress")
 		return
 	}
 
-	result, err := h.store.GetRunResult(ctx, localTenantID, run.ID)
+	result, err := h.store.GetRunResult(ctx, identity.Membership.TenantID, identity.UserID, run.ID)
 	if err != nil {
 		h.writeRunPersistenceError(w, state, requestID, run.ID, err)
 		return
@@ -258,19 +269,19 @@ func (h *Handler) serveRunReplay(w http.ResponseWriter, state *requestLog, reque
 }
 
 // finishFailedRun 收尾失败的 Run：取消不写响应，其余先落库再返回稳定错误。
-func (h *Handler) finishFailedRun(w http.ResponseWriter, state *requestLog, requestID string, ctx context.Context, run store.Run, runErr error) {
+func (h *Handler) finishFailedRun(w http.ResponseWriter, state *requestLog, requestID string, ctx context.Context, identity auth.CurrentIdentity, run store.Run, runErr error) {
 	failure := classifyAgentFailure(ctx, runErr)
 
 	if failure.Status == 0 {
 		// 客户端取消：尽量写 canceled，但不写虚构响应。
 		state.code = codeRequestCanceled
-		if err := h.persistFailedRun(ctx, run, failure); err != nil {
+		if err := h.persistFailedRun(ctx, identity, run, failure); err != nil {
 			state.err = err
 		}
 		return
 	}
 
-	if err := h.persistFailedRun(ctx, run, failure); err != nil {
+	if err := h.persistFailedRun(ctx, identity, run, failure); err != nil {
 		state.err = err
 		state.code = codeRunPersistenceFailed
 		writeError(w, http.StatusInternalServerError, requestID, run.ID,
@@ -283,7 +294,7 @@ func (h *Handler) finishFailedRun(w http.ResponseWriter, state *requestLog, requ
 }
 
 // persistFailedRun 用脱离请求取消的 Context 写入 failed/canceled 终态。
-func (h *Handler) persistFailedRun(ctx context.Context, run store.Run, failure agentFailure) error {
+func (h *Handler) persistFailedRun(ctx context.Context, identity auth.CurrentIdentity, run store.Run, failure agentFailure) error {
 	status := store.RunStatusFailed
 	code := failure.Code
 	if failure.Status == 0 {
@@ -292,7 +303,8 @@ func (h *Handler) persistFailedRun(ctx context.Context, run store.Run, failure a
 	}
 
 	_, err := h.store.FailRun(context.WithoutCancel(ctx), store.FailRunParams{
-		TenantID:   localTenantID,
+		TenantID:   identity.Membership.TenantID,
+		UserID:     identity.UserID,
 		RunID:      run.ID,
 		Status:     status,
 		ErrorCode:  code,

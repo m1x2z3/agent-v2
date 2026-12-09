@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"agent-v2/internal/auth"
+	"agent-v2/internal/config"
 	"agent-v2/internal/document"
 	"agent-v2/internal/store"
 
@@ -116,14 +119,52 @@ func (db *cliDatabase) snapshot(t *testing.T) []string {
 	return result
 }
 
-func (db *cliDatabase) assertNoTables(t *testing.T) {
+func (db *cliDatabase) assertNoDocuments(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var count int
-	if err := db.probe.QueryRow(ctx, `select count(*) from pg_tables where schemaname=current_schema()`).Scan(&count); err != nil || count != 0 {
-		t.Fatal("search unexpectedly created tables")
+	if err := db.probe.QueryRow(ctx, `select count(*) from documents`).Scan(&count); err != nil || count != 0 {
+		t.Fatal("search unexpectedly wrote documents")
 	}
+}
+
+// prepareCLIIdentity 迁移 schema 并写入 CLI Token 对应的用户、团队和成员。
+func prepareCLIIdentity(t *testing.T, db *cliDatabase) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, err := store.Open(ctx, store.Config{DSN: db.dsn, Timeout: 10 * time.Second, MaxConns: 2})
+	if err != nil {
+		t.Fatal("open store for CLI fixtures failed")
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal("migrate CLI fixtures failed")
+	}
+	t.Setenv("AUTH_JWT_SECRET", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("c", 32))))
+	jwtConfig, err := config.LoadJWT()
+	if err != nil {
+		t.Fatal("load CLI jwt config failed")
+	}
+	manager, err := auth.NewTokenManager(jwtConfig)
+	if err != nil {
+		t.Fatal("build CLI token manager failed")
+	}
+	token, err := manager.Sign("cli-user", "local")
+	if err != nil {
+		t.Fatal("sign CLI token failed")
+	}
+	if _, err := db.probe.Exec(ctx, `insert into users(id,username,password_hash) values ('cli-user','cli-user','fixture-hash') on conflict (id) do nothing`); err != nil {
+		t.Fatal("insert CLI user failed")
+	}
+	if _, err := db.probe.Exec(ctx, `insert into tenants(id,name,created_by) values ('local','Local','cli-user') on conflict (id) do nothing`); err != nil {
+		t.Fatal("insert CLI tenant failed")
+	}
+	if _, err := db.probe.Exec(ctx, `insert into memberships(user_id,tenant_id,role) values ('cli-user','local','developer') on conflict do nothing`); err != nil {
+		t.Fatal("insert CLI membership failed")
+	}
+	t.Setenv("AGENT_ACCESS_TOKEN", token)
 }
 
 func (db *cliDatabase) prepare(t *testing.T, seed bool) []searchHit {
@@ -212,16 +253,8 @@ func TestIntegrationCLIFailures(t *testing.T) {
 	db := testDatabase(t)
 	normal := newFake(t, "")
 	isolateConfig(t, db.dsn, normal.server.URL)
+	prepareCLIIdentity(t, db)
 	args := []string{"-query", testSecret}
-	t.Run("missing tables", func(t *testing.T) {
-		var out, diag bytes.Buffer
-		if execute(context.Background(), args, &out, &diag) != 1 || out.Len() != 0 ||
-			!strings.Contains(diag.String(), "database schema is not ready") {
-			t.Fatal("missing tables did not produce controlled failure")
-		}
-		assertSafe(t, diag.String())
-		db.assertNoTables(t)
-	})
 	for _, tc := range []struct{ name, key, value, want string }{
 		{"invalid config", "DOCUMENT_SEARCH_TIMEOUT", testSecret, "load configuration"},
 		{"connection failure", "DATABASE_URL", "invalid-" + testSecret, "open database"},
@@ -236,7 +269,7 @@ func TestIntegrationCLIFailures(t *testing.T) {
 				t.Fatal("configuration/connection failure did not stop before model request")
 			}
 			assertSafe(t, diag.String())
-			db.assertNoTables(t)
+			db.assertNoDocuments(t)
 		})
 	}
 	db.prepare(t, true)
@@ -302,12 +335,14 @@ func processEnv(dsn, upstream string) []string {
 		"EMBEDDING_BASE_URL=" + upstream, "EMBEDDING_MODEL=bge-m3:latest",
 		"EMBEDDING_MODEL_DIGEST=" + testDigest, "EMBEDDING_DIMENSIONS=1024", "EMBEDDING_TIMEOUT=30s",
 		"DOCUMENT_SEARCH_TIMEOUT=40s", "LLM_BASE_URL=invalid-" + testSecret, "LLM_API_KEY=" + testSecret,
+		"AUTH_JWT_SECRET=" + os.Getenv("AUTH_JWT_SECRET"), "AGENT_ACCESS_TOKEN=" + os.Getenv("AGENT_ACCESS_TOKEN"),
 		"GORACE=halt_on_error=1",
 	}
 }
 
 func TestIntegrationCLIProcess(t *testing.T) {
 	db := testDatabase(t)
+	prepareCLIIdentity(t, db)
 	binary := buildCLI(t)
 	normal := newFake(t, "")
 	invoke := func(args []string, wantCode int, diagnostic string) []byte {
@@ -340,8 +375,7 @@ func TestIntegrationCLIProcess(t *testing.T) {
 	if normal.calls.Load() != 0 {
 		t.Fatal("invalid child arguments called model")
 	}
-	invoke([]string{"-query", testSecret}, 1, "database schema is not ready")
-	db.assertNoTables(t)
+	db.assertNoDocuments(t)
 	empty := db.prepare(t, false)
 	beforeEmpty := db.snapshot(t)
 	assertResults(t, invoke([]string{"-query", testSecret}, 0, ""), empty)

@@ -169,8 +169,8 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, "select count(*) from schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 4 {
-		t.Fatalf("applied migrations = %d, want 4", count)
+	if count != 5 {
+		t.Fatalf("applied migrations = %d, want 5", count)
 	}
 }
 
@@ -220,8 +220,8 @@ func TestIntegrationMigrateConcurrent(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, "select count(*) from schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 4 {
-		t.Fatalf("applied migrations = %d, want 4", count)
+	if count != 5 {
+		t.Fatalf("applied migrations = %d, want 5", count)
 	}
 	for _, table := range []string{"tool_calls", "documents", "document_versions", "chunks", "users", "tenants", "memberships"} {
 		if !tableExistsIn(t, st, table) {
@@ -291,13 +291,14 @@ func TestIntegrationConstraints(t *testing.T) {
 		t.Fatalf("Migrate() error = %v, want nil", err)
 	}
 
-	// 准备合法数据：conversation + user message + running run。
-	mustExec(t, st, `insert into conversations (tenant_id, id) values ('t1', 'c1')`)
+	// 准备合法数据：用户、conversation + user message + running run。
+	mustExec(t, st, `insert into users(id,username,password_hash) values ('test-user','test-user','fixture-hash')`)
+	mustExec(t, st, `insert into conversations (tenant_id, id, created_by) values ('t1', 'c1', 'test-user')`)
 	mustExec(t, st, `insert into messages (tenant_id, conversation_id, id, sequence, role, content)
 		values ('t1', 'c1', 'm1', 1, 'user', 'hello')`)
 	mustExec(t, st, `insert into agent_runs
-		(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model)
-		values ('t1', 'r1', 'c1', 'm1', 'req1', 'idem1', 'running', 'model-x')`)
+		(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, created_by)
+		values ('t1', 'r1', 'c1', 'm1', 'req1', 'idem1', 'running', 'model-x', 'test-user')`)
 
 	// 合法收尾：succeeded + assistant 消息。
 	mustExec(t, st, `insert into messages (tenant_id, conversation_id, id, sequence, role, content)
@@ -314,8 +315,8 @@ func TestIntegrationConstraints(t *testing.T) {
 		code string // 期望的 PostgreSQL SQLSTATE，避免把其他错误当成约束生效
 	}{
 		{"duplicate idempotency key", `insert into agent_runs
-			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model)
-			values ('t1', 'r2', 'c1', 'm1', 'req2', 'idem1', 'running', 'model-x')`, "23505"},
+			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, created_by)
+			values ('t1', 'r2', 'c1', 'm1', 'req2', 'idem1', 'running', 'model-x', 'test-user')`, "23505"},
 		{"cross tenant conversation", `insert into messages (tenant_id, conversation_id, id, sequence, role, content)
 			values ('t2', 'c1', 'm9', 1, 'user', 'x')`, "23503"},
 		{"invalid role", `insert into messages (tenant_id, conversation_id, id, sequence, role, content)
@@ -325,25 +326,25 @@ func TestIntegrationConstraints(t *testing.T) {
 		{"duplicate message sequence", `insert into messages (tenant_id, conversation_id, id, sequence, role, content)
 			values ('t1', 'c1', 'm5', 1, 'user', 'x')`, "23505"},
 		{"invalid status", `insert into agent_runs
-			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model)
-			values ('t1', 'r3', 'c1', 'm1', 'req3', 'idem3', 'queued', 'model-x')`, "23514"},
+			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, created_by)
+			values ('t1', 'r3', 'c1', 'm1', 'req3', 'idem3', 'queued', 'model-x', 'test-user')`, "23514"},
 		{"succeeded without assistant", `insert into agent_runs
-			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, finished_at)
-			values ('t1', 'r4', 'c1', 'm1', 'req4', 'idem4', 'succeeded', 'model-x', now())`, "23514"},
+			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, created_by, finished_at)
+			values ('t1', 'r4', 'c1', 'm1', 'req4', 'idem4', 'succeeded', 'model-x', 'test-user', now())`, "23514"},
 		{"failed without error code", `insert into agent_runs
-			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, finished_at)
-			values ('t1', 'r5', 'c1', 'm1', 'req5', 'idem5', 'failed', 'model-x', now())`, "23514"},
+			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, created_by, finished_at)
+			values ('t1', 'r5', 'c1', 'm1', 'req5', 'idem5', 'failed', 'model-x', 'test-user', now())`, "23514"},
 		{"running with finished_at", `insert into agent_runs
-			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, finished_at)
-			values ('t1', 'r6', 'c1', 'm1', 'req6', 'idem6', 'running', 'model-x', now())`, "23514"},
+			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, created_by, finished_at)
+			values ('t1', 'r6', 'c1', 'm1', 'req6', 'idem6', 'running', 'model-x', 'test-user', now())`, "23514"},
 		{"negative tokens", `update agent_runs set prompt_tokens = -1 where tenant_id = 't1' and id = 'r1'`, "23514"},
 		{"non object arguments", `insert into tool_calls (tenant_id, run_id, id, sequence, tool_name, arguments, output)
 			values ('t1', 'r1', 'tc2', 2, 'tool', '[1]', '{"b":2}')`, "23514"},
 		{"duplicate tool sequence", `insert into tool_calls (tenant_id, run_id, id, sequence, tool_name, arguments, output)
 			values ('t1', 'r1', 'tc3', 1, 'tool', '{}', '{}')`, "23505"},
 		{"cross tenant run", `insert into agent_runs
-			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model)
-			values ('t2', 'r9', 'c1', 'm1', 'req9', 'idem9', 'running', 'model-x')`, "23503"},
+			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, created_by)
+			values ('t2', 'r9', 'c1', 'm1', 'req9', 'idem9', 'running', 'model-x', 'test-user')`, "23503"},
 		{"cross tenant tool call", `insert into tool_calls (tenant_id, run_id, id, sequence, tool_name, arguments, output)
 			values ('t2', 'r1', 'tc9', 1, 'tool', '{}', '{}')`, "23503"},
 		{"non object output", `insert into tool_calls (tenant_id, run_id, id, sequence, tool_name, arguments, output)

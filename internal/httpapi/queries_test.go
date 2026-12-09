@@ -31,7 +31,7 @@ func getQuery(handler *Handler, path string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
 	req.Header.Set("X-Tenant-ID", "other-tenant")
-	handler.ServeHTTP(rec, req)
+	handler.serveWithIdentity(rec, req)
 	return rec
 }
 
@@ -480,7 +480,7 @@ func TestQueryEarlyReturns(t *testing.T) {
 					wantStatus, wantCode = 500, codeInternalError
 				}
 				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
+				handler.serveWithIdentity(rec, req)
 				if rec.Code != wantStatus || rec.Header().Get("Connection") != "close" || rec.Header().Get("Cache-Control") != "no-store" {
 					t.Fatalf("status = %d, headers = %v", rec.Code, rec.Header())
 				}
@@ -513,7 +513,7 @@ func TestQueryDetailRoutes(t *testing.T) {
 	for _, path := range []string{"/conversations/conv_1", "/runs/run_1"} {
 		handler := newConversationTestHandler(t, newFakeConversationStore())
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+		handler.serveWithIdentity(rec, httptest.NewRequest(http.MethodPost, path, nil))
 		if rec.Code != 405 || rec.Header().Get("Allow") != "GET" {
 			t.Fatalf("%s: status = %d, headers = %v", path, rec.Code, rec.Header())
 		}
@@ -585,7 +585,7 @@ type contextQueryStore struct {
 	release <-chan struct{}
 }
 
-func (f *contextQueryStore) GetConversation(ctx context.Context, _, _ string) (store.Conversation, error) {
+func (f *contextQueryStore) GetConversation(ctx context.Context, _, _, _ string) (store.Conversation, error) {
 	return store.Conversation{}, f.wait(ctx)
 }
 
@@ -597,7 +597,7 @@ func (f *contextQueryStore) ListRuns(ctx context.Context, _ store.ListRunsParams
 	return nil, f.wait(ctx)
 }
 
-func (f *contextQueryStore) GetRunResult(ctx context.Context, _, _ string) (store.RunResult, error) {
+func (f *contextQueryStore) GetRunResult(ctx context.Context, _, _, _ string) (store.RunResult, error) {
 	return store.RunResult{}, f.wait(ctx)
 }
 
@@ -629,7 +629,7 @@ func TestQueryContextPropagation(t *testing.T) {
 					defer cancelDeadline()
 				}
 				logger, buffer := capturedLogger()
-				handler, err := NewHandler(nil, fake, logger, config)
+				handler, err := newComponentHandler(nil, fake, logger, config)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -638,7 +638,7 @@ func TestQueryContextPropagation(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					handler.ServeHTTP(rec, req)
+					handler.serveWithIdentity(rec, req)
 				}()
 				select {
 				case <-fake.started:
@@ -720,7 +720,7 @@ func TestQueryTCPEarlyResponses(t *testing.T) {
 						status, code = 500, codeInternalError
 						handler.newRequestID = func() (string, error) { return "", errors.New("secret-random-source") }
 					}
-					server := httptest.NewServer(handler)
+					server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 					t.Cleanup(server.Close)
 					conn, reader := dialQueryTCP(t, server)
 					body := "Content-Length: 100\r\n\r\nab"
@@ -806,7 +806,7 @@ func TestQueryTCPKeepAlive(t *testing.T) {
 					}
 				}
 				fake.getResultErr = fake.queryErr
-				server := httptest.NewServer(handler)
+				server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 				t.Cleanup(server.Close)
 				conn, reader := dialQueryTCP(t, server)
 				var previousID string
@@ -858,7 +858,7 @@ func TestQueryTCPKeepAlive(t *testing.T) {
 					t.Fatalf("logs=%d, Store calls=%d, want 2/%d", len(lines), len(fake.queries()), storeCalls)
 				}
 				for _, call := range fake.queries() {
-					if call.tenant != localTenantID || call.method != route.method {
+					if call.tenant != "local" || call.method != route.method {
 						t.Fatalf("unexpected query = %+v", call)
 					}
 				}
@@ -880,7 +880,7 @@ func TestQueryTCPDisconnectCancelsStore(t *testing.T) {
 				started:               make(chan context.Context, 1), release: release,
 			}
 			logger, logs := capturedLogger()
-			handler, err := NewHandler(nil, fake, logger, handlerTestConfig(time.Minute))
+			handler, err := newComponentHandler(nil, fake, logger, handlerTestConfig(time.Minute))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -888,7 +888,7 @@ func TestQueryTCPDisconnectCancelsStore(t *testing.T) {
 			var writtenStatus int
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				recorder := &statusRecorder{ResponseWriter: w}
-				handler.ServeHTTP(recorder, r)
+				handler.serveWithIdentity(recorder, r)
 				writtenStatus = recorder.status
 				close(done)
 			}))

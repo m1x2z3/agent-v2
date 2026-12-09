@@ -1,4 +1,5 @@
-// Command docs-search 只读检索固定 local 租户的当前文档片段。
+// Command docs-search 使用进程环境中的 AGENT_ACCESS_TOKEN 校验身份，
+// 只读检索该身份所属团队的当前文档片段；Token 不从参数或 .env 补齐。
 package main
 
 import (
@@ -11,9 +12,11 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
+	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
 	"agent-v2/internal/document"
 	"agent-v2/internal/embedding"
@@ -64,10 +67,19 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return commandError("start search", err)
 	}
+	// Token 只来自进程环境；未授权命令在配置、数据库或 Embedding 之前失败。
+	token := strings.TrimSpace(os.Getenv("AGENT_ACCESS_TOKEN"))
+	if token == "" {
+		return errors.New("AGENT_ACCESS_TOKEN is required")
+	}
 	// 帮助和非法输入均在配置加载前结束，避免无效请求触发数据库或模型连接。
 	cfg, err := config.Load()
 	if err != nil {
 		return commandError("load configuration", err)
+	}
+	jwtConfig, err := config.LoadJWT()
+	if err != nil {
+		return commandError("load jwt configuration", err)
 	}
 	// 总预算从打开数据库前开始；检索器只能使用父 Context 剩余的时间。
 	ctx, cancel := context.WithTimeout(ctx, cfg.DocumentSearchTimeout)
@@ -78,11 +90,31 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	}
 	defer st.Close()
 	// 搜索不能迁移或补建文档表；数据库准备由既有迁移/导入流程负责。
+	// 验签并查询当前身份；团队只能来自可信身份，不使用硬编码 local。
+	tokenManager, err := auth.NewTokenManager(jwtConfig)
+	if err != nil {
+		return commandError("configure token verifier", err)
+	}
+	identityService, err := auth.NewIdentityService(st, tokenManager)
+	if err != nil {
+		return commandError("configure identity service", err)
+	}
+	identity, err := identityService.Authenticate(ctx, token)
+	if err != nil {
+		return commandError("authenticate", err)
+	}
+	ctx, err = auth.WithIdentity(ctx, identity)
+	if err != nil {
+		return commandError("attach identity", err)
+	}
+	if _, err := auth.Authorize(ctx, auth.OperationSearchDocuments); err != nil {
+		return commandError("authorize search", err)
+	}
 	searcher, err := document.NewSearcher(st, cfg.Embedding, cfg.DocumentSearchTimeout)
 	if err != nil {
 		return commandError("configure searcher", err)
 	}
-	hits, err := searcher.Search(ctx, "local", query, limit)
+	hits, err := searcher.Search(ctx, identity.Membership.TenantID, query, limit)
 	if err != nil {
 		return commandError("search documents", err)
 	}

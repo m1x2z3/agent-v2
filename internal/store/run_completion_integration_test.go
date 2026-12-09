@@ -28,6 +28,7 @@ func runningRunFixture(t *testing.T, st *Store, conversationID, key string) Run 
 func finishParams(run Run) FinishRunParams {
 	return FinishRunParams{
 		TenantID:           testLocalTenant,
+		UserID:             testUserID,
 		RunID:              run.ID,
 		AssistantMessageID: "msg_answer_" + run.ID,
 		Answer:             "最终答案",
@@ -85,7 +86,7 @@ func TestIntegrationFinishRunSucceeds(t *testing.T) {
 		t.Fatalf("run row = (%s,%q,%d,%d,%d,%v)", status, summary, prompt, completion, total, errorCode)
 	}
 
-	result, err := st.GetRunResult(ctx, testLocalTenant, run.ID)
+	result, err := st.GetRunResult(ctx, testLocalTenant, testUserID, run.ID)
 	if err != nil {
 		t.Fatalf("GetRunResult() error = %v", err)
 	}
@@ -123,7 +124,7 @@ func TestIntegrationFinishRunWithoutTools(t *testing.T) {
 		t.Fatalf("tool calls = %d, want 0", tools)
 	}
 
-	result, err := st.GetRunResult(ctx, testLocalTenant, run.ID)
+	result, err := st.GetRunResult(ctx, testLocalTenant, testUserID, run.ID)
 	if err != nil {
 		t.Fatalf("GetRunResult() error = %v", err)
 	}
@@ -152,7 +153,8 @@ func TestIntegrationFailRun(t *testing.T) {
 			run := runningRunFixture(t, st, convID, "k_"+tc.name)
 
 			failed, err := st.FailRun(ctx, FailRunParams{
-				TenantID: testLocalTenant, RunID: run.ID,
+				TenantID: testLocalTenant,
+				UserID:   testUserID, RunID: run.ID,
 				Status: tc.status, ErrorCode: tc.code,
 				ErrorStage: tc.stage, ErrorOp: tc.op,
 			})
@@ -172,7 +174,7 @@ func TestIntegrationFailRun(t *testing.T) {
 				t.Fatalf("messages=%d tools=%d, want 1 and 0", messages, tools)
 			}
 
-			result, err := st.GetRunResult(ctx, testLocalTenant, run.ID)
+			result, err := st.GetRunResult(ctx, testLocalTenant, testUserID, run.ID)
 			if err != nil {
 				t.Fatalf("GetRunResult() error = %v", err)
 			}
@@ -199,7 +201,8 @@ func TestIntegrationCompletionRejectsNonRunning(t *testing.T) {
 		t.Fatalf("second FinishRun error = %v, want ErrRunNotRunning", err)
 	}
 	if _, err := st.FailRun(ctx, FailRunParams{
-		TenantID: testLocalTenant, RunID: run.ID,
+		TenantID: testLocalTenant,
+		UserID:   testUserID, RunID: run.ID,
 		Status: RunStatusFailed, ErrorCode: "AGENT_FAILED",
 	}); !errors.Is(err, ErrRunNotRunning) {
 		t.Fatalf("FailRun after success error = %v, want ErrRunNotRunning", err)
@@ -207,7 +210,8 @@ func TestIntegrationCompletionRejectsNonRunning(t *testing.T) {
 
 	// 不存在与跨租户。
 	if _, err := st.FinishRun(ctx, FinishRunParams{
-		TenantID: testLocalTenant, RunID: "run_missing", AssistantMessageID: "msg_x",
+		TenantID: testLocalTenant,
+		UserID:   testUserID, RunID: "run_missing", AssistantMessageID: "msg_x",
 		Answer: "答案", AnalysisSummary: "摘要",
 	}); !errors.Is(err, ErrRunNotFound) {
 		t.Fatalf("missing run error = %v, want ErrRunNotFound", err)
@@ -226,7 +230,8 @@ func TestIntegrationFinishRunRollsBackOnDuplicateAssistantID(t *testing.T) {
 	run := runningRunFixture(t, st, "conv_dupmsg", "k1")
 
 	if _, err := st.AppendMessage(ctx, AppendMessageParams{
-		TenantID: testLocalTenant, ConversationID: "conv_dupmsg",
+		TenantID: testLocalTenant,
+		UserID:   testUserID, ConversationID: "conv_dupmsg",
 		ID: "msg_dup", Role: MessageRoleAssistant, Content: "已存在",
 	}); err != nil {
 		t.Fatalf("AppendMessage() error = %v", err)
@@ -377,7 +382,8 @@ func TestIntegrationFinishAndFailRace(t *testing.T) {
 	}()
 	go func() {
 		_, err := st.FailRun(context.Background(), FailRunParams{
-			TenantID: testLocalTenant, RunID: run.ID,
+			TenantID: testLocalTenant,
+			UserID:   testUserID, RunID: run.ID,
 			Status: RunStatusFailed, ErrorCode: "AGENT_FAILED",
 		})
 		results <- outcome{"fail", err}
@@ -487,7 +493,7 @@ func TestIntegrationFinishRunNormalizesText(t *testing.T) {
 		t.Fatalf("finished summary = %q, want trimmed", finished.AnalysisSummary)
 	}
 
-	result, err := st.GetRunResult(ctx, testLocalTenant, run.ID)
+	result, err := st.GetRunResult(ctx, testLocalTenant, testUserID, run.ID)
 	if err != nil {
 		t.Fatalf("GetRunResult() error = %v", err)
 	}

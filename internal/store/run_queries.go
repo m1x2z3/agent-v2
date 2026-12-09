@@ -9,7 +9,9 @@ import (
 )
 
 type ListRunsParams struct {
-	TenantID       string
+	TenantID string
+	// UserID 是可信身份中的访问者；会话必须属于该用户，Run 也必须属于该用户。
+	UserID         string
 	ConversationID string
 	Limit          int
 }
@@ -26,10 +28,12 @@ type RunSummary struct {
 
 // ListRuns returns at most Limit recent runs; it does not paginate all history.
 func (s *Store) ListRuns(ctx context.Context, params ListRunsParams) ([]RunSummary, error) {
-	params.TenantID = strings.TrimSpace(params.TenantID)
 	params.ConversationID = strings.TrimSpace(params.ConversationID)
 	if err := validateConversationQuery(params.TenantID, params.ConversationID); err != nil {
 		return nil, err
+	}
+	if !validIdentityID(params.UserID) {
+		return nil, invalidInput("user_id")
 	}
 	if params.Limit < 1 || params.Limit > maxQueryLimit {
 		return nil, invalidInput("limit")
@@ -43,17 +47,17 @@ func (s *Store) ListRuns(ctx context.Context, params ListRunsParams) ([]RunSumma
 	if s.pool == nil {
 		return nil, errors.New("store: list runs failed")
 	}
-	if err := s.requireConversation(opCtx, params.TenantID, params.ConversationID, "list runs"); err != nil {
+	if err := s.requireOwnedConversation(opCtx, params.TenantID, params.UserID, params.ConversationID, "list runs"); err != nil {
 		return nil, err
 	}
 
 	rows, err := s.pool.Query(opCtx, `
 		select id, status, model, coalesce(error_code, ''), created_at, finished_at
 		from agent_runs
-		where tenant_id = $1 and conversation_id = $2
+		where tenant_id = $1 and conversation_id = $2 and created_by = $3
 		order by created_at desc, id desc
-		limit $3`,
-		params.TenantID, params.ConversationID, params.Limit,
+		limit $4`,
+		params.TenantID, params.ConversationID, params.UserID, params.Limit,
 	)
 	if err != nil {
 		return nil, storeOpError(opCtx, "list runs")

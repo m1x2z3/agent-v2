@@ -25,7 +25,6 @@ import (
 
 // 只在显式开启后读取真实配置。Fake 入口不能经过此函数或继承真实凭据。
 func TestRealDocumentAnswerQuality(t *testing.T) {
-	skipBusinessHTTPAcceptance(t)
 	if os.Getenv("DOCUMENT_QUALITY_REAL_TEST") != "1" {
 		t.Skip("DOCUMENT_QUALITY_REAL_TEST is not enabled; real quality collection not run")
 	}
@@ -135,6 +134,7 @@ func TestRealDocumentAnswerQuality(t *testing.T) {
 	t.Cleanup(gateway.Close)
 	binary := buildRestartServer(t)
 	process := startRestartServer(t, &children, binary, isolatedDSN, gateway.URL, cfg.LLM.APIKey, cfg.LLM.Model,
+		qualityModelAccess(t, data),
 		"LLM_TIMEOUT="+cfg.LLM.Timeout.String(), "AGENT_REQUEST_TIMEOUT="+cfg.AgentRequestTimeout.String(),
 		"EMBEDDING_BASE_URL="+cfg.Embedding.BaseURL, "EMBEDDING_MODEL="+cfg.Embedding.Model,
 		"EMBEDDING_MODEL_DIGEST="+cfg.Embedding.Digest, "EMBEDDING_DIMENSIONS=1024",
@@ -157,7 +157,7 @@ func TestRealDocumentAnswerQuality(t *testing.T) {
 	if saveQualityArtifact(root, "metadata.json", metadata) != nil {
 		t.Fatal("save real quality environment metadata failed")
 	}
-	api := newRestartAPI(t, process.url)
+	api := newAuthorizedRestartAPI(t, process.url, fixtures)
 	api.client.Timeout = cfg.AgentRequestTimeout + 5*time.Second
 	api.client.Transport.(*http.Transport).DisableKeepAlives = true
 	results, collectErr := collectDocumentQuality(ctx, data, searcher, api, root, "real")

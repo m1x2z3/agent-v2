@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"agent-v2/internal/auth"
 	"agent-v2/internal/store"
@@ -87,7 +88,7 @@ func TestAuthenticationDebugFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	handler, err := NewAuthenticationHandler(login, identity, slog.New(slog.NewJSONHandler(&logs, nil)))
+	handler, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), nil, slog.New(slog.NewJSONHandler(&logs, nil)), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,10 +221,8 @@ func TestAuthenticationDebugFlow(t *testing.T) {
 	if fixture.reads() != before {
 		t.Fatal("不可信凭证触发查库")
 	}
+	// 业务路径现在会认证；无模型配置时认证通过后返回 MODEL_NOT_CONFIGURED。
 	request("POST", "/agent", `{"question":"private-question"}`, tokenA, 503)
-	if fixture.reads() != before {
-		t.Fatal("旧业务门禁调用了认证存储")
-	}
 }
 
 type loginServiceFunc func(context.Context, auth.LoginInput) (auth.LoginResult, error)
@@ -263,7 +262,7 @@ func TestAuthenticationHTTPFailures(t *testing.T) {
 					return auth.LoginResult{AccessToken: "private-token"}, tc.err
 				}),
 				identityServiceFunc(func(context.Context, string) (auth.CurrentIdentity, error) { return auth.CurrentIdentity{}, tc.err }),
-				slog.New(slog.NewJSONHandler(&logs, nil)))
+				newFakeConversationStore(), nil, slog.New(slog.NewJSONHandler(&logs, nil)), handlerTestConfig(time.Minute))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -301,7 +300,7 @@ func TestAuthenticationTransportValidation(t *testing.T) {
 		calls++
 		return auth.CurrentIdentity{}, nil
 	})
-	handler, err := NewAuthenticationHandler(login, identity, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	handler, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,10 +348,10 @@ func TestAuthenticationTransportValidation(t *testing.T) {
 	if token, err := bearerToken(http.Header{"authorization": {"bEaReR a.b-c_d"}}); err != nil || token != "a.b-c_d" {
 		t.Fatal("合法 Authorization 被拒绝")
 	}
-	if _, err := NewAuthenticationHandler(nil, identity, nil); err == nil {
+	if _, err := NewAuthenticationHandler(nil, identity, newFakeConversationStore(), nil, nil, handlerTestConfig(time.Minute)); err == nil {
 		t.Fatal("缺登录依赖被接受")
 	}
-	if _, err := NewAuthenticationHandler(login, nil, nil); err == nil {
+	if _, err := NewAuthenticationHandler(login, nil, newFakeConversationStore(), nil, nil, handlerTestConfig(time.Minute)); err == nil {
 		t.Fatal("缺身份依赖被接受")
 	}
 }

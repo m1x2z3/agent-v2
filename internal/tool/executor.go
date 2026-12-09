@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"time"
 
+	"agent-v2/internal/auth"
 	"agent-v2/internal/document"
 )
 
@@ -58,15 +59,45 @@ type Result struct {
 	Output json.RawMessage
 }
 
+// IdentityRechecker 在每次工具执行前重新读取当前账号、成员和角色；
+// 实现方必须是 auth.IdentityService，不能把登录时的身份快照当权限缓存。
+type IdentityRechecker interface {
+	Recheck(context.Context) (auth.CurrentIdentity, error)
+}
+
 // Executor 持有可信工具依赖，构造后不可变；Store 生命周期由调用方管理。
 type Executor struct {
 	now      func() time.Time
 	searcher *document.Searcher
+	identity IdentityRechecker
 }
 
-// NewExecutor 不联网；searcher 为 nil 时只提供时间工具，不回退内置语料。
-func NewExecutor(searcher *document.Searcher) *Executor {
-	return &Executor{now: time.Now, searcher: searcher}
+// NewExecutor 注入检索器与身份复查依赖。searcher 为 nil 时只提供时间工具，
+// 不回退内置语料；identity 为 nil 时所有工具拒绝执行，不提供匿名或 local 兜底。
+func NewExecutor(searcher *document.Searcher, identity IdentityRechecker) *Executor {
+	return &Executor{now: time.Now, searcher: searcher, identity: identity}
+}
+
+// authorize 在每次工具执行前复查当前身份，并用新身份判断本次操作权限。
+// 复查发生在模型给出工具意图之后、工具真正执行之前；不缓存结果。
+func (e *Executor) authorize(ctx context.Context, operation auth.Operation) (auth.CurrentIdentity, context.Context, error) {
+	if e == nil || e.identity == nil {
+		// 缺少复查依赖时默认拒绝，不沿用登录快照或 local 身份。
+		return auth.CurrentIdentity{}, ctx, auth.ErrUnauthenticated
+	}
+	identity, err := e.identity.Recheck(ctx)
+	if err != nil {
+		return auth.CurrentIdentity{}, ctx, err
+	}
+	// 使用本次查库得到的新身份继续授权；不能拿旧角色判断。
+	rechecked, err := auth.WithIdentity(ctx, identity)
+	if err != nil {
+		return auth.CurrentIdentity{}, ctx, err
+	}
+	if _, err := auth.Authorize(rechecked, operation); err != nil {
+		return auth.CurrentIdentity{}, ctx, err
+	}
+	return identity, rechecked, nil
 }
 
 // Definitions 返回可信工具目录的副本，调用方无法修改内部定义。
@@ -99,21 +130,40 @@ func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMe
 		return Result{}, fmt.Errorf("tool: %s: %w", truncateName(name), err)
 	}
 
+	// 先确认工具名合法，再在任何执行（包括时间工具）之前复查身份。
+	var operation auth.Operation
+	switch name {
+	case NameGetCurrentTime:
+		operation = auth.OperationRunAgent
+	case NameSearchProjectDocs:
+		if e.searcher == nil {
+			return Result{}, fmt.Errorf("%w: %s", ErrUnknownTool, NameSearchProjectDocs)
+		}
+		operation = auth.OperationSearchDocuments
+	default:
+		return Result{}, fmt.Errorf("%w: %q", ErrUnknownTool, truncateName(name))
+	}
+
+	identity, recheckedCtx, err := e.authorize(ctx, operation)
+	if err != nil {
+		return Result{}, fmt.Errorf("tool: %s: %w", truncateName(name), err)
+	}
+
 	var (
 		encoded json.RawMessage
-		err     error
+		execErr error
 	)
 
 	switch name {
 	case NameGetCurrentTime:
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, toolTimeout)
+		recheckedCtx, cancel = context.WithTimeout(recheckedCtx, toolTimeout)
 		defer cancel()
 		var output any
-		output, err = e.getCurrentTime(arguments)
-		if err == nil {
-			encoded, err = json.Marshal(output)
-			if err != nil {
+		output, execErr = e.getCurrentTime(arguments)
+		if execErr == nil {
+			encoded, execErr = json.Marshal(output)
+			if execErr != nil {
 				return Result{}, fmt.Errorf("%w: result could not be encoded", ErrToolFailed)
 			}
 			if len(encoded) > maxOutputBytes {
@@ -121,19 +171,15 @@ func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMe
 			}
 		}
 	case NameSearchProjectDocs:
-		if e.searcher == nil {
-			return Result{}, fmt.Errorf("%w: %s", ErrUnknownTool, NameSearchProjectDocs)
-		}
-		encoded, err = e.searchProjectDocs(ctx, arguments)
-	default:
-		return Result{}, fmt.Errorf("%w: %q", ErrUnknownTool, truncateName(name))
+		encoded, execErr = e.searchProjectDocs(recheckedCtx, arguments, identity.Membership.TenantID)
 	}
-	if err != nil {
-		return Result{}, err
+	if execErr != nil {
+		return Result{}, execErr
 	}
 
-	// 编码完成后仍检查父级预算，避免把取消中的结果交给下一轮模型。
-	if err := ctx.Err(); err != nil {
+	// 编码完成后仍检查本次执行预算（含时间工具自己的超时），
+	// 避免把已取消的结果交给下一轮模型。
+	if err := recheckedCtx.Err(); err != nil {
 		return Result{}, fmt.Errorf("tool: %s: %w", truncateName(name), err)
 	}
 

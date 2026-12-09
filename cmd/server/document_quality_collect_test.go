@@ -159,6 +159,9 @@ func qualityHTTP(ctx context.Context, api *restartAPI, method, path, key string,
 		return 0, nil, qualityHTTPError("internal")
 	}
 	request.Header.Set("Content-Type", "application/json")
+	if api.token != "" {
+		request.Header.Set("Authorization", "Bearer "+api.token)
+	}
 	if key != "" {
 		request.Header.Set("Idempotency-Key", key)
 	}

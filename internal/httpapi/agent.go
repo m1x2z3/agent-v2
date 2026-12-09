@@ -9,6 +9,8 @@ import (
 	"unicode/utf8"
 
 	"agent-v2/internal/agent"
+	"agent-v2/internal/auth"
+	"agent-v2/internal/document"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
 )
@@ -65,11 +67,20 @@ func (h *Handler) serveAgent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	h.handleAgent(scope, r)
+}
 
-	w = scope.recorder
+// handleAgent 在已认证的生产 scope 上执行；身份缺失时按未认证拒绝。
+func (h *Handler) handleAgent(scope *requestScope, r *http.Request) {
+	w := scope.recorder
 	state := scope.state
 	requestID := scope.requestID
 	ctx := scope.ctx
+	// 身份只从请求 Context 读取；Agent 入口和工具执行都会再次检查权限。
+	_, ok := scope.requireIdentity()
+	if !ok {
+		return
+	}
 
 	// MaxBytesReader 通过内部接口在写入方上做 requestTooLarge 标记，
 	// 必须传原始 ResponseWriter；recorder 会遮住该标记，导致服务端不知道
@@ -244,6 +255,35 @@ func classifyAgentFailure(ctx context.Context, err error) agentFailure {
 			Code:   codeRequestCanceled,
 			Stage:  failure.Stage,
 			Op:     failure.Op,
+		}
+	}
+
+	// 身份、成员关系或角色在本次执行中失效：返回稳定的 401/403，不归为上游故障。
+	switch {
+	case errors.Is(err, auth.ErrUnauthenticated):
+		return agentFailure{
+			Status: http.StatusUnauthorized, Code: codeUnauthenticated, Message: "authentication required",
+			Stage: failure.Stage, Op: failure.Op,
+		}
+	case errors.Is(err, auth.ErrTenantAccessDenied):
+		return agentFailure{
+			Status: http.StatusForbidden, Code: codeTenantAccessDenied, Message: "tenant access denied",
+			Stage: failure.Stage, Op: failure.Op,
+		}
+	case errors.Is(err, auth.ErrPermissionDenied):
+		return agentFailure{
+			Status: http.StatusForbidden, Code: codePermissionDenied, Message: "permission denied",
+			Stage: failure.Stage, Op: failure.Op,
+		}
+	case errors.Is(err, document.ErrModelAccessNotApproved):
+		return agentFailure{
+			Status: http.StatusForbidden, Code: "MODEL_ACCESS_NOT_APPROVED", Message: "document model access not approved",
+			Stage: failure.Stage, Op: failure.Op,
+		}
+	case errors.Is(err, auth.ErrIdentityOperation), errors.Is(err, auth.ErrIdentityService), errors.Is(err, auth.ErrIdentityContext):
+		return agentFailure{
+			Status: http.StatusInternalServerError, Code: codeInternalError, Message: "identity check failed",
+			Stage: failure.Stage, Op: failure.Op,
 		}
 	}
 

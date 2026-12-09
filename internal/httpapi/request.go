@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"agent-v2/internal/agent"
+	"agent-v2/internal/auth"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
 	"agent-v2/internal/tool"
@@ -105,6 +106,45 @@ func (h *Handler) beginJSONRequest(w http.ResponseWriter, r *http.Request, opts 
 	_ = http.NewResponseController(recorder.ResponseWriter).SetReadDeadline(deadline)
 
 	return scope, true
+}
+
+// prepareAuthenticatedJSON 在已认证的生产 scope 上补做 JSON POST 的
+// Content-Type 检查与连接读 deadline；沿用认证前建立的整请求预算。
+func (h *Handler) prepareAuthenticatedJSON(scope *requestScope, r *http.Request) bool {
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		closeUnreadBody(scope.recorder, r)
+		scope.state.code = codeUnsupportedMedia
+		writeError(scope.recorder, http.StatusUnsupportedMediaType, scope.requestID, "",
+			codeUnsupportedMedia, "content type must be application/json")
+		return false
+	}
+	// 使用实际 Context deadline，包含父请求可能更短的截止时间，不重新计时。
+	if deadline, ok := scope.ctx.Deadline(); ok {
+		_ = http.NewResponseController(scope.recorder.ResponseWriter).SetReadDeadline(deadline)
+	}
+	return true
+}
+
+// prepareAuthenticatedQuery 在已认证的生产 scope 上补做 GET 查询的
+// 空 body 检查；查询继续使用认证前建立的预算。
+func (h *Handler) prepareAuthenticatedQuery(scope *requestScope, r *http.Request) bool {
+	if r.ContentLength != 0 {
+		closeUnreadBody(scope.recorder, r)
+		scope.writeQueryError(store.ErrInvalidInput)
+		return false
+	}
+	return true
+}
+
+// requireIdentity 从本次请求 Context 读取可信身份；缺失时按未认证拒绝。
+// 生产请求由认证门禁写入身份，业务 Handler 不自行解析 Token 或回退 local。
+func (s *requestScope) requireIdentity() (auth.CurrentIdentity, bool) {
+	identity, ok := auth.IdentityFromContext(s.ctx)
+	if !ok {
+		s.writeAuthenticationError(auth.ErrUnauthenticated, auth.LoginResult{})
+		return auth.CurrentIdentity{}, false
+	}
+	return identity, true
 }
 
 // finish 释放请求 Context 并写出唯一的结束日志。

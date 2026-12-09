@@ -159,7 +159,7 @@ func TestDocumentModeCancellationAndDeadline(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					h.ServeHTTP(rec, req)
+					h.serveWithIdentity(rec, req)
 				}()
 				select {
 				case <-reached:

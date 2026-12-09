@@ -70,7 +70,7 @@ func TestRestrictedHandlerBusinessRoutes(t *testing.T) {
 	}
 	for _, line := range lines {
 		id, _ := line["request_id"].(string)
-		if line["msg"] != "authorization gate" || line["status"] != float64(503) ||
+		if line["msg"] != "business authorization" || line["status"] != float64(503) ||
 			line["code"] != codeAuthorizationNotReady || !seen[id] {
 			t.Fatal("gate log does not match the rejection")
 		}
@@ -179,7 +179,7 @@ func TestRestrictedHandlerMakesNoBusinessCalls(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		handler.serveWithIdentity(rec, req)
 		if rec.Code != tc.status {
 			t.Fatalf("component control status=%d, want %d", rec.Code, tc.status)
 		}

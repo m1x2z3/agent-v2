@@ -14,14 +14,6 @@ type identityService interface {
 	Authenticate(context.Context, string) (auth.CurrentIdentity, error)
 }
 
-// 私有类型键避免与外部中间件的字符串键冲突；这里只存已认证身份，不存原 Token。
-type authenticatedIdentityKey struct{}
-
-func identityFromContext(ctx context.Context) (auth.CurrentIdentity, bool) {
-	identity, ok := ctx.Value(authenticatedIdentityKey{}).(auth.CurrentIdentity)
-	return identity, ok
-}
-
 type identityResponse struct {
 	RequestID string     `json:"request_id"`
 	User      authUser   `json:"user"`
@@ -52,21 +44,14 @@ func (h *Handler) serveIdentity(w http.ResponseWriter, r *http.Request) {
 		scope.writeAuthenticationError(err, auth.LoginResult{})
 		return
 	}
-	// 仅在本次认证成功后覆盖私有身份键，调用方已有 Context 不能替代验签和查库。
-	r = r.WithContext(context.WithValue(scope.ctx, authenticatedIdentityKey{}, identity))
-	scope.writeIdentity(r)
+	// 本接口认证后直接返回身份，不需要跨层传递；只使用本次验签和查库的结果。
+	scope.writeIdentity(identity)
 }
 
-// 响应步骤只读取可信 Context，不从查询参数、请求头或 Cookie 拼装用户/团队。
-func (s *requestScope) writeIdentity(r *http.Request) {
-	if err := r.Context().Err(); err != nil {
+// 响应步骤显式接收认证结果，不从请求参数或已有 Context 中读取身份。
+func (s *requestScope) writeIdentity(identity auth.CurrentIdentity) {
+	if err := s.ctx.Err(); err != nil {
 		s.writeAuthenticationError(err, auth.LoginResult{})
-		return
-	}
-	identity, ok := identityFromContext(r.Context())
-	if !ok {
-		// 缺少身份说明内部调用链未完成认证，必须拒绝，不能回退到外部身份字段。
-		s.writeAuthenticationError(auth.ErrIdentityService, auth.LoginResult{})
 		return
 	}
 	writeJSON(s.recorder, http.StatusOK, identityResponse{

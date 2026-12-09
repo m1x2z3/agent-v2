@@ -19,11 +19,9 @@ import (
 	"time"
 
 	"agent-v2/internal/agent"
-	"agent-v2/internal/document"
 	"agent-v2/internal/embedding"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
-	"agent-v2/internal/tool"
 )
 
 var (
@@ -62,14 +60,11 @@ func TestAgentSearchFailureMapping(t *testing.T) {
 			if mode == "request timeout" {
 				requestTimeout = 500 * time.Millisecond
 			}
-			searcher, err := document.NewSearcher(&store.Store{}, embedding.Config{
+			searcher := newTestSearcher(t, &store.Store{}, embedding.Config{
 				BaseURL: fake.URL, Model: "bge-m3:latest",
 				Digest:     "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
 				Dimensions: 1024, Timeout: 10 * time.Second,
 			}, searchTimeout)
-			if err != nil {
-				t.Fatal(err)
-			}
 			arguments := `{"query":"private-query"}`
 			if mode == "invalid arguments" {
 				arguments = `{"query":"private-query","tenant_id":"other"}`
@@ -79,19 +74,19 @@ func TestAgentSearchFailureMapping(t *testing.T) {
 				`{"action":"call_tool","tool_name":"search_project_docs","arguments":`+arguments+`}`,
 				`{"action":"answer"}`, `{"answer":"must not be generated"}`,
 			)
-			runner, err := agent.New(context.Background(), client, tool.NewExecutor(searcher))
+			runner, err := agent.New(context.Background(), client, testToolExecutor(searcher))
 			if err != nil {
 				t.Fatal(err)
 			}
 			logger, logs := capturedLogger()
-			handler, err := NewHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(requestTimeout))
+			handler, err := newComponentHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(requestTimeout))
 			if err != nil {
 				t.Fatal(err)
 			}
 			req := httptest.NewRequest(http.MethodPost, agentPath, strings.NewReader(`{"question":"private-question"}`)).WithContext(ctx)
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			handler.serveWithIdentity(rec, req)
 			wantCalls := int32(1)
 			if mode == "invalid arguments" {
 				wantCalls = 0
@@ -125,14 +120,14 @@ func newTestHandler(t *testing.T, replies ...string) (*Handler, *fakeModel) {
 	t.Helper()
 
 	model, client := newFakeModel(t, replies...)
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
 
-	handler, err := NewHandler(runner, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(runner, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 	return handler, model
 }
@@ -147,7 +142,7 @@ func postAgent(t *testing.T, handler *Handler, contentType, body string) *httpte
 	}
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	handler.serveWithIdentity(rec, req)
 	return rec
 }
 
@@ -256,7 +251,7 @@ func TestAgentRejectsNonPost(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			req := httptest.NewRequest(method, agentPath, nil)
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			handler.serveWithIdentity(rec, req)
 
 			if rec.Code != http.StatusMethodNotAllowed {
 				t.Fatalf("status = %d, want 405", rec.Code)
@@ -378,14 +373,14 @@ func TestAgentAcceptsBoundaryQuestionLength(t *testing.T) {
 }
 
 func TestAgentReturns503WhenModelNotConfigured(t *testing.T) {
-	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
 	// 健康检查不受影响。
 	health := httptest.NewRecorder()
-	handler.ServeHTTP(health, httptest.NewRequest(http.MethodGet, healthPath, nil))
+	handler.serveWithIdentity(health, httptest.NewRequest(http.MethodGet, healthPath, nil))
 	if health.Code != http.StatusOK {
 		t.Fatalf("health status = %d, want 200", health.Code)
 	}
@@ -405,16 +400,16 @@ func TestAgentReturns503WhenModelNotConfigured(t *testing.T) {
 
 func TestNewHandlerRejectsNonPositiveTimeout(t *testing.T) {
 	for _, timeout := range []time.Duration{0, -time.Second} {
-		if _, err := NewHandler(nil, newFakeConversationStore(), nil, HandlerConfig{AgentRequestTimeout: timeout, PersistenceTimeout: time.Minute, RunModel: "deepseek-chat"}); err == nil {
-			t.Fatalf("NewHandler(timeout=%v) error = nil, want an error", timeout)
+		if _, err := newComponentHandler(nil, newFakeConversationStore(), nil, HandlerConfig{AgentRequestTimeout: timeout, PersistenceTimeout: time.Minute, RunModel: "deepseek-chat"}); err == nil {
+			t.Fatalf("newComponentHandler(timeout=%v) error = nil, want an error", timeout)
 		}
 	}
 }
 
 func TestNewHandlerUsesDefaultLoggerWhenNil(t *testing.T) {
-	handler, err := NewHandler(nil, newFakeConversationStore(), nil, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), nil, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 	if handler.logger == nil {
 		t.Fatal("logger = nil, want slog.Default()")
@@ -426,14 +421,14 @@ func newTestHandlerWithLogger(t *testing.T, logger *slog.Logger, replies ...stri
 	t.Helper()
 
 	model, client := newFakeModel(t, replies...)
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
 
-	handler, err := NewHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 	return handler, model
 }
@@ -485,13 +480,13 @@ func TestAgentErrorMapping(t *testing.T) {
 			model.statuses = tc.statuses
 			model.mu.Unlock()
 
-			runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+			runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 			if err != nil {
 				t.Fatalf("agent.New() error = %v, want nil", err)
 			}
-			handler, err := NewHandler(runner, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
+			handler, err := newComponentHandler(runner, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 			if err != nil {
-				t.Fatalf("NewHandler() error = %v, want nil", err)
+				t.Fatalf("newComponentHandler() error = %v, want nil", err)
 			}
 
 			rec := postAgent(t, handler, "application/json", `{"question":"问题"}`)
@@ -564,14 +559,14 @@ func TestAgentRequestTimeout(t *testing.T) {
 		t.Fatalf("llm.NewClient() error = %v, want nil", err)
 	}
 
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
 
-	handler, err := NewHandler(runner, newFakeConversationStore(), discardLogger(), handlerTestConfig(50*time.Millisecond))
+	handler, err := newComponentHandler(runner, newFakeConversationStore(), discardLogger(), handlerTestConfig(50*time.Millisecond))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
 	begin := time.Now()
@@ -625,15 +620,15 @@ func TestAgentClientCancellation(t *testing.T) {
 		t.Fatalf("llm.NewClient() error = %v, want nil", err)
 	}
 
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
 
 	logger, buffer := capturedLogger()
-	handler, err := NewHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -647,7 +642,7 @@ func TestAgentClientCancellation(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handler.ServeHTTP(rec, req)
+		handler.serveWithIdentity(rec, req)
 	}()
 
 	select {
@@ -682,9 +677,9 @@ func TestAgentClientCancellation(t *testing.T) {
 func TestAgentIDGenerationFailure(t *testing.T) {
 	t.Run("request id failure", func(t *testing.T) {
 		logger, buffer := capturedLogger()
-		handler, err := NewHandler(nil, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
+		handler, err := newComponentHandler(nil, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
 		if err != nil {
-			t.Fatalf("NewHandler() error = %v, want nil", err)
+			t.Fatalf("newComponentHandler() error = %v, want nil", err)
 		}
 		handler.newRequestID = func() (string, error) { return "", errors.New("random source failed") }
 
@@ -786,13 +781,13 @@ func TestAgentWritesSingleEndLog(t *testing.T) {
 		model.statuses = []int{http.StatusInternalServerError}
 		model.mu.Unlock()
 
-		runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+		runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 		if err != nil {
 			t.Fatalf("agent.New() error = %v, want nil", err)
 		}
-		handler, err := NewHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
+		handler, err := newComponentHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
 		if err != nil {
-			t.Fatalf("NewHandler() error = %v, want nil", err)
+			t.Fatalf("newComponentHandler() error = %v, want nil", err)
 		}
 
 		rec := postAgent(t, handler, "application/json", `{"question":"问题"}`)
@@ -849,13 +844,13 @@ func TestAgentConcurrentRequestsAreIsolated(t *testing.T) {
 		}
 	}
 
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
-	handler, err := NewHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
 	const requests = 8
@@ -924,16 +919,16 @@ type failingReader struct{}
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
 
 func TestAgentRequestBodyReadError(t *testing.T) {
-	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
 	req := httptest.NewRequest(http.MethodPost, agentPath, failingReader{})
 	req.Header.Set("Content-Type", "application/json")
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	handler.serveWithIdentity(rec, req)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", rec.Code)
@@ -942,9 +937,9 @@ func TestAgentRequestBodyReadError(t *testing.T) {
 }
 
 func TestAgentRejectsMalformedContentType(t *testing.T) {
-	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
 	rec := postAgent(t, handler, `application/json; charset="`, `{"question":"问题"}`)
@@ -986,13 +981,13 @@ func TestAgentUpstream408IsTimeout(t *testing.T) {
 	model.statuses = []int{http.StatusRequestTimeout}
 	model.mu.Unlock()
 
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
-	handler, err := NewHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(runner, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
 	rec := postAgent(t, handler, "application/json", `{"question":"问题"}`)
@@ -1019,7 +1014,7 @@ func TestAgentIgnoresClientRequestID(t *testing.T) {
 	req.Header.Set(requestIDHeader, "req_client_supplied")
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	handler.serveWithIdentity(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -1115,7 +1110,7 @@ func TestAgentRouteIgnoresQueryString(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	handler.serveWithIdentity(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -1159,12 +1154,12 @@ func TestClassifyAgentErrorUsesRequestContext(t *testing.T) {
 
 func TestAgentSlowRequestBodyIsBoundedByRequestTimeout(t *testing.T) {
 	logger, buffer := capturedLogger()
-	handler, err := NewHandler(nil, newFakeConversationStore(), logger, handlerTestConfig(100*time.Millisecond))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), logger, handlerTestConfig(100*time.Millisecond))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 	t.Cleanup(server.Close)
 
 	conn, err := net.Dial("tcp", server.Listener.Addr().String())
@@ -1204,12 +1199,12 @@ func TestAgentSlowRequestBodyIsBoundedByRequestTimeout(t *testing.T) {
 
 func TestAgentCanceledDuringBodyReadWritesNoResponse(t *testing.T) {
 	logger, buffer := capturedLogger()
-	handler, err := NewHandler(nil, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 	t.Cleanup(server.Close)
 
 	conn, err := net.Dial("tcp", server.Listener.Addr().String())
@@ -1250,13 +1245,13 @@ func TestRequestIDFailureDoesNotWaitForUnreadBody(t *testing.T) {
 	// request ID 生成失败发生在方法/Content-Type 校验和读 deadline 之前，
 	// 必须同样对未消费 body 关闭连接，否则 500 会卡在 net/http 的自动 drain 上。
 	logger, _ := capturedLogger()
-	handler, err := NewHandler(nil, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), logger, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 	handler.newRequestID = func() (string, error) { return "", errors.New("random source failed") }
 
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 	t.Cleanup(server.Close)
 
 	conn, reader := dialRequest(t, server, "POST /agent HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"que")

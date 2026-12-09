@@ -133,16 +133,9 @@ func TestIntegrationAuthenticationLifecycle(t *testing.T) {
 	if err := fixtures.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	// 在初始化前留下旧 local 业务数据，后续逐字节快照比较，不能偷偷迁移归属。
-	if _, err := fixtures.CreateConversation(t.Context(), store.CreateConversationParams{TenantID: "local", ID: "legacy-auth-conversation", Title: "private-legacy-title"}); err != nil {
-		t.Fatal(err)
-	}
-	var legacyBefore, legacyAfter []byte
-	if err := observer.QueryRow(t.Context(), `select jsonb_agg(to_jsonb(c)) from conversations c`).Scan(&legacyBefore); err != nil {
-		t.Fatal(err)
-	}
 	admin := buildAuthenticationAdmin(t)
 	authenticationAdmin(t, admin, isolated, false, "create-user", "-username", "early")
+	authenticationAdmin(t, admin, isolated, false, "claim-local-conversations")
 	owner := authenticationAdmin(t, admin, isolated, true, "bootstrap", "-username", "synthetic-owner", "-tenant-name", "Private Local")
 	ownerID, ok := owner["user_id"].(string)
 	if !ok || len(ownerID) != 32 {
@@ -157,6 +150,22 @@ func TestIntegrationAuthenticationLifecycle(t *testing.T) {
 	authenticationAdmin(t, admin, isolated, true, "create-tenant", "-tenant-id", "team-b", "-tenant-name", "Private B", "-created-by", ownerID)
 	authenticationAdmin(t, admin, isolated, true, "set-membership", "-user-id", userID, "-tenant-id", "local", "-role", "developer")
 	authenticationAdmin(t, admin, isolated, true, "set-membership", "-user-id", userID, "-tenant-id", "team-b", "-role", "viewer")
+	for i := 0; i < 2; i++ {
+		claimed := authenticationAdmin(t, admin, isolated, true, "claim-local-conversations")
+		if claimed["conversations"] != float64(0) || claimed["runs"] != float64(0) {
+			t.Fatal("空库认领或重复认领返回非零数量")
+		}
+	}
+	// 初始化后创建归属 Owner 的业务数据，后续逐字节快照比较，不能因认证流程被改写。
+	if _, err := fixtures.CreateConversation(t.Context(), store.CreateConversationParams{
+		TenantID: "local", UserID: ownerID, ID: "legacy-auth-conversation", Title: "private-legacy-title",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var legacyBefore, legacyAfter []byte
+	if err := observer.QueryRow(t.Context(), `select jsonb_agg(to_jsonb(c)) from conversations c`).Scan(&legacyBefore); err != nil {
+		t.Fatal(err)
+	}
 	var upstreamCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { upstreamCalls.Add(1); w.WriteHeader(503) }))
 	defer upstream.Close()
@@ -212,7 +221,7 @@ func TestIntegrationAuthenticationLifecycle(t *testing.T) {
 	me(200)
 	before := restartDBSnapshot(t, observer)
 	authenticationRequest(t, process.url, "POST", "/agent", token, map[string]string{"question": "private-question"}, 503)
-	authenticationRequest(t, process.url, "GET", "/conversations/legacy-auth-conversation", token, nil, 503)
+	authenticationRequest(t, process.url, "GET", "/conversations/legacy-auth-conversation", token, nil, 404)
 	restartEqual(t, "authenticated gate database", restartDBSnapshot(t, observer), before)
 	process.stop(t)
 	process = startRestartServer(t, &children, binary, isolated, upstream.URL, "", restartModel, "AUTH_JWT_SECRET=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")

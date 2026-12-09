@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
 	"agent-v2/internal/embedding"
 	"agent-v2/internal/llm"
@@ -61,14 +62,14 @@ func TestBuildAgentDoesNotProbeDependencies(t *testing.T) {
 	defer fake.Close()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := agentBuildConfig(fake.URL)
-	runner, err := buildAgent(context.Background(), cfg, &store.Store{}, logger)
+	runner, err := buildAgent(context.Background(), cfg, &store.Store{}, nil, logger)
 	if err != nil || runner == nil || calls.Load() != 0 {
 		t.Fatal("construction probed external dependencies")
 	}
 	// 无 Key 时甚至不校验 Searcher 的模型身份或 Store，健康与查询不依赖它。
 	cfg.LLM.APIKey = " \t "
 	cfg.Embedding.Model = "private-invalid"
-	runner, err = buildAgent(context.Background(), cfg, nil, logger)
+	runner, err = buildAgent(context.Background(), cfg, nil, nil, logger)
 	if err != nil || runner != nil || calls.Load() != 0 {
 		t.Fatal("unconfigured agent constructed a searcher")
 	}
@@ -96,7 +97,7 @@ func TestBuildAgentRejectsInvalidSearchConfiguration(t *testing.T) {
 			case "embedding timeout":
 				cfg.Embedding.Timeout = 0
 			}
-			runner, err := buildAgent(context.Background(), cfg, st, logger)
+			runner, err := buildAgent(context.Background(), cfg, st, nil, logger)
 			if runner != nil || err == nil || strings.Contains(err.Error(), "private-") {
 				t.Fatal("invalid search configuration accepted or leaked")
 			}
@@ -132,16 +133,46 @@ func TestBuildAgentWiresSearchDependency(t *testing.T) {
 	}))
 	defer fake.Close()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	runner, err := buildAgent(context.Background(), agentBuildConfig(fake.URL), &store.Store{}, logger)
+	cfg := agentBuildConfig(fake.URL)
+	cfg.DocumentModelAccessAllowlist = testModelAccessAllowlist(t)
+	runner, err := buildAgent(context.Background(), cfg, &store.Store{}, testRechecker{}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 供应商身份查询在访问 Store 前失败，能以零数据库依赖证明 server 的真实接线。
-	result, err := runner.Run(context.Background(), "请检索文档")
+	ctx, err := auth.WithIdentity(context.Background(), auth.CurrentIdentity{
+		UserID: "user-1", Username: "tester",
+		Membership: store.Membership{TenantID: "local", TenantName: "team", Role: store.RoleDeveloper},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := runner.Run(ctx, "请检索文档")
 	var modelErr *embedding.Error
 	if !errors.Is(err, tool.ErrToolFailed) || !errors.As(err, &modelErr) ||
 		modelErr.Code != embedding.CodeRateLimited || modelCalls.Load() != 2 || searchCalls.Load() != 1 ||
 		result.Answer.Answer != "" || result.ToolCalls != nil {
 		t.Fatal("server did not wire the configured searcher or failed to stop after tool failure")
 	}
+}
+
+type testRechecker struct{}
+
+func (testRechecker) Recheck(context.Context) (auth.CurrentIdentity, error) {
+	return auth.CurrentIdentity{
+		UserID: "user-1", Username: "tester",
+		Membership: store.Membership{TenantID: "local", TenantName: "team", Role: store.RoleDeveloper},
+	}, nil
+}
+
+// testModelAccessAllowlist 从环境加载一份批准当前测试团队的版本。
+func testModelAccessAllowlist(t *testing.T) *config.DocumentModelAccessAllowlist {
+	t.Helper()
+	t.Setenv("DOCUMENT_MODEL_ACCESS_ALLOWLIST",
+		`[{"tenant_id":"local","document_id":"doc-1","version_id":"`+strings.Repeat("a", 64)+`"}]`)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg.DocumentModelAccessAllowlist
 }

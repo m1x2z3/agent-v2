@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"agent-v2/internal/config"
 	"agent-v2/internal/document"
 	"agent-v2/internal/embedding"
 	"agent-v2/internal/store"
@@ -87,11 +89,19 @@ func searchTestExecutor(t *testing.T, st *store.Store, f *searchFake, timeout ti
 		// 未打开的 Store 仅用于参数/模型故障测试；到达数据库阶段必须失败而非空成功。
 		st = &store.Store{}
 	}
-	s, err := document.NewSearcher(st, f.config(), timeout)
+	if os.Getenv("DOCUMENT_MODEL_ACCESS_ALLOWLIST") == "" {
+		t.Setenv("DOCUMENT_MODEL_ACCESS_ALLOWLIST",
+			`[{"tenant_id":"local","document_id":"doc-1","version_id":"`+strings.Repeat("a", 64)+`"}]`)
+	}
+	cfg, err := config.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewExecutor(s)
+	s, err := document.NewSearcherWithModelAccess(st, f.config(), timeout, cfg.DocumentModelAccessAllowlist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewExecutor(s, testRechecker{})
 }
 
 func TestSearchRejectsInvalidArgumentsBeforeIO(t *testing.T) {
@@ -108,7 +118,7 @@ func TestSearchRejectsInvalidArgumentsBeforeIO(t *testing.T) {
 		strings.Repeat(`{"a":`, 40) + "1" + strings.Repeat("}", 40),
 		`{"query":}`, `{"query":"x"} trailing`,
 	} {
-		result, err := executor.Invoke(context.Background(), NameSearchProjectDocs, json.RawMessage(raw))
+		result, err := executor.Invoke(authedContext(), NameSearchProjectDocs, json.RawMessage(raw))
 		requireToolError(t, err, ErrInvalidArguments)
 		if result.Output != nil || strings.Contains(err.Error(), "private-") {
 			t.Fatal("invalid search returned output or leaked an argument")
@@ -126,7 +136,7 @@ func TestSearchValidBoundariesReachStore(t *testing.T) {
 		raw, _ := json.Marshal(searchArguments{Query: query})
 		// 参数总字节数恰好达到上限，尾部 JSON 空白合法。
 		raw = append(raw, []byte(strings.Repeat(" ", maxArgumentBytes-len(raw)))...)
-		result, err := executor.Invoke(context.Background(), NameSearchProjectDocs, raw)
+		result, err := executor.Invoke(authedContext(), NameSearchProjectDocs, raw)
 		requireToolError(t, err, ErrToolFailed)
 		var modelErr *embedding.Error
 		if errors.As(err, &modelErr) || result.Output != nil {
@@ -148,7 +158,7 @@ func TestSearchFailuresPreserveClassification(t *testing.T) {
 			_, _ = w.Write([]byte("private-supplier-body"))
 		})
 		executor := searchTestExecutor(t, nil, f, time.Minute)
-		result, err := executor.Invoke(context.Background(), NameSearchProjectDocs, json.RawMessage(`{"query":"private-query"}`))
+		result, err := executor.Invoke(authedContext(), NameSearchProjectDocs, json.RawMessage(`{"query":"private-query"}`))
 		requireToolError(t, err, ErrToolFailed)
 		var modelErr *embedding.Error
 		if !errors.As(err, &modelErr) || modelErr.HTTPStatus != status || result.Output != nil ||
@@ -173,7 +183,7 @@ func TestSearchFailuresPreserveClassification(t *testing.T) {
 func TestSearchCancellationAndBudget(t *testing.T) {
 	for _, mode := range []string{"before", "cancel", "parent", "searcher"} {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(authedContext())
 			defer cancel()
 			total := 10 * time.Second
 			if mode == "before" {
@@ -224,7 +234,7 @@ func TestSearchIsNotLimitedToTwoSeconds(t *testing.T) {
 		}
 	})
 	executor := searchTestExecutor(t, nil, f, 10*time.Second)
-	_, err := executor.Invoke(context.Background(), NameSearchProjectDocs, json.RawMessage(`{"query":"x"}`))
+	_, err := executor.Invoke(authedContext(), NameSearchProjectDocs, json.RawMessage(`{"query":"x"}`))
 	var modelErr *embedding.Error
 	if !errors.Is(err, ErrToolFailed) || !errors.As(err, &modelErr) ||
 		modelErr.HTTPStatus != http.StatusServiceUnavailable || errors.Is(err, context.DeadlineExceeded) {

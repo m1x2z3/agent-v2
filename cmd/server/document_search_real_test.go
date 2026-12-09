@@ -25,7 +25,6 @@ const agentRealOllamaURL = "http://127.0.0.1:11434"
 
 // 与自动模式共用显式开关；恢复验收后，开启但缺少数据库或真实 Ollama 必须失败，不能回退 Fake。
 func TestRealDocumentAnswerAcceptance(t *testing.T) {
-	skipBusinessHTTPAcceptance(t)
 	switch os.Getenv("AGENT_DOCUMENT_SEARCH_REAL_TEST") {
 	case "", "0":
 		t.Skip("AGENT_DOCUMENT_SEARCH_REAL_TEST=1 is required; real document answer acceptance not run")
@@ -38,7 +37,6 @@ func TestRealDocumentAnswerAcceptance(t *testing.T) {
 
 // 本用例只在显式开启时调用本机真实 Ollama，对话模型仍为有限脚本 Fake。
 func TestRealAgentDocumentSearchAcceptance(t *testing.T) {
-	skipBusinessHTTPAcceptance(t)
 	switch os.Getenv("AGENT_DOCUMENT_SEARCH_REAL_TEST") {
 	case "", "0":
 		t.Skip("AGENT_DOCUMENT_SEARCH_REAL_TEST=1 is required; real Agent/Ollama acceptance not run")
@@ -98,6 +96,7 @@ func TestRealAgentDocumentSearchAcceptance(t *testing.T) {
 	dialogue := httptest.NewServer(upstream)
 	t.Cleanup(dialogue.Close)
 	environment := []string{
+		fixtureModelAccess(t, cfg, map[string]string{"real-agent-doc": source}),
 		"EMBEDDING_BASE_URL=" + relay.URL, "EMBEDDING_MODEL=" + cfg.Model,
 		"EMBEDDING_MODEL_DIGEST=" + cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
 		"EMBEDDING_TIMEOUT=90s", "DOCUMENT_SEARCH_TIMEOUT=120s", "AGENT_REQUEST_TIMEOUT=150s",
@@ -142,7 +141,7 @@ func TestRealAgentDocumentSearchAcceptance(t *testing.T) {
 	}
 	upstream.prepare(t, expected, "")
 	documentsBefore := documentAgentTables(restartDBSnapshot(t, observer))
-	api := newRestartAPI(t, first.url)
+	api := newAuthorizedRestartAPI(t, first.url, fixtures)
 	api.client.Timeout = 3 * time.Minute
 	conversation := api.request(t, http.MethodPost, "/conversations", "", map[string]any{"title": restartTitle}, 201)
 	base := "/conversations/" + restartString(t, conversation, "id")
@@ -168,7 +167,7 @@ func TestRealAgentDocumentSearchAcceptance(t *testing.T) {
 	gateway.assertCounts(t, agentOllamaCounts{version: 1, tags: 5, embeds: 4})
 	upstream.assertCounts(t, documentAgentCounts{dialogue: 4})
 	runID := restartString(t, created, "run_id")
-	result, err := fixtures.GetRunResult(t.Context(), "local", runID)
+	result, err := fixtures.GetRunResult(t.Context(), "local", "user-1", runID)
 	if err != nil || len(result.ToolCalls) != 1 {
 		t.Fatal("read real search persisted result failed")
 	}
@@ -195,7 +194,7 @@ func TestRealAgentDocumentSearchAcceptance(t *testing.T) {
 	first.stop(t)
 	for generation, key := range []string{restartKey, ""} {
 		process := startRestartServer(t, &children, binary, isolatedDSN, dialogue.URL, key, restartModel+"-changed", environment...)
-		api = newRestartAPI(t, process.url)
+		api = newAuthorizedRestartAPI(t, process.url, fixtures)
 		for i, path := range paths {
 			restartEqual(t, "real search restart snapshot",
 				withoutRestartRequestID(api.request(t, http.MethodGet, path, "", nil, 200)), baseline[i])

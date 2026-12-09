@@ -23,7 +23,7 @@ func postConversation(t *testing.T, handler *Handler, path, contentType, body st
 		req.Header.Set("Content-Type", contentType)
 	}
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	handler.serveWithIdentity(rec, req)
 	return rec
 }
 
@@ -64,8 +64,8 @@ func TestCreateConversationSuccess(t *testing.T) {
 	if !ok {
 		t.Fatal("store was not called")
 	}
-	if params.TenantID != localTenantID {
-		t.Fatalf("tenant = %q, want %q", params.TenantID, localTenantID)
+	if params.TenantID != "local" {
+		t.Fatalf("tenant = %q, want %q", params.TenantID, "local")
 	}
 
 	// 201 而不是 200。
@@ -154,7 +154,7 @@ func TestConversationRoutesRejectBadMethodAndMediaType(t *testing.T) {
 	for _, path := range []string{conversationsPath, "/conversations/conv_1/messages"} {
 		req := httptest.NewRequest(http.MethodDelete, path, nil)
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		handler.serveWithIdentity(rec, req)
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("%s: status = %d, want 405", path, rec.Code)
 		}
@@ -172,7 +172,7 @@ func TestConversationRoutesRejectBadMethodAndMediaType(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
 		req.Header.Set("Content-Type", "text/plain")
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		handler.serveWithIdentity(rec, req)
 		if rec.Code != http.StatusUnsupportedMediaType {
 			t.Fatalf("%s: status = %d, want 415", path, rec.Code)
 		}
@@ -191,7 +191,7 @@ func TestConversationRoutesRejectBadMethodAndMediaType(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		handler.serveWithIdentity(rec, req)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("%s: status = %d, want 404", path, rec.Code)
 		}
@@ -247,7 +247,7 @@ func TestAppendMessageSuccess(t *testing.T) {
 	if !ok {
 		t.Fatal("store was not called")
 	}
-	if params.TenantID != localTenantID || params.ConversationID != "conv_1" || params.Role != store.MessageRoleUser {
+	if params.TenantID != "local" || params.ConversationID != "conv_1" || params.Role != store.MessageRoleUser {
 		t.Fatalf("params = %+v, want local tenant, conversation conv_1, user role", params)
 	}
 }
@@ -398,11 +398,11 @@ func TestConversationIDGenerationFailures(t *testing.T) {
 }
 
 func TestNewHandlerRejectsBadConversationDependencies(t *testing.T) {
-	if _, err := NewHandler(nil, nil, discardLogger(), handlerTestConfig(time.Minute)); err == nil {
-		t.Fatal("NewHandler(nil store) error = nil, want an error")
+	if _, err := newComponentHandler(nil, nil, discardLogger(), handlerTestConfig(time.Minute)); err == nil {
+		t.Fatal("newComponentHandler(nil store) error = nil, want an error")
 	}
-	if _, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: 0, RunModel: "deepseek-chat"}); err == nil {
-		t.Fatal("NewHandler(zero persistence timeout) error = nil, want an error")
+	if _, err := newComponentHandler(nil, newFakeConversationStore(), discardLogger(), HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: 0, RunModel: "deepseek-chat"}); err == nil {
+		t.Fatal("newComponentHandler(zero persistence timeout) error = nil, want an error")
 	}
 }
 
@@ -410,7 +410,7 @@ func TestNewHandlerRejectsBadConversationDependencies(t *testing.T) {
 // 未消费 body 的提前响应不会被 net/http 自动 drain 卡住。
 func TestConversationEarlyResponsesDoNotWaitForUnreadBody(t *testing.T) {
 	handler := newConversationTestHandler(t, newFakeConversationStore())
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 	t.Cleanup(server.Close)
 
 	cases := []struct {
@@ -499,9 +499,9 @@ func TestAppendMessageMapsStoreNotFound(t *testing.T) {
 func TestConversationRequestWritesOneEndLog(t *testing.T) {
 	logger, buffer := capturedLogger()
 	fake := newFakeConversationStore()
-	handler, err := NewHandler(nil, fake, logger, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, fake, logger, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v", err)
+		t.Fatalf("newComponentHandler() error = %v", err)
 	}
 
 	rec := postConversation(t, handler, conversationsPath, "application/json", `{"title":"x"}`)
@@ -527,12 +527,12 @@ func TestConversationRequestWritesOneEndLog(t *testing.T) {
 func TestConversationCancelDuringBodyReadWritesNoResponse(t *testing.T) {
 	logger, buffer := capturedLogger()
 	fake := newFakeConversationStore()
-	handler, err := NewHandler(nil, fake, logger, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, fake, logger, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v", err)
+		t.Fatalf("newComponentHandler() error = %v", err)
 	}
 
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 	t.Cleanup(server.Close)
 
 	conn, err := net.Dial("tcp", server.Listener.Addr().String())

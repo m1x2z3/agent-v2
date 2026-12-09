@@ -30,7 +30,8 @@ func createQueryRun(t *testing.T, st *Store, tenant, conversation, key string, s
 			code = "REQUEST_CANCELED"
 		}
 		run, err = st.FailRun(context.Background(), FailRunParams{
-			TenantID: tenant, RunID: run.ID, Status: status, ErrorCode: code,
+			TenantID: tenant,
+			UserID:   testUserID, RunID: run.ID, Status: status, ErrorCode: code,
 			ErrorStage: "analysis", ErrorOp: "model",
 		})
 	case RunStatusRunning:
@@ -64,12 +65,16 @@ func TestIntegrationListRunsStatesOrderAndReadOnly(t *testing.T) {
 		}}, expected...)
 	}
 	before := queryBusinessSnapshot(t, st)
-	got, err := st.ListRuns(ctx, ListRunsParams{TenantID: " local ", ConversationID: " query ", Limit: 100})
+	if _, err := st.ListRuns(ctx, ListRunsParams{TenantID: " local ", UserID: testUserID, ConversationID: "query", Limit: 100}); !errors.Is(err, ErrConversationNotFound) {
+		t.Fatal("团队身份被修剪后匹配")
+	}
+	got, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local",
+		UserID: testUserID, ConversationID: " query ", Limit: 100})
 	if err != nil || !equalRunSummaries(got, expected) {
 		t.Fatalf("runs = %+v, error=%v, want %+v", got, err, expected)
 	}
 	for _, run := range got {
-		result, err := st.GetRunResult(ctx, "local", run.ID)
+		result, err := st.GetRunResult(ctx, "local", testUserID, run.ID)
 		if err != nil || result.Run.Status != run.Status || result.Run.Model != run.Model ||
 			result.Run.ErrorCode != run.ErrorCode || !equalQueryTime(result.Run.FinishedAt, run.FinishedAt) {
 			t.Fatalf("summary/detail mismatch for %s: %+v, %v", run.ID, result, err)
@@ -88,7 +93,7 @@ func TestIntegrationListRunsStatesOrderAndReadOnly(t *testing.T) {
 					return
 				}
 			}
-			runs, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", ConversationID: "query", Limit: 100})
+			runs, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", UserID: testUserID, ConversationID: "query", Limit: 100})
 			if err != nil || !equalRunSummaries(runs, expected) {
 				failures <- fmt.Errorf("concurrent ListRuns mismatch: %v", err)
 				return
@@ -102,7 +107,7 @@ func TestIntegrationListRunsStatesOrderAndReadOnly(t *testing.T) {
 	for err := range failures {
 		t.Error(err)
 	}
-	again, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", ConversationID: "query", Limit: 100})
+	again, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", UserID: testUserID, ConversationID: "query", Limit: 100})
 	if err != nil || !equalRunSummaries(again, expected) {
 		t.Fatalf("later read changed: %+v, %v", again, err)
 	}
@@ -150,7 +155,7 @@ func TestIntegrationListRunsLimitAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, limit := range []int{1, 20, 100} {
-		runs, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", ConversationID: "query", Limit: limit})
+		runs, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", UserID: testUserID, ConversationID: "query", Limit: limit})
 		if err != nil || len(runs) != limit {
 			t.Fatalf("limit %d: len=%d error=%v", limit, len(runs), err)
 		}
@@ -161,17 +166,18 @@ func TestIntegrationListRunsLimitAndIsolation(t *testing.T) {
 			}
 		}
 	}
-	other, err := st.ListRuns(ctx, ListRunsParams{TenantID: "other", ConversationID: "query", Limit: 100})
+	other, err := st.ListRuns(ctx, ListRunsParams{TenantID: "other",
+		UserID: testUserID, ConversationID: "query", Limit: 100})
 	if err != nil || len(other) != 1 || other[0].ID != "run_100" || other[0].Model != "other-model" ||
 		other[0].Status != RunStatusFailed || other[0].ErrorCode != "AGENT_FAILED" {
 		t.Fatalf("other tenant query = %+v, %v", other, err)
 	}
-	empty, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", ConversationID: "empty", Limit: 100})
+	empty, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", UserID: testUserID, ConversationID: "empty", Limit: 100})
 	if err != nil || empty == nil || len(empty) != 0 {
 		t.Fatalf("empty conversation = %+v, %v", empty, err)
 	}
 	for _, id := range []string{"private", "missing"} {
-		runs, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", ConversationID: id, Limit: 100})
+		runs, err := st.ListRuns(ctx, ListRunsParams{TenantID: "local", UserID: testUserID, ConversationID: id, Limit: 100})
 		if !errors.Is(err, ErrConversationNotFound) || runs != nil {
 			t.Fatalf("%s: runs=%+v error=%v, want nil and not found", id, runs, err)
 		}

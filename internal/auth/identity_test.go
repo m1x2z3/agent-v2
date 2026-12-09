@@ -80,6 +80,61 @@ func TestIdentityLifecycleWithControlledClock(t *testing.T) {
 
 type verifierFunc func(string) (TokenIdentity, error)
 
+// 复查必须读取新状态，不能继续沿用 Context 中的旧角色，也不重新验签。
+func TestRecheckCurrentIdentity(t *testing.T) {
+	member := store.Membership{TenantID: " team ", Role: store.RoleAdmin}
+	st := &identityStoreStub{value: store.UserIdentity{UserID: " user ", Membership: &member}}
+	s, err := NewIdentityService(st, verifierFunc(func(string) (TokenIdentity, error) {
+		t.Fatal("复查不应重新验签")
+		return TokenIdentity{}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := WithIdentity(t.Context(), CurrentIdentity{UserID: " user ", Membership: member})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func()
+		want   error
+		role   store.MembershipRole
+	}{
+		{"initial", func() {}, nil, store.RoleAdmin},
+		{"downgrade", func() { member.Role = store.RoleViewer }, nil, store.RoleViewer},
+		{"removed", func() { st.value.Membership = nil }, ErrTenantAccessDenied, ""},
+		{"disabled", func() { st.value.Disabled = true }, ErrUnauthenticated, ""},
+		{"restored", func() { st.value.Disabled = false; st.value.Membership = &member; member.Role = store.RoleDeveloper }, nil, store.RoleDeveloper},
+		{"database failure", func() { st.err = errors.New("private database diagnostic") }, ErrIdentityOperation, ""},
+		{"bad tenant", func() { st.err = nil; member.TenantID = "team" }, ErrIdentityOperation, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.change()
+			before := st.calls
+			got, err := s.Recheck(ctx)
+			if !errors.Is(err, tc.want) || st.calls != before+1 || st.user != " user " || st.tenant != " team " {
+				t.Fatalf("复查分类、调用次数或身份键不符: %v", err)
+			}
+			if tc.want == nil && got.Membership.Role != tc.role {
+				t.Fatal("未采用数据库当前角色")
+			}
+			if tc.want != nil && got != (CurrentIdentity{}) {
+				t.Fatal("失败返回部分身份")
+			}
+		})
+	}
+	before := st.calls
+	if _, err := s.Recheck(t.Context()); !errors.Is(err, ErrUnauthenticated) || st.calls != before {
+		t.Fatal("缺少可信身份仍查库")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.Recheck(canceled); !errors.Is(err, context.Canceled) || st.calls != before {
+		t.Fatal("取消后仍查库")
+	}
+}
+
 func (f verifierFunc) Verify(token string) (TokenIdentity, error) { return f(token) }
 
 func TestIdentityFailuresAndCopies(t *testing.T) {

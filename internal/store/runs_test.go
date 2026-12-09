@@ -18,6 +18,7 @@ func noPoolRunStore() *Store {
 func validStartRunParams() StartRunParams {
 	return StartRunParams{
 		TenantID:       "local",
+		UserID:         "user-1",
 		ConversationID: "conv_1",
 		RunID:          "run_1",
 		UserMessageID:  "msg_1",
@@ -172,7 +173,7 @@ func TestGetRunResultRejectsInvalidInput(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := noPoolRunStore().GetRunResult(context.Background(), tc.tenant, tc.run)
+			_, err := noPoolRunStore().GetRunResult(context.Background(), tc.tenant, testUserID, tc.run)
 			if !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("error = %v, want ErrInvalidInput", err)
 			}
@@ -184,7 +185,7 @@ func TestGetRunResultHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := noPoolRunStore().GetRunResult(ctx, "local", "run_1")
+	_, err := noPoolRunStore().GetRunResult(ctx, "local", testUserID, "run_1")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
 	}
@@ -192,7 +193,7 @@ func TestGetRunResultHonorsCanceledContext(t *testing.T) {
 
 func TestGetRunResultErrorsDoNotLeakValues(t *testing.T) {
 	const secret = "run-secret"
-	_, err := noPoolRunStore().GetRunResult(context.Background(), "local", secret+"\x00")
+	_, err := noPoolRunStore().GetRunResult(context.Background(), "local", testUserID, secret+"\x00")
 	if err == nil {
 		t.Fatal("GetRunResult() error = nil, want ErrInvalidInput")
 	}

@@ -4,6 +4,7 @@ package document
 // 不调用 Ollama；复用导入测试的环境隔离与清理设施，缺测试库时明确 Skip。
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
@@ -17,8 +18,56 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"agent-v2/internal/config"
 	"agent-v2/internal/store"
 )
+
+func TestIntegrationSearchForModelAccess(t *testing.T) {
+	db := newImportDatabase(t)
+	f := newImportHTTPFake(t, importFakeOptions{})
+	i := testImporter(t, db.store, f.config(), time.Minute)
+	version := importSuccess(t, i, "local", "doc", "approved-source", store.DocumentCreated)
+	queries := newImportHTTPFake(t, importFakeOptions{})
+	s := testSearcher(t, db.store, queries.config(), time.Minute)
+	if _, err := s.SearchForModel(t.Context(), "local", "question", 1); !errors.Is(err, ErrModelAccessNotApproved) ||
+		queries.calls.Load() != 0 || queries.tags.Load() != 0 {
+		t.Fatal("无批准仍发起外部调用")
+	}
+	raw, err := json.Marshal([]map[string]string{{"tenant_id": "local", "document_id": "doc", "version_id": version.VersionID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCUMENT_MODEL_ACCESS_ALLOWLIST", string(raw))
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = NewSearcherWithModelAccess(db.store, queries.config(), time.Minute, loaded.DocumentModelAccessAllowlist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.SearchForModel(t.Context(), "local", "approved-source", 1)
+	if err != nil || len(hits) != 1 || hits[0].VersionID != version.VersionID {
+		t.Fatal("批准检索失败")
+	}
+	if _, err := s.SearchForModel(t.Context(), " local ", "question", 1); !errors.Is(err, ErrModelAccessNotApproved) || queries.calls.Load() != 1 {
+		t.Fatal("白名单按修剪后的团队匹配")
+	}
+	importSuccess(t, i, "local", "doc", "new-source", store.DocumentUpdated)
+	hits, err = s.SearchForModel(t.Context(), "local", "question", 1)
+	if err != nil || len(hits) != 0 {
+		t.Fatal("版本更新后旧批准仍可读")
+	}
+	hits, err = s.Search(t.Context(), "local", "question", 1)
+	if err != nil || len(hits) != 1 {
+		t.Fatal("本地授权检索被外发白名单限制")
+	}
+	// 有批准时 SQL 故障必须返回错误，不能被伪装成无召回。
+	db.store.Close()
+	if _, err := s.SearchForModel(t.Context(), "local", "question", 1); err == nil {
+		t.Fatal("数据库故障被吞掉")
+	}
+}
 
 func searchSnapshot(t *testing.T, db *importDatabase) []string {
 	t.Helper()

@@ -18,7 +18,6 @@ import (
 	"agent-v2/internal/agent"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
-	"agent-v2/internal/tool"
 )
 
 var conversationTestTime = time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
@@ -37,6 +36,7 @@ type fakeConversationStore struct {
 	mu sync.Mutex
 
 	createCalls int
+	createCtx   context.Context
 	appendCalls int
 	created     []store.CreateConversationParams
 	appended    []store.AppendMessageParams
@@ -76,6 +76,7 @@ type fakeConversationStore struct {
 type fakeQueryCall struct {
 	method string
 	tenant string
+	user   string
 	id     string
 	limit  int
 	after  int64
@@ -86,11 +87,12 @@ func newFakeConversationStore() *fakeConversationStore {
 	return &fakeConversationStore{}
 }
 
-func (f *fakeConversationStore) CreateConversation(_ context.Context, params store.CreateConversationParams) (store.Conversation, error) {
+func (f *fakeConversationStore) CreateConversation(ctx context.Context, params store.CreateConversationParams) (store.Conversation, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.createCalls++
+	f.createCtx = ctx
 	f.created = append(f.created, params)
 	if f.createErr != nil {
 		return store.Conversation{}, f.createErr
@@ -234,22 +236,22 @@ func (f *fakeConversationStore) FailRun(ctx context.Context, params store.FailRu
 	}, nil
 }
 
-func (f *fakeConversationStore) GetRunResult(ctx context.Context, tenant, id string) (store.RunResult, error) {
+func (f *fakeConversationStore) GetRunResult(ctx context.Context, tenant, user, id string) (store.RunResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.getResultCalls++
-	f.queryCalls = append(f.queryCalls, fakeQueryCall{method: "run", tenant: tenant, id: id, ctx: ctx})
+	f.queryCalls = append(f.queryCalls, fakeQueryCall{method: "run", tenant: tenant, user: user, id: id, ctx: ctx})
 	if f.getResultErr != nil {
 		return store.RunResult{}, f.getResultErr
 	}
 	return f.getResult, nil
 }
 
-func (f *fakeConversationStore) GetConversation(ctx context.Context, tenant, id string) (store.Conversation, error) {
+func (f *fakeConversationStore) GetConversation(ctx context.Context, tenant, user, id string) (store.Conversation, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.queryCalls = append(f.queryCalls, fakeQueryCall{method: "conversation", tenant: tenant, id: id, ctx: ctx})
+	f.queryCalls = append(f.queryCalls, fakeQueryCall{method: "conversation", tenant: tenant, user: user, id: id, ctx: ctx})
 	return f.conversationResult, f.queryErr
 }
 
@@ -257,7 +259,7 @@ func (f *fakeConversationStore) ListMessages(ctx context.Context, params store.L
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.queryCalls = append(f.queryCalls, fakeQueryCall{
-		method: "messages", tenant: params.TenantID, id: params.ConversationID,
+		method: "messages", tenant: params.TenantID, user: params.UserID, id: params.ConversationID,
 		limit: params.Limit, after: params.AfterSequence, ctx: ctx,
 	})
 	return f.messagePage, f.queryErr
@@ -267,7 +269,7 @@ func (f *fakeConversationStore) ListRuns(ctx context.Context, params store.ListR
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.queryCalls = append(f.queryCalls, fakeQueryCall{
-		method: "runs", tenant: params.TenantID, id: params.ConversationID, limit: params.Limit, ctx: ctx,
+		method: "runs", tenant: params.TenantID, user: params.UserID, id: params.ConversationID, limit: params.Limit, ctx: ctx,
 	})
 	return f.runsResult, f.queryErr
 }
@@ -347,9 +349,9 @@ func (f *fakeConversationStore) lastAppended() (store.AppendMessageParams, bool)
 func newConversationTestHandler(t *testing.T, fake *fakeConversationStore) *Handler {
 	t.Helper()
 
-	handler, err := NewHandler(nil, fake, discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, fake, discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 	return handler
 }
@@ -579,13 +581,13 @@ func newExecutingRunHandlerWithConfig(
 	model, client := newFakeModel(t, replies...)
 	model.withUsage = true
 
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v, want nil", err)
 	}
-	handler, err := NewHandler(runner, fake, discardLogger(), config)
+	handler, err := newComponentHandler(runner, fake, discardLogger(), config)
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 	return handler, model
 }

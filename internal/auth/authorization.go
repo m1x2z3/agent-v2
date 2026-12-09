@@ -1,0 +1,71 @@
+package auth
+
+import (
+	"context"
+	"errors"
+
+	"agent-v2/internal/store"
+)
+
+var ErrPermissionDenied = errors.New("auth: operation not permitted")
+
+// Operation 只列出本阶段已有业务操作，不接收任意资源名或动态注册策略。
+type Operation string
+
+const (
+	OperationReadConversation   Operation = "read_conversation"
+	OperationReadMessages       Operation = "read_messages"
+	OperationReadRun            Operation = "read_run"
+	OperationCreateConversation Operation = "create_conversation"
+	OperationAppendMessage      Operation = "append_message"
+	OperationCreateRun          Operation = "create_run"
+	OperationRunAgent           Operation = "run_agent"
+	OperationSearchDocuments    Operation = "search_documents"
+	OperationImportDocuments    Operation = "import_documents"
+)
+
+// Authorize 检查可信 Context 中的身份快照是否具有该操作所需的角色。
+// 它不查数据库；工具执行前仍须复查当前账号及成员，不能把此快照当权限缓存。
+// 角色允许不等于资源可访问：私有归属和模型访问白名单仍由各自业务边界检查。
+func Authorize(ctx context.Context, operation Operation) (CurrentIdentity, error) {
+	if ctx == nil {
+		return CurrentIdentity{}, ErrIdentityContext
+	}
+	if err := ctx.Err(); err != nil {
+		return CurrentIdentity{}, err
+	}
+	identity, ok := IdentityFromContext(ctx)
+	if !ok {
+		return CurrentIdentity{}, ErrUnauthenticated
+	}
+	if !roleAllows(identity.Membership.Role, operation) {
+		// 未知角色、未知操作和角色不足均拒绝；错误不拼接身份或调用方提供的操作值。
+		return CurrentIdentity{}, ErrPermissionDenied
+	}
+	return identity, nil
+}
+
+func roleAllows(role store.MembershipRole, operation Operation) bool {
+	// 显式列举允许组合，避免角色字符串排序、默认等级或可变全局 map 意外放行。
+	switch operation {
+	case OperationReadConversation, OperationReadMessages, OperationReadRun:
+		switch role {
+		case store.RoleViewer, store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	case OperationCreateConversation, OperationAppendMessage, OperationCreateRun,
+		OperationRunAgent, OperationSearchDocuments:
+		// POST 重放仍属于创建 Run；时间工具使用 Agent 执行权限，Viewer 均不能绕过。
+		switch role {
+		case store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	case OperationImportDocuments:
+		// 更新文档与导入使用同一权限；Admin 不因角色较高而获得他人的私有资源。
+		switch role {
+		case store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	}
+	return false
+}

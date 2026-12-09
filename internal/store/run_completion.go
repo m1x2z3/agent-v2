@@ -33,7 +33,9 @@ type FinishToolCallParams struct {
 
 // FinishRunParams 是成功收尾的入参。
 type FinishRunParams struct {
-	TenantID           string
+	TenantID string
+	// UserID 是开始执行时取得的可信用户；收尾仍验证资源归属。
+	UserID             string
 	RunID              string
 	AssistantMessageID string
 	Answer             string
@@ -46,7 +48,9 @@ type FinishRunParams struct {
 
 // FailRunParams 是失败/取消收尾的入参。
 type FailRunParams struct {
-	TenantID   string
+	TenantID string
+	// UserID 是开始执行时取得的可信用户；失败收尾仍验证资源归属，不要求当前角色。
+	UserID     string
 	RunID      string
 	Status     RunStatus
 	ErrorCode  string
@@ -89,7 +93,7 @@ func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(opCtx)) }()
 
-	run, err := lockRunningRun(opCtx, tx, params.TenantID, params.RunID)
+	run, err := lockRunningRun(opCtx, tx, params.TenantID, params.UserID, params.RunID)
 	if err != nil {
 		return Run{}, err
 	}
@@ -102,6 +106,7 @@ func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, err
 	// assistant 消息与工具记录都挂在同一个 Run 下，必须同一事务提交。
 	if _, err := appendMessageTx(opCtx, tx, AppendMessageParams{
 		TenantID:       params.TenantID,
+		UserID:         params.UserID,
 		ConversationID: run.ConversationID,
 		ID:             params.AssistantMessageID,
 		Role:           MessageRoleAssistant,
@@ -145,11 +150,11 @@ func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, err
 		    error_stage = null,
 		    error_op = null,
 		    finished_at = now()
-		where tenant_id = $1 and id = $2 and status = 'running'
+		where tenant_id = $1 and id = $2 and created_by = $10 and status = 'running'
 		returning finished_at`,
 		params.TenantID, params.RunID, string(RunStatusSucceeded),
 		params.AssistantMessageID, params.AnalysisSummary,
-		promptTokens, completionTokens, totalTokens, snapshot,
+		promptTokens, completionTokens, totalTokens, snapshot, params.UserID,
 	).Scan(&finishedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, ErrRunNotRunning
@@ -196,7 +201,7 @@ func (s *Store) FailRun(ctx context.Context, params FailRunParams) (Run, error) 
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(opCtx)) }()
 
-	run, err := lockRunningRun(opCtx, tx, params.TenantID, params.RunID)
+	run, err := lockRunningRun(opCtx, tx, params.TenantID, params.UserID, params.RunID)
 	if err != nil {
 		return Run{}, err
 	}
@@ -217,10 +222,10 @@ func (s *Store) FailRun(ctx context.Context, params FailRunParams) (Run, error) 
 		    error_stage = $5,
 		    error_op = $6,
 		    finished_at = now()
-		where tenant_id = $1 and id = $2 and status = 'running'
+		where tenant_id = $1 and id = $2 and created_by = $7 and status = 'running'
 		returning finished_at`,
 		params.TenantID, params.RunID, string(params.Status),
-		params.ErrorCode, errorStage, errorOp,
+		params.ErrorCode, errorStage, errorOp, params.UserID,
 	).Scan(&finishedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, ErrRunNotRunning
@@ -242,15 +247,17 @@ func (s *Store) FailRun(ctx context.Context, params FailRunParams) (Run, error) 
 }
 
 // lockRunningRun 锁定 Run 并返回其当前标量；不存在或非 running 返回哨兵。
-func lockRunningRun(ctx context.Context, tx pgx.Tx, tenantID, runID string) (Run, error) {
+func lockRunningRun(ctx context.Context, tx pgx.Tx, tenantID, userID, runID string) (Run, error) {
 	var run Run
 	var status string
+	// 收尾统一按「Run 行锁 -> 会话锁」顺序：不属于该用户的 Run 与不存在同样处理，
+	// 不泄露存在性；随后 appendMessageTx 再锁定会话时不会与 StartRun 形成交叉等待。
 	err := tx.QueryRow(ctx, `
 		select id, conversation_id, user_message_id, request_id, status, model, mode, created_at
 		from agent_runs
-		where tenant_id = $1 and id = $2
+		where tenant_id = $1 and id = $2 and created_by = $3
 		for update`,
-		tenantID, runID,
+		tenantID, runID, userID,
 	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID,
 		&status, &run.Model, &run.Mode, &run.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -288,14 +295,16 @@ func validateFinishRun(params FinishRunParams) (FinishRunParams, error) {
 	if (mode == RunModeDocuments) != (params.DocumentAnswer != nil) {
 		return params, invalidInput("document_answer")
 	}
-	params.TenantID = strings.TrimSpace(params.TenantID)
 	params.RunID = strings.TrimSpace(params.RunID)
 	params.AssistantMessageID = strings.TrimSpace(params.AssistantMessageID)
 	params.Answer = strings.TrimSpace(params.Answer)
 	params.AnalysisSummary = strings.TrimSpace(params.AnalysisSummary)
 
-	if params.TenantID == "" || !validText(params.TenantID) {
+	if !validIdentityID(params.TenantID) {
 		return params, invalidInput("tenant_id")
+	}
+	if !validIdentityID(params.UserID) {
+		return params, invalidInput("user_id")
 	}
 	if params.RunID == "" || !validText(params.RunID) {
 		return params, invalidInput("run_id")
@@ -342,14 +351,16 @@ func validateFinishRun(params FinishRunParams) (FinishRunParams, error) {
 
 // validateFailRun 校验并规范化失败/取消收尾参数。
 func validateFailRun(params FailRunParams) (FailRunParams, error) {
-	params.TenantID = strings.TrimSpace(params.TenantID)
 	params.RunID = strings.TrimSpace(params.RunID)
 	params.ErrorCode = strings.TrimSpace(params.ErrorCode)
 	params.ErrorStage = strings.TrimSpace(params.ErrorStage)
 	params.ErrorOp = strings.TrimSpace(params.ErrorOp)
 
-	if params.TenantID == "" || !validText(params.TenantID) {
+	if !validIdentityID(params.TenantID) {
 		return params, invalidInput("tenant_id")
+	}
+	if !validIdentityID(params.UserID) {
+		return params, invalidInput("user_id")
 	}
 	if params.RunID == "" || !validText(params.RunID) {
 		return params, invalidInput("run_id")

@@ -1,4 +1,4 @@
-// Command auth-admin 提供可信本机操作者使用的账号维护入口，不是 HTTP 授权接口。
+// Command auth-admin 提供可信本机操作者使用的账号与历史归属维护入口，不是 HTTP 授权接口。
 package main
 
 import (
@@ -28,8 +28,10 @@ const usage = `usage:
   auth-admin set-membership -user-id <id> -tenant-id <id> -role <viewer|developer|maintainer|admin>
   auth-admin remove-membership -user-id <id> -tenant-id <id>
   auth-admin set-user-status -user-id <id> -status <enabled|disabled>
+  auth-admin claim-local-conversations
 Only bootstrap/create-user read AUTH_ADMIN_PASSWORD from the process environment.
 The target database must already be migrated.
+claim-local-conversations assigns unclaimed local conversations and runs to the initial Owner.
 `
 
 type arguments struct {
@@ -84,7 +86,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return commandError("start account command", err)
 	}
-	// 仅建账号需要密码；团队、成员和状态维护不得被残留的密码环境变量影响。
+	// 仅建账号需要密码；团队、成员、状态和历史认领不得被残留的密码环境变量影响。
 	var password string
 	if p.isUserCreationCommand() {
 		// 必须直接读取进程环境，不能从 .env 补齐，也不记录或修剪密码。
@@ -129,6 +131,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	defer st.Close()
 	// 维护命令不自动迁移，也不创建测试账号；目标库必须先完成既有迁移。
 	status := "created"
+	var claimed store.ConversationClaimResult
 	switch p.command {
 	case "bootstrap":
 		err = st.BootstrapOwner(ctx, store.BootstrapOwnerParams{
@@ -151,6 +154,10 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	case "set-user-status":
 		status = "updated"
 		err = st.SetUserDisabled(ctx, p.userID, p.status == "disabled")
+	case "claim-local-conversations":
+		// Store 固定从 local 团队读取初始 Owner；命令不选择目标用户、不重试。
+		status = "claimed"
+		claimed, err = st.ClaimLocalConversations(ctx)
 	}
 	if err != nil {
 		return commandError(p.command, err)
@@ -158,9 +165,15 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	// 此时提交已经成功，不因迟到取消改称失败回滚；仅账号创建返回生成的 ID，
 	// 其他维护不回显用户提供的标识、名称或角色。updated 也包含重复设置成功。
 	result := struct {
-		Status string `json:"status"`
-		UserID string `json:"user_id,omitempty"`
+		Status        string `json:"status"`
+		UserID        string `json:"user_id,omitempty"`
+		Conversations *int64 `json:"conversations,omitempty"`
+		Runs          *int64 `json:"runs,omitempty"`
 	}{Status: status, UserID: userID}
+	if p.command == "claim-local-conversations" {
+		// 用指针保留重复认领的零数量，其他命令保持原有响应字段，不输出归属 ID。
+		result.Conversations, result.Runs = &claimed.Conversations, &claimed.Runs
+	}
 	data, err := json.Marshal(result)
 	if err != nil {
 		return commandError("operation committed but result encoding failed; verify state before retrying", err)
@@ -212,6 +225,8 @@ func parseArguments(args []string) (arguments, error) {
 	case "set-user-status":
 		add("user-id", &p.userID)
 		add("status", &p.status)
+	case "claim-local-conversations":
+		// 不注册目标参数，误传 user-id、tenant-id 或 created-by 会在连接前拒绝。
 	default:
 		return arguments{}, errors.New("unknown subcommand; use -help")
 	}
@@ -296,12 +311,16 @@ func errorCategory(err error) string {
 		message string
 	}{
 		{store.ErrIdentityCommitUnknown, "commit outcome unknown; verify database state before retrying"},
+		{store.ErrConversationClaimCommitUnknown, "commit outcome unknown; verify database state before retrying"},
+		{store.ErrConversationOwnershipConflict, "conversation ownership conflict"},
+		{store.ErrConversationClaimIdempotencyConflict, "conversation claim idempotency conflict"},
 		{store.ErrIdentityAlreadyInitialized, "identity already initialized"},
 		{store.ErrIdentityNotInitialized, "identity is not initialized; bootstrap first"},
 		{store.ErrIdentityConflict, "identity conflict"},
 		{store.ErrUserNotFound, "user not found"},
 		{store.ErrTenantNotFound, "tenant not found"},
 		{store.ErrMembershipNotFound, "membership not found"},
+		{store.ErrInvalidIdentityData, "invalid identity data"},
 		{context.Canceled, "canceled"},
 		{context.DeadlineExceeded, "timed out"},
 		{auth.ErrInvalidUsername, "invalid username"},

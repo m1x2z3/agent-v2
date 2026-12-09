@@ -24,7 +24,6 @@ import (
 	"agent-v2/internal/document"
 	"agent-v2/internal/embedding"
 	"agent-v2/internal/store"
-	"agent-v2/internal/tool"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -96,6 +95,9 @@ func documentHTTPDatabase(t *testing.T) (*store.Store, *pgx.Conn) {
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := probe.Exec(ctx, `insert into users(id,username,password_hash) values ('user-1','user-1','fixture-hash')`); err != nil {
+		t.Fatal("insert HTTP document fixture user failed")
+	}
 	return st, probe
 }
 
@@ -162,18 +164,15 @@ func newDocumentHTTPEmbedding(t *testing.T) *documentHTTPEmbedding {
 
 func newDocumentHTTPHandler(t *testing.T, st persistenceStore, search *store.Store, embed *documentHTTPEmbedding, replies ...string) (*Handler, *fakeModel, *lockedBuffer) {
 	t.Helper()
-	searcher, err := document.NewSearcher(search, embed.config, 5*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	searcher := newTestSearcher(t, search, embed.config, 5*time.Second)
 	model, client := newFakeModel(t, replies...)
 	model.withUsage = true
-	runner, err := agent.New(t.Context(), client, tool.NewExecutor(searcher))
+	runner, err := agent.New(t.Context(), client, testToolExecutor(searcher))
 	if err != nil {
 		t.Fatal(err)
 	}
 	logger, logs := capturedLogger()
-	h, err := NewHandler(runner, st, logger, handlerTestConfig(time.Minute))
+	h, err := newComponentHandler(runner, st, logger, handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,10 +185,13 @@ func documentHTTPImport(t *testing.T, st *store.Store, embed *documentHTTPEmbedd
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := importer.Import(t.Context(), localTenantID, "guide", source, document.FormatMarkdown)
+	result, err := importer.Import(t.Context(), "local", "guide", source, document.FormatMarkdown)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 模型外发必须精确批准本次发布版本；测试用环境注入同一版本。
+	t.Setenv("DOCUMENT_MODEL_ACCESS_ALLOWLIST",
+		fmt.Sprintf(`[{"tenant_id":"local","document_id":"guide","version_id":%q}]`, result.VersionID))
 	return result
 }
 
@@ -246,7 +248,7 @@ func TestIntegrationHTTPDocumentResults(t *testing.T) {
 			if !reflect.DeepEqual(before, documentHTTPSnapshot(t, probe)) || strings.Contains(logs.String(), "private-") {
 				t.Fatal("transient request wrote data or leaked sensitive content")
 			}
-			if _, err := st.CreateConversation(t.Context(), store.CreateConversationParams{TenantID: localTenantID, ID: "conv_1"}); err != nil {
+			if _, err := st.CreateConversation(t.Context(), store.CreateConversationParams{TenantID: "local", UserID: "user-1", ID: "conv_1"}); err != nil {
 				t.Fatal(err)
 			}
 			h, model, logs = newDocumentHTTPHandler(t, st, st, embed, replies...)
@@ -259,7 +261,7 @@ func TestIntegrationHTTPDocumentResults(t *testing.T) {
 				model.callCount() != modelCalls {
 				t.Fatalf("created document result mismatch: status=%d", created.Code)
 			}
-			saved, err := st.GetRunResult(t.Context(), localTenantID, first.RunID)
+			saved, err := st.GetRunResult(t.Context(), "local", "user-1", first.RunID)
 			if err != nil || !reflect.DeepEqual(documentAnswerFromStore(saved.Run.DocumentAnswer), &want) ||
 				saved.Answer != first.Answer || len(saved.ToolCalls) != 1 {
 				t.Fatalf("persisted document result mismatch: %v", err)
@@ -348,7 +350,7 @@ func TestIntegrationHTTPDocumentFailures(t *testing.T) {
 	st, probe := documentHTTPDatabase(t)
 	embed := newDocumentHTTPEmbedding(t)
 	published := documentHTTPImport(t, st, embed, "# private-title\nprivate-content")
-	if _, err := st.CreateConversation(t.Context(), store.CreateConversationParams{TenantID: localTenantID, ID: "conv_1"}); err != nil {
+	if _, err := st.CreateConversation(t.Context(), store.CreateConversationParams{TenantID: "local", UserID: "user-1", ID: "conv_1"}); err != nil {
 		t.Fatal(err)
 	}
 	validAnswer := fmt.Sprintf(`{"status":"answered","answer":"private-answer","citations":[{"document_id":"guide","version_id":%q,"sequence":1}]}`, published.VersionID)
@@ -400,7 +402,7 @@ func TestIntegrationHTTPDocumentFailures(t *testing.T) {
 					if err := json.Unmarshal(body["run_id"], &runID); err != nil {
 						t.Fatal(err)
 					}
-					result, err := st.GetRunResult(t.Context(), localTenantID, runID)
+					result, err := st.GetRunResult(t.Context(), "local", "user-1", runID)
 					if err != nil || result.Run.Mode != store.RunModeDocuments || result.Run.Status != store.RunStatusFailed ||
 						result.Run.ErrorStage != tc.stage || result.Run.ErrorOp != tc.op ||
 						result.Run.DocumentAnswer != nil || result.Answer != "" || len(result.ToolCalls) != 0 || result.Run.TokenUsage != nil {
@@ -429,7 +431,7 @@ func TestIntegrationHTTPDocumentFailures(t *testing.T) {
 func TestIntegrationHTTPDocumentPersistenceFailure(t *testing.T) {
 	st, probe := documentHTTPDatabase(t)
 	embed := newDocumentHTTPEmbedding(t)
-	if _, err := st.CreateConversation(t.Context(), store.CreateConversationParams{TenantID: localTenantID, ID: "conv_1"}); err != nil {
+	if _, err := st.CreateConversation(t.Context(), store.CreateConversationParams{TenantID: "local", UserID: "user-1", ID: "conv_1"}); err != nil {
 		t.Fatal(err)
 	}
 	// 在最后的终态 UPDATE 注入约束错误，不能用一次 FailRun 把不确定的收尾改写成失败。
@@ -444,7 +446,7 @@ func TestIntegrationHTTPDocumentPersistenceFailure(t *testing.T) {
 	requireErrorCode(t, rec, codeRunPersistenceFailed)
 	var failure errorResponse
 	decode(t, rec, &failure)
-	result, err := st.GetRunResult(t.Context(), localTenantID, failure.RunID)
+	result, err := st.GetRunResult(t.Context(), "local", "user-1", failure.RunID)
 	if err != nil || result.Run.Status != store.RunStatusRunning || result.Run.DocumentAnswer != nil ||
 		result.Answer != "" || len(result.ToolCalls) != 0 || result.Run.TokenUsage != nil {
 		t.Fatalf("failed FinishRun left partial success or was automatically failed: %v", err)
@@ -499,7 +501,7 @@ func TestIntegrationHTTPDocumentConcurrentModes(t *testing.T) {
 				`{"question":"private-question-%d","mode":%q}`, i, mode)))
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			h.serveWithIdentity(rec, req)
 			done <- response{i, rec}
 		}()
 	}

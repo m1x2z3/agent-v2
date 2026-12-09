@@ -48,12 +48,12 @@ func TestAgentToolLimitReachedAfterSixCalls(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, replies...)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -87,12 +87,12 @@ func TestAgentDecisionLimitReachedWithContinues(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, replies...)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -128,12 +128,12 @@ func TestAgentIgnoresToolCallAfterToolLimit(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, replies...)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil: exceeding the tool limit is normal control flow", err)
 	}
@@ -161,12 +161,12 @@ func TestAgentDecisionLimitWithoutTools(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, replies...)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -194,12 +194,12 @@ func TestAgentSearchUnavailableWithoutSearcher(t *testing.T) {
 		chatReply(`{"answer":"agent-v2 用 Go 与 Eino 构建。"}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "项目用什么技术栈")
+	result, err := agent.Run(authedContext(), "项目用什么技术栈")
 	if !errors.Is(err, tool.ErrUnknownTool) || result.ToolCalls != nil || result.Answer.Answer != "" {
 		t.Fatalf("Run() = (%+v, %v), want unknown tool and no result", result, err)
 	}
@@ -217,12 +217,12 @@ func TestAgentToolInvalidArgumentsFails(t *testing.T) {
 		toolReply(tool.NameGetCurrentTime, `{"zone":"UTC"}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err == nil {
 		t.Fatal("Run() error = nil, want an argument error")
 	}

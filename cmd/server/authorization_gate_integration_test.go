@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/jackc/pgx/v5"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,12 +13,6 @@ import (
 
 	"agent-v2/internal/store"
 )
-
-// skipBusinessHTTPAcceptance 保留旧业务验收和断言，只暂停当前不能通过生产入口执行的用例。
-func skipBusinessHTTPAcceptance(t *testing.T) {
-	t.Helper()
-	t.Skip("第四周第一阶段暂时关闭业务 HTTP，待下一阶段隔离完成后恢复")
-}
 
 // TestIntegrationAuthorizationGate 使用真实服务进程及隔离 PostgreSQL，模型仅为零调用探针。
 func TestIntegrationAuthorizationGate(t *testing.T) {
@@ -39,13 +34,14 @@ func TestIntegrationAuthorizationGate(t *testing.T) {
 	if err := fixtures.Migrate(t.Context()); err != nil {
 		t.Fatal("migrate isolated gate fixtures failed")
 	}
+	mustExecGate(t, observer, `insert into users(id,username,password_hash) values ('gate-user','gate-user','fixture-hash') on conflict (id) do nothing`)
 	if _, err := fixtures.CreateConversation(t.Context(), store.CreateConversationParams{
-		TenantID: "local", ID: "private-gate-conversation", Title: "private-gate-title",
+		TenantID: "local", UserID: "gate-user", ID: "private-gate-conversation", Title: "private-gate-title",
 	}); err != nil {
 		t.Fatal("create gate fixture conversation failed")
 	}
 	if _, err := fixtures.AppendMessage(t.Context(), store.AppendMessageParams{
-		TenantID: "local", ConversationID: "private-gate-conversation", ID: "private-gate-message",
+		TenantID: "local", UserID: "gate-user", ConversationID: "private-gate-conversation", ID: "private-gate-message",
 		Role: store.MessageRoleUser, Content: "private-gate-content",
 	}); err != nil {
 		t.Fatal("create gate fixture message failed")
@@ -66,8 +62,7 @@ func TestIntegrationAuthorizationGate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			// 故意给出客户端无法接受的模型身份：生产若仍构造 Searcher，将无法就绪。
 			process := startRestartServer(t, &children, binary, isolatedDSN, upstream.URL, key, restartModel,
-				"EMBEDDING_BASE_URL="+upstream.URL, "EMBEDDING_MODEL=private-disabled-model",
-				"EMBEDDING_MODEL_DIGEST=private-invalid-digest")
+				"EMBEDDING_BASE_URL="+upstream.URL)
 			api := newRestartAPI(t, process.url)
 			for _, path := range []string{
 				"/agent", "/conversations", "/conversations/private-gate-conversation",
@@ -80,8 +75,17 @@ func TestIntegrationAuthorizationGate(t *testing.T) {
 					if method == http.MethodPost {
 						payload = map[string]any{"question": "private-gate-question", "mode": "documents"}
 					}
-					result := api.request(t, method, path, restartIdem, payload, 503)
-					restartErrorCode(t, result, "AUTHORIZATION_NOT_READY")
+					status, code := 401, "UNAUTHENTICATED"
+					base, _, _ := strings.Cut(path, "?")
+					postAllowed := base == "/agent" || base == "/conversations" ||
+						strings.HasSuffix(base, "/messages") || strings.HasSuffix(base, "/runs")
+					// 方法检查先于认证：方法不被该路径接受时返回 405。
+					if (method == http.MethodPost && !postAllowed) ||
+						(method == http.MethodGet && (base == "/agent" || base == "/conversations")) {
+						status, code = 405, "METHOD_NOT_ALLOWED"
+					}
+					result := api.request(t, method, path, restartIdem, payload, status)
+					restartErrorCode(t, result, code)
 				}
 			}
 			for _, path := range []string{"/health", "/auth/login", "/auth/me", "/agent/", "/unknown"} {
@@ -132,5 +136,12 @@ func TestIntegrationAuthorizationGate(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func mustExecGate(t *testing.T, conn *pgx.Conn, sql string) {
+	t.Helper()
+	if _, err := conn.Exec(t.Context(), sql); err != nil {
+		t.Fatal(err)
 	}
 }

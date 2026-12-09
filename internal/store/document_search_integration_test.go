@@ -22,6 +22,50 @@ func documentSearchVector(axis int, value float32) []float32 {
 	return vector
 }
 
+func TestIntegrationModelAccessFiltersBeforeTopK(t *testing.T) {
+	st, _ := documentStore(t)
+	approved := documentParams(t, "approved-source")
+	approved.Version.Chunks[0].Embedding = documentSearchVector(0, -1)
+	publishDocument(t, st, approved, DocumentCreated, 1)
+	blocked := documentParams(t, "unapproved-nearer-source")
+	blocked.DocumentID = "blocked"
+	publishDocument(t, st, blocked, DocumentCreated, 1)
+	foreign := approved
+	foreign.TenantID = "other-team"
+	publishDocument(t, st, foreign, DocumentCreated, 1)
+	query := documentSearchParams()
+	p := SearchModelChunksParams{
+		TenantID: query.TenantID, Embedding: query.Embedding, EmbeddingModel: query.EmbeddingModel,
+		EmbeddingDigest: query.EmbeddingDigest, EmbeddingDimensions: query.EmbeddingDimensions, Limit: 1,
+		AllowedVersions: []DocumentVersionRef{{DocumentID: approved.DocumentID, VersionID: approved.VersionID}},
+	}
+	hits, err := st.SearchModelDocumentChunks(t.Context(), p)
+	if err != nil || len(hits) != 1 || hits[0].DocumentID != approved.DocumentID || hits[0].Distance != 2 {
+		t.Fatalf("未在 Top-K 前过滤未批准候选: %v", err)
+	}
+	updated := documentParams(t, "updated-source")
+	updated.DocumentID, updated.ExpectedRevision = approved.DocumentID, 1
+	publishDocument(t, st, updated, DocumentUpdated, 2)
+	hits, err = st.SearchModelDocumentChunks(t.Context(), p)
+	if err != nil || len(hits) != 0 {
+		t.Fatal("新版本沿用了旧批准或回退旧版本")
+	}
+	p.AllowedVersions[0].VersionID = updated.VersionID
+	hits, err = st.SearchModelDocumentChunks(t.Context(), p)
+	if err != nil || len(hits) != 1 || hits[0].VersionID != updated.VersionID {
+		t.Fatal("新版本批准未生效")
+	}
+	p.TenantID = "other-team"
+	hits, err = st.SearchModelDocumentChunks(t.Context(), p)
+	if err != nil || len(hits) != 0 {
+		t.Fatal("跨团队版本混入结果")
+	}
+	p.AllowedVersions = nil
+	if _, err := st.SearchModelDocumentChunks(t.Context(), p); !errors.Is(err, ErrInvalidInput) {
+		t.Fatal("空批准列表未拒绝")
+	}
+}
+
 func documentSearchExpected(p PublishDocumentParams, index int, distance float64) DocumentSearchHit {
 	c := p.Version.Chunks[index]
 	heading := append([]string{}, c.HeadingPath...)

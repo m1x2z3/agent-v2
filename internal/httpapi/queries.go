@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"agent-v2/internal/auth"
 	"agent-v2/internal/store"
 )
 
@@ -89,11 +90,21 @@ func (h *Handler) serveQueryConversation(w http.ResponseWriter, r *http.Request,
 	if !ok {
 		return
 	}
+	h.handleQueryConversation(scope, r, id)
+}
+
+// handleQueryConversation 在已认证的生产 scope 上执行查询；身份缺失时按未认证拒绝。
+func (h *Handler) handleQueryConversation(scope *requestScope, r *http.Request, id string) {
+	identity, ok := scope.requireIdentity()
+	if !ok {
+		return
+	}
+
 	if _, _, err := parseQueryParameters(r.URL.RawQuery, false, false); err != nil {
 		scope.writeQueryError(err)
 		return
 	}
-	conversation, err := h.store.GetConversation(scope.ctx, localTenantID, id)
+	conversation, err := h.store.GetConversation(scope.ctx, identity.Membership.TenantID, identity.UserID, id)
 	if err != nil {
 		scope.writeQueryError(err)
 		return
@@ -110,13 +121,27 @@ func (h *Handler) serveQueryMessages(w http.ResponseWriter, r *http.Request, id 
 	if !ok {
 		return
 	}
+	h.handleQueryMessages(scope, r, id)
+}
+
+// handleQueryMessages 在已认证的生产 scope 上执行查询；身份缺失时按未认证拒绝。
+func (h *Handler) handleQueryMessages(scope *requestScope, r *http.Request, id string) {
+	identity, ok := scope.requireIdentity()
+	if !ok {
+		return
+	}
+
+	if !ok {
+		return
+	}
 	limit, after, err := parseQueryParameters(r.URL.RawQuery, true, true)
 	if err != nil {
 		scope.writeQueryError(err)
 		return
 	}
 	page, err := h.store.ListMessages(scope.ctx, store.ListMessagesParams{
-		TenantID: localTenantID, ConversationID: id, Limit: limit, AfterSequence: after,
+		TenantID: identity.Membership.TenantID, UserID: identity.UserID,
+		ConversationID: id, Limit: limit, AfterSequence: after,
 	})
 	if err != nil {
 		scope.writeQueryError(err)
@@ -141,13 +166,27 @@ func (h *Handler) serveQueryRuns(w http.ResponseWriter, r *http.Request, id stri
 	if !ok {
 		return
 	}
+	h.handleQueryRuns(scope, r, id)
+}
+
+// handleQueryRuns 在已认证的生产 scope 上执行查询；身份缺失时按未认证拒绝。
+func (h *Handler) handleQueryRuns(scope *requestScope, r *http.Request, id string) {
+	identity, ok := scope.requireIdentity()
+	if !ok {
+		return
+	}
+
+	if !ok {
+		return
+	}
 	limit, _, err := parseQueryParameters(r.URL.RawQuery, true, false)
 	if err != nil {
 		scope.writeQueryError(err)
 		return
 	}
 	results, err := h.store.ListRuns(scope.ctx, store.ListRunsParams{
-		TenantID: localTenantID, ConversationID: id, Limit: limit,
+		TenantID: identity.Membership.TenantID, UserID: identity.UserID,
+		ConversationID: id, Limit: limit,
 	})
 	if err != nil {
 		scope.writeQueryError(err)
@@ -171,11 +210,24 @@ func (h *Handler) serveQueryRun(w http.ResponseWriter, r *http.Request, id strin
 	if !ok {
 		return
 	}
+	h.handleQueryRun(scope, r, id)
+}
+
+// handleQueryRun 在已认证的生产 scope 上执行查询；身份缺失时按未认证拒绝。
+func (h *Handler) handleQueryRun(scope *requestScope, r *http.Request, id string) {
+	identity, ok := scope.requireIdentity()
+	if !ok {
+		return
+	}
+
+	if !ok {
+		return
+	}
 	if _, _, err := parseQueryParameters(r.URL.RawQuery, false, false); err != nil {
 		scope.writeQueryError(err)
 		return
 	}
-	result, err := h.store.GetRunResult(scope.ctx, localTenantID, id)
+	result, err := h.store.GetRunResult(scope.ctx, identity.Membership.TenantID, identity.UserID, id)
 	if err != nil {
 		scope.writeQueryError(err)
 		return
@@ -199,6 +251,12 @@ func (s *requestScope) writeQueryError(err error) {
 		status, code, message = http.StatusNotFound, codeRunNotFound, "run not found"
 	case errors.Is(err, store.ErrInvalidInput):
 		status, code, message = http.StatusBadRequest, codeInvalidRequest, "invalid request"
+	case errors.Is(err, auth.ErrUnauthenticated):
+		status, code, message = http.StatusUnauthorized, codeUnauthenticated, "authentication required"
+	case errors.Is(err, auth.ErrTenantAccessDenied):
+		status, code, message = http.StatusForbidden, codeTenantAccessDenied, "tenant access denied"
+	case errors.Is(err, auth.ErrPermissionDenied):
+		status, code, message = http.StatusForbidden, codePermissionDenied, "permission denied"
 	}
 	s.state.code = code
 	writeError(s.recorder, status, s.requestID, "", code, message)

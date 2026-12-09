@@ -38,7 +38,7 @@ func (f *documentChainInvoker) Invoke(ctx context.Context, name string, raw json
 
 func newDocumentChainAgent(t *testing.T, client *llm.Client, invoker toolInvoker) *Agent {
 	t.Helper()
-	a, err := New(t.Context(), client, tool.NewExecutor(nil))
+	a, err := New(t.Context(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestRunDocumentsAnswered(t *testing.T) {
 	if upstream.count() != 0 || invoker.calls.Load() != 0 {
 		t.Fatal("constructing document chain performed IO")
 	}
-	result, err := a.RunDocuments(ctx, " \n"+question+"\t ")
+	result, err := a.RunDocuments(withTestIdentity(ctx), " \n"+question+"\t ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestRunDocumentsRefusals(t *testing.T) {
 			upstream, client := newFakeUpstream(t, replies...)
 			invoker := documentChainTool(t, evidence)
 			a := newDocumentChainAgent(t, client, invoker)
-			result, err := a.RunDocuments(t.Context(), "文档问题")
+			result, err := a.RunDocuments(withTestIdentity(t.Context()), "文档问题")
 			if err != nil || result.DocumentAnswer == nil || result.DocumentAnswer.Status != DocumentStatusRefused ||
 				result.DocumentAnswer.Reason != reason || result.DocumentAnswer.Citations == nil ||
 				len(result.DocumentAnswer.Citations) != 0 || result.Answer.Answer != text {
@@ -200,7 +200,7 @@ func TestRunDocumentsInvalidAnalysisStopsBeforeSearch(t *testing.T) {
 		upstream, client := newFakeUpstream(t, chatReply(raw))
 		invoker := documentChainTool(t, documentEvidenceFixture())
 		a := newDocumentChainAgent(t, client, invoker)
-		result, err := a.RunDocuments(t.Context(), "private-question")
+		result, err := a.RunDocuments(withTestIdentity(t.Context()), "private-question")
 		requireDocumentStageError(t, err, StageAnalysis, opDecode)
 		requireNoDocumentResult(t, result)
 		if upstream.count() != 1 || invoker.calls.Load() != 0 || strings.Contains(err.Error(), "private-") {
@@ -214,7 +214,7 @@ func TestRunDocumentsRejectsEmptyOrCanceledInput(t *testing.T) {
 	invoker := documentChainTool(t, documentEvidenceFixture())
 	a := newDocumentChainAgent(t, client, invoker)
 	for _, question := range []string{"", " \n\t\u3000"} {
-		result, err := a.RunDocuments(t.Context(), question)
+		result, err := a.RunDocuments(withTestIdentity(t.Context()), question)
 		if !errors.Is(err, ErrEmptyQuestion) {
 			t.Fatal("empty question was not rejected locally")
 		}
@@ -222,7 +222,7 @@ func TestRunDocumentsRejectsEmptyOrCanceledInput(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	result, err := a.RunDocuments(ctx, "问题")
+	result, err := a.RunDocuments(withTestIdentity(ctx), "问题")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatal("cancellation classification was lost")
 	}
@@ -252,7 +252,7 @@ func TestRunDocumentsToolFailuresStopAnswer(t *testing.T) {
 				return tool.Result{ToolName: name, Output: json.RawMessage(tc.output)}, tc.cause
 			}}
 			a := newDocumentChainAgent(t, client, invoker)
-			result, err := a.RunDocuments(t.Context(), "问题")
+			result, err := a.RunDocuments(withTestIdentity(t.Context()), "问题")
 			requireDocumentStageError(t, err, StageTool, tc.op)
 			requireNoDocumentResult(t, result)
 			if !errors.Is(err, tc.want) || upstream.count() != 1 || invoker.calls.Load() != 1 ||
@@ -272,23 +272,20 @@ func TestRunDocumentsUsesInjectedExecutor(t *testing.T) {
 		_, _ = w.Write([]byte("private-embedding-body"))
 	}))
 	t.Cleanup(fake.Close)
-	searcher, err := document.NewSearcher(&store.Store{}, embedding.Config{
+	searcher := newModelAccessSearcher(t, &store.Store{}, embedding.Config{
 		BaseURL: fake.URL, Model: "bge-m3:latest",
 		Digest:     "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
 		Dimensions: 1024, Timeout: time.Second,
 	}, time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// 这里不替换编译后的链，确认生产 New 把同一个真实执行器接到了新入口。
-	a, err := New(t.Context(), client, tool.NewExecutor(searcher))
+	a, err := New(t.Context(), client, newTestExecutor(searcher))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if upstream.count() != 0 || requests.Load() != 0 {
 		t.Fatal("constructor contacted external dependencies")
 	}
-	result, err := a.RunDocuments(t.Context(), "问题")
+	result, err := a.RunDocuments(withTestIdentity(t.Context()), "问题")
 	requireDocumentStageError(t, err, StageTool, opExecute)
 	requireNoDocumentResult(t, result)
 	var modelErr *embedding.Error
@@ -301,11 +298,11 @@ func TestRunDocumentsUsesInjectedExecutor(t *testing.T) {
 
 func TestRunDocumentsWithoutSearchDoesNotFallback(t *testing.T) {
 	upstream, client := newFakeUpstream(t, chatReply(documentAnalysisJSON(t, "文档")))
-	a, err := New(t.Context(), client, tool.NewExecutor(nil))
+	a, err := New(t.Context(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := a.RunDocuments(t.Context(), "问题")
+	result, err := a.RunDocuments(withTestIdentity(t.Context()), "问题")
 	requireDocumentStageError(t, err, StageTool, opExecute)
 	requireNoDocumentResult(t, result)
 	if !errors.Is(err, tool.ErrUnknownTool) || upstream.count() != 1 {
@@ -327,7 +324,7 @@ func TestRunDocumentsAnswerValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream, client := newFakeUpstream(t, chatReply(documentAnalysisJSON(t, "文档")), chatReply(tc.raw))
 			invoker := documentChainTool(t, evidence)
-			result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(t.Context(), "问题")
+			result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(withTestIdentity(t.Context()), "问题")
 			requireDocumentStageError(t, err, StageAnswer, tc.op)
 			requireNoDocumentResult(t, result)
 			if upstream.count() != 2 || invoker.calls.Load() != 1 || strings.Contains(err.Error(), "private-") {
@@ -344,7 +341,7 @@ func TestRunDocumentsRejectsClippedCitation(t *testing.T) {
 		chatReply(documentAnalysisJSON(t, "文档")), chatReply(documentAnswerJSON(t, all.Documents[1])),
 	)
 	invoker := documentChainTool(t, visible)
-	result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(t.Context(), "问题")
+	result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(withTestIdentity(t.Context()), "问题")
 	requireDocumentStageError(t, err, StageAnswer, opValidate)
 	requireNoDocumentResult(t, result)
 	user := messagesOf(t, upstream.at(t, 1))[1].Content
@@ -366,7 +363,7 @@ func TestRunDocumentsModelFailures(t *testing.T) {
 			}
 			upstream, client := newFakeUpstream(t, responses...)
 			invoker := documentChainTool(t, documentEvidenceFixture())
-			result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(t.Context(), "问题")
+			result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(withTestIdentity(t.Context()), "问题")
 			requireDocumentStageError(t, err, stage, opModel)
 			requireNoDocumentResult(t, result)
 			var providerErr *llm.Error
@@ -395,7 +392,7 @@ func TestRunDocumentsUsage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream, client := newFakeUpstream(t, tc.responses...)
 			invoker := documentChainTool(t, documentEvidenceFixture())
-			result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(t.Context(), "问题")
+			result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(withTestIdentity(t.Context()), "问题")
 			if tc.overflow {
 				requireDocumentStageError(t, err, StageAnswer, opModel)
 				requireNoDocumentResult(t, result)
@@ -452,7 +449,7 @@ func TestRunDocumentsCancellation(t *testing.T) {
 					// 即使依赖返回成功，也不能继续处理已经取消的请求。
 					return tool.Result{ToolName: name, Output: encoded}, nil
 				}}
-				result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(ctx, "问题")
+				result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(withTestIdentity(ctx), "问题")
 				requireNoDocumentResult(t, result)
 				if !errors.Is(err, context.Canceled) {
 					t.Fatal("canceled run returned success or hid its cause")
@@ -482,7 +479,7 @@ func TestRunDocumentsDeadlineDuringSearch(t *testing.T) {
 	a := newDocumentChainAgent(t, client, invoker)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	result, err := a.RunDocuments(ctx, "问题")
+	result, err := a.RunDocuments(withTestIdentity(ctx), "问题")
 	requireDocumentStageError(t, err, StageTool, opExecute)
 	requireNoDocumentResult(t, result)
 	if !errors.Is(err, context.DeadlineExceeded) || upstream.count() != 1 || invoker.calls.Load() != 1 {
@@ -493,7 +490,7 @@ func TestRunDocumentsDeadlineDuringSearch(t *testing.T) {
 func TestRunDocumentsEmptyEvidenceMissingUsage(t *testing.T) {
 	upstream, client := newFakeUpstream(t, chatReply(documentAnalysisJSON(t, "文档")))
 	invoker := documentChainTool(t, tool.SearchOutput{Documents: []tool.DocumentHit{}})
-	result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(t.Context(), "问题")
+	result, err := newDocumentChainAgent(t, client, invoker).RunDocuments(withTestIdentity(t.Context()), "问题")
 	if err != nil || result.Usage != nil || result.DocumentAnswer == nil ||
 		result.DocumentAnswer.Reason != DocumentReasonNoResults || upstream.count() != 1 || invoker.calls.Load() != 1 {
 		t.Fatal("empty-evidence refusal invented usage or an additional model call")
@@ -560,10 +557,10 @@ func TestRunDocumentsAndAutoConcurrentIsolation(t *testing.T) {
 			var err error
 			calls := int64(3)
 			if id%2 == 0 {
-				result, err = a.RunDocuments(t.Context(), question)
+				result, err = a.RunDocuments(withTestIdentity(t.Context()), question)
 				calls = 2
 			} else {
-				result, err = a.Run(t.Context(), question)
+				result, err = a.Run(withTestIdentity(t.Context()), question)
 			}
 			if err != nil || result.Analysis.Summary != question || result.Answer.Answer != question ||
 				result.Usage == nil || *result.Usage != (llm.Usage{

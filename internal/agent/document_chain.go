@@ -28,6 +28,10 @@ func (a *Agent) RunDocuments(ctx context.Context, question string) (Result, erro
 	if question == "" {
 		return Result{}, ErrEmptyQuestion
 	}
+	// 文档模式同样要求可信身份与执行权限；检索工具内部还会检查当前角色和版本外发许可。
+	if err := authorizeRun(ctx); err != nil {
+		return Result{}, err
+	}
 	result, err := a.documents.Invoke(ctx, question)
 	if err != nil {
 		return Result{}, err

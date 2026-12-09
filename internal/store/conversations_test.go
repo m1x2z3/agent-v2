@@ -62,13 +62,14 @@ func TestConversationWritesHonorCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := store.CreateConversation(ctx, CreateConversationParams{TenantID: "local", ID: "conv_1"})
+	_, err := store.CreateConversation(ctx, CreateConversationParams{TenantID: "local", UserID: testUserID, ID: "conv_1"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("CreateConversation error = %v, want context.Canceled", err)
 	}
 
 	_, err = store.AppendMessage(ctx, AppendMessageParams{
 		TenantID:       "local",
+		UserID:         "user-1",
 		ConversationID: "conv_1",
 		ID:             "msg_1",
 		Role:           MessageRoleUser,
@@ -86,6 +87,7 @@ func TestStoreErrorsDoNotLeakValues(t *testing.T) {
 	// pool 为 nil：合法参数会走到「固定操作失败」，错误里不能带 Title/Content。
 	_, err := store.CreateConversation(context.Background(), CreateConversationParams{
 		TenantID: "local",
+		UserID:   testUserID,
 		ID:       "conv_1",
 		Title:    secret,
 	})
@@ -98,6 +100,7 @@ func TestStoreErrorsDoNotLeakValues(t *testing.T) {
 
 	_, err = store.AppendMessage(context.Background(), AppendMessageParams{
 		TenantID:       "local",
+		UserID:         testUserID,
 		ConversationID: "conv_1",
 		ID:             "msg_1",
 		Role:           MessageRoleUser,

@@ -30,7 +30,9 @@ const (
 // TenantID 与各类 ID 由可信调用方传入；Store 不生成随机 ID，
 // 也不读取固定 tenant 或模型配置。
 type StartRunParams struct {
-	TenantID       string
+	TenantID string
+	// UserID 是可信身份中的执行者；创建、查重和冲突重查都限定在同一用户范围。
+	UserID         string
 	ConversationID string
 	RunID          string
 	UserMessageID  string
@@ -144,9 +146,9 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 	var lockedID string
 	err = tx.QueryRow(opCtx, `
 		select id from conversations
-		where tenant_id = $1 and id = $2
+		where tenant_id = $1 and id = $2 and created_by = $3
 		for update`,
-		params.TenantID, params.ConversationID,
+		params.TenantID, params.ConversationID, params.UserID,
 	).Scan(&lockedID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, false, ErrConversationNotFound
@@ -157,7 +159,7 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 
 	// 3. 按 (tenant, 幂等键) 查已有 Run，并 JOIN 出用户消息原文用于比较问题。
 	//    这一步必须在会话锁之后：同会话同键的并发请求已经被行锁串行化。
-	existing, existingQuestion, found, err := findRunByKey(opCtx, tx, params.TenantID, params.IdempotencyKey)
+	existing, existingQuestion, found, err := findRunByKey(opCtx, tx, params.TenantID, params.UserID, params.IdempotencyKey)
 	if err != nil {
 		return Run{}, false, storeOpError(opCtx, "start run")
 	}
@@ -176,6 +178,7 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 	//    之后任何一步失败都会让它一起回滚。
 	if _, err := appendMessageTx(opCtx, tx, AppendMessageParams{
 		TenantID:       params.TenantID,
+		UserID:         params.UserID,
 		ConversationID: params.ConversationID,
 		ID:             params.UserMessageID,
 		Role:           MessageRoleUser,
@@ -198,11 +201,12 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 	// finished_at、assistant_message_id、error_code 保持 NULL，满足 CHECK 约束。
 	err = tx.QueryRow(opCtx, `
 		insert into agent_runs
-			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, mode)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, mode, created_by)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		returning created_at`,
 		params.TenantID, params.RunID, params.ConversationID, params.UserMessageID,
 		params.RequestID, params.IdempotencyKey, string(RunStatusRunning), params.Model, params.Mode,
+		params.UserID,
 	).Scan(&run.CreatedAt)
 	if err != nil {
 		if isIdempotencyConflict(err) {
@@ -232,7 +236,7 @@ func (s *Store) replayAfterConflict(ctx context.Context, params StartRunParams) 
 	if err != nil {
 		return Run{}, false, err
 	}
-	existing, existingQuestion, found, err := findRunByKey(ctx, s.pool, params.TenantID, params.IdempotencyKey)
+	existing, existingQuestion, found, err := findRunByKey(ctx, s.pool, params.TenantID, params.UserID, params.IdempotencyKey)
 	if err != nil {
 		return Run{}, false, storeOpError(ctx, "start run")
 	}
@@ -246,7 +250,7 @@ func (s *Store) replayAfterConflict(ctx context.Context, params StartRunParams) 
 }
 
 // findRunByKey 按 tenant + 幂等键查找已有 Run，并 JOIN 出用户消息内容用于比较问题。
-func findRunByKey(ctx context.Context, q rowQuerier, tenantID, idempotencyKey string) (Run, string, bool, error) {
+func findRunByKey(ctx context.Context, q rowQuerier, tenantID, userID, idempotencyKey string) (Run, string, bool, error) {
 	var run Run
 	var status string
 	var question string
@@ -258,8 +262,8 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, idempotencyKey st
 		  on m.tenant_id = r.tenant_id
 		 and m.conversation_id = r.conversation_id
 		 and m.id = r.user_message_id
-		where r.tenant_id = $1 and r.idempotency_key = $2`,
-		tenantID, idempotencyKey,
+		where r.tenant_id = $1 and r.created_by = $2 and r.idempotency_key = $3`,
+		tenantID, userID, idempotencyKey,
 	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID, &status, &run.Model, &run.Mode, &run.CreatedAt, &question)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, "", false, nil
@@ -288,7 +292,9 @@ func validateStartRun(params StartRunParams) (StartRunParams, error) {
 		return params, err
 	}
 	params.Mode = mode
-	params.TenantID = strings.TrimSpace(params.TenantID)
+	if !validIdentityID(params.TenantID) {
+		return params, invalidInput("tenant_id")
+	}
 	params.ConversationID = strings.TrimSpace(params.ConversationID)
 	params.RunID = strings.TrimSpace(params.RunID)
 	params.UserMessageID = strings.TrimSpace(params.UserMessageID)
@@ -314,6 +320,9 @@ func validateStartRun(params StartRunParams) (StartRunParams, error) {
 		}
 	}
 
+	if !validIdentityID(params.UserID) {
+		return params, invalidInput("user_id")
+	}
 	if params.Question == "" || !validText(params.Question) {
 		return params, invalidInput("question")
 	}
@@ -343,12 +352,14 @@ func validIdempotencyKey(key string) bool {
 //
 // succeeded 才加载 assistant 内容与工具记录；running/failed/canceled 不伪造
 // Answer 或工具。不存在或跨 tenant 返回 ErrRunNotFound。
-func (s *Store) GetRunResult(ctx context.Context, tenantID, runID string) (RunResult, error) {
-	tenantID = strings.TrimSpace(tenantID)
+func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string) (RunResult, error) {
 	runID = strings.TrimSpace(runID)
 
-	if tenantID == "" || !validText(tenantID) {
+	if !validIdentityID(tenantID) {
 		return RunResult{}, invalidInput("tenant_id")
+	}
+	if !validIdentityID(userID) {
+		return RunResult{}, invalidInput("user_id")
 	}
 	if runID == "" || !validText(runID) {
 		return RunResult{}, invalidInput("run_id")
@@ -387,8 +398,8 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, runID string) (RunRe
 		  on m.tenant_id = r.tenant_id
 		 and m.conversation_id = r.conversation_id
 		 and m.id = r.assistant_message_id
-		where r.tenant_id = $1 and r.id = $2`,
-		tenantID, runID,
+		where r.tenant_id = $1 and r.id = $2 and r.created_by = $3`,
+		tenantID, runID, userID,
 	).Scan(
 		&result.Run.ID, &result.Run.ConversationID, &result.Run.UserMessageID,
 		&result.Run.AssistantMessageID,

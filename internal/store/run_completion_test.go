@@ -16,6 +16,7 @@ func noPoolCompletionStore() *Store {
 func validFinishParams() FinishRunParams {
 	return FinishRunParams{
 		TenantID:           "local",
+		UserID:             "user-1",
 		RunID:              "run_1",
 		AssistantMessageID: "msg_assistant",
 		Answer:             "最终答案",
@@ -30,6 +31,7 @@ func validFinishParams() FinishRunParams {
 func validFailParams() FailRunParams {
 	return FailRunParams{
 		TenantID:   "local",
+		UserID:     "user-1",
 		RunID:      "run_1",
 		Status:     RunStatusFailed,
 		ErrorCode:  "AGENT_FAILED",

@@ -42,7 +42,6 @@ const (
 
 // This is a real process/DB test, not a real provider test. No project .env is read.
 func TestIntegrationQueryAfterRestart(t *testing.T) {
-	skipBusinessHTTPAcceptance(t)
 	dsn := strings.TrimSpace(os.Getenv("DATABASE_TEST_URL"))
 	if dsn == "" {
 		t.Skip("DATABASE_TEST_URL is not set; real process/PostgreSQL verification not run")
@@ -65,7 +64,7 @@ func TestIntegrationQueryAfterRestart(t *testing.T) {
 	fake := httptest.NewServer(upstream)
 	t.Cleanup(fake.Close)
 	first := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, restartKey, restartModel)
-	api := newRestartAPI(t, first.url)
+	api := newAuthorizedRestartAPI(t, first.url, fixtures)
 
 	conversation := api.request(t, http.MethodPost, "/conversations", "", map[string]any{"title": restartTitle}, 201)
 	conversationID := restartString(t, conversation, "id")
@@ -155,7 +154,7 @@ func TestIntegrationQueryAfterRestart(t *testing.T) {
 	// Explicit Store fixtures, not evidence of interrupted execution or recovery.
 	running := restartRunFixture(t, fixtures, "local", conversationID, "fixture-running")
 	_, err := fixtures.CreateConversation(t.Context(), store.CreateConversationParams{
-		TenantID: "foreign", ID: "foreign-conversation", Title: "private-foreign-title",
+		TenantID: "foreign", UserID: "user-1", ID: "foreign-conversation", Title: "private-foreign-title",
 	})
 	if err != nil {
 		t.Fatal("create foreign conversation fixture failed")
@@ -202,7 +201,7 @@ func TestIntegrationQueryAfterRestart(t *testing.T) {
 	first.stop(t)
 
 	second := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, "", "restart-different-model")
-	secondAPI := newRestartAPI(t, second.url)
+	secondAPI := newAuthorizedRestartAPI(t, second.url, fixtures)
 	restartEqual(t, "restart must not add migration versions or business rows", restartDBSnapshot(t, observer), beforeReads)
 	var secondDetail map[string]any
 	for i, path := range paths {
@@ -387,7 +386,7 @@ func restartDatabase(t *testing.T, baseDSN string, children *[]*restartProcess) 
 func restartRunFixture(t *testing.T, fixtures *store.Store, tenant, conversationID, id string) store.Run {
 	t.Helper()
 	run, created, err := fixtures.StartRun(t.Context(), store.StartRunParams{
-		TenantID: tenant, ConversationID: conversationID, RunID: id, UserMessageID: id + "-user",
+		TenantID: tenant, UserID: "user-1", ConversationID: conversationID, RunID: id, UserMessageID: id + "-user",
 		RequestID: id + "-request", IdempotencyKey: "private-" + id + "-key",
 		Model: restartModel, Question: "private-" + id + "-question",
 	})
@@ -494,9 +493,8 @@ func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, 
 			t.Fatal("server exited before readiness (logs withheld)")
 		default:
 		}
-		// 当前用门禁日志关联子进程与 HTTP 响应，不能把其他进程的响应当成启动成功。
-		// 后续恢复业务入口时同步恢复旧查询探针；旧业务验收在本阶段显式暂停。
-		if requestID != "" && p.logs.hasRequest("authorization gate", requestID, "", 503) {
+		// 用业务认证日志关联子进程与 HTTP 响应，不能把其他进程的响应当成启动成功。
+		if requestID != "" && p.logs.hasRequest("business authorization", requestID, "", 401) {
 			return p
 		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url+"/conversations/readiness-probe", nil)
@@ -507,7 +505,7 @@ func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, 
 		if err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 			_ = response.Body.Close()
-			if response.StatusCode == 503 {
+			if response.StatusCode == 401 {
 				requestID = response.Header.Get("X-Request-ID")
 			}
 		}
@@ -662,6 +660,7 @@ func TestRestartLogAssertions(t *testing.T) {
 
 type restartAPI struct {
 	url    string
+	token  string
 	client *http.Client
 	seen   map[string]bool
 }
@@ -695,6 +694,9 @@ func (a *restartAPI) request(t *testing.T, method, path, key string, payload map
 	}
 	if key != "" {
 		request.Header.Set("Idempotency-Key", key)
+	}
+	if a.token != "" {
+		request.Header.Set("Authorization", "Bearer "+a.token)
 	}
 	response, err := a.client.Do(request)
 	if err != nil {
@@ -786,6 +788,8 @@ func restartErrorCode(t *testing.T, response map[string]any, want string) {
 		"CONVERSATION_NOT_FOUND":  "conversation not found",
 		"RUN_NOT_FOUND":           "run not found",
 		"IDEMPOTENCY_CONFLICT":    "idempotency key was reused for a different request",
+		"UNAUTHENTICATED":         "authentication required",
+		"METHOD_NOT_ALLOWED":      "method not allowed",
 	}
 	restartEqual(t, "safe error body", body, map[string]any{"code": want, "message": messages[want]})
 }

@@ -115,7 +115,7 @@ func TestIntegrationSearchTool(t *testing.T) {
 	f := newSearchFake(t, nil)
 	executor := searchTestExecutor(t, st, f, time.Minute)
 	raw := json.RawMessage(`{"query":" \tprivate-query\u3000 "}`)
-	result, err := executor.Invoke(context.Background(), NameSearchProjectDocs, raw)
+	result, err := executor.Invoke(authedContext(), NameSearchProjectDocs, raw)
 	if err != nil || string(result.Output) != `{"documents":[],"truncated":false}` {
 		t.Fatal("empty database must return an empty array without fallback")
 	}
@@ -124,6 +124,7 @@ func TestIntegrationSearchTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	var expected []DocumentHit
+	var localVersions []store.DocumentVersionRef
 	for _, tenant := range []string{"local", "other"} {
 		for _, id := range []string{"a", "b", "c", "d"} {
 			source := "# private-title\nprivate-content-" + id
@@ -136,6 +137,7 @@ func TestIntegrationSearchTool(t *testing.T) {
 				t.Fatal("fixture should yield exactly one chunk")
 			}
 			if tenant == "local" && id != "d" {
+				localVersions = append(localVersions, store.DocumentVersionRef{DocumentID: id, VersionID: published.VersionID})
 				c := chunks[0]
 				expected = append(expected, DocumentHit{
 					DocumentID: id, VersionID: published.VersionID, Sequence: c.Sequence,
@@ -145,9 +147,17 @@ func TestIntegrationSearchTool(t *testing.T) {
 			}
 		}
 	}
+	// 模型外发只批准刚发布的 local 版本。
+	entries := make([]string, 0, len(localVersions))
+	for _, ref := range localVersions {
+		entries = append(entries, fmt.Sprintf(`{"tenant_id":"local","document_id":%q,"version_id":%q}`, ref.DocumentID, ref.VersionID))
+	}
+	t.Setenv("DOCUMENT_MODEL_ACCESS_ALLOWLIST", "["+strings.Join(entries, ",")+"]")
+	executor = searchTestExecutor(t, st, f, time.Minute)
+
 	before := toolSearchSnapshot(t, probe)
 	tags, embeds := f.tags.Load(), f.embeds.Load()
-	result, err = executor.Invoke(context.Background(), NameSearchProjectDocs, raw)
+	result, err = executor.Invoke(authedContext(), NameSearchProjectDocs, raw)
 	var out SearchOutput
 	if err != nil || json.Unmarshal(result.Output, &out) != nil || out.Truncated ||
 		!reflect.DeepEqual(out.Documents, expected) || result.ToolName != NameSearchProjectDocs {

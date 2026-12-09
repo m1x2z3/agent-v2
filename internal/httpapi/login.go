@@ -15,6 +15,7 @@ const (
 	authRequestTimeout          = 5 * time.Second
 	codeInvalidCredentials      = "INVALID_CREDENTIALS"
 	codeTenantAccessDenied      = "TENANT_ACCESS_DENIED"
+	codePermissionDenied        = "PERMISSION_DENIED"
 	codeTenantSelectionRequired = "TENANT_SELECTION_REQUIRED"
 	codeLoginRateLimited        = "LOGIN_RATE_LIMITED"
 )
@@ -141,6 +142,8 @@ func (s *requestScope) writeAuthenticationError(err error, result auth.LoginResu
 		status, code, message = http.StatusUnauthorized, codeUnauthenticated, "authentication required"
 	case errors.Is(err, auth.ErrTenantAccessDenied):
 		status, code, message = http.StatusForbidden, codeTenantAccessDenied, "tenant access denied"
+	case errors.Is(err, auth.ErrPermissionDenied):
+		status, code, message = http.StatusForbidden, codePermissionDenied, "permission denied"
 	case errors.Is(err, auth.ErrTenantSelectionRequired):
 		// 显式挑选本人团队字段，绝不将内部结果或错误直接序列化。
 		s.state.code = codeTenantSelectionRequired

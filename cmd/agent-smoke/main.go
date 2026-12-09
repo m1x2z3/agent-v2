@@ -1,7 +1,7 @@
 // Command agent-smoke 真实执行一次「分析 + 决策 + 回答」的结构化链路。
 //
-// 它只做一件事：读配置、构造客户端与 Agent、发一个问题、打印结构化结果与
-// 工具执行轨迹。不启动 HTTP 服务，也不是后续阶段的通用 CLI。
+// 它读取进程环境中的 AGENT_ACCESS_TOKEN，验签并复查当前身份后执行一次 Agent；
+// 不启动 HTTP 服务，也不是后续阶段的通用 CLI。Token 不从命令行或 .env 补齐。
 package main
 
 import (
@@ -15,8 +15,10 @@ import (
 	"syscall"
 
 	"agent-v2/internal/agent"
+	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
 	"agent-v2/internal/llm"
+	"agent-v2/internal/store"
 	"agent-v2/internal/structuredoutput"
 	"agent-v2/internal/tool"
 )
@@ -43,8 +45,48 @@ func run() error {
 		return errors.New("-question must not be empty")
 	}
 
+	// Token 只来自进程环境；不从命令行参数或 .env 补齐，也不记录原值。
+	token := strings.TrimSpace(os.Getenv("AGENT_ACCESS_TOKEN"))
+	if token == "" {
+		return errors.New("AGENT_ACCESS_TOKEN is required")
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
+		return err
+	}
+	jwtConfig, err := config.LoadJWT()
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// 验签与当前身份查询复用服务端组件；smoke 不自动迁移数据库。
+	tokenManager, err := auth.NewTokenManager(jwtConfig)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(ctx, cfg.Database)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	identityService, err := auth.NewIdentityService(st, tokenManager)
+	if err != nil {
+		return err
+	}
+	identity, err := identityService.Authenticate(ctx, token)
+	if err != nil {
+		return err
+	}
+	ctx, err = auth.WithIdentity(ctx, identity)
+	if err != nil {
+		return err
+	}
+	if _, err := auth.Authorize(ctx, auth.OperationRunAgent); err != nil {
 		return err
 	}
 
@@ -54,11 +96,9 @@ func run() error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	// smoke 只演示时间工具，不连接数据库，也不提供内置文档搜索回退。
-	chain, err := agent.New(ctx, client, tool.NewExecutor(nil))
+	// smoke 只演示时间工具；检索依赖为 nil，不提供内置文档搜索。
+	// 工具执行前会使用同一身份复查依赖重新查询当前角色。
+	chain, err := agent.New(ctx, client, tool.NewExecutor(nil, identityService))
 	if err != nil {
 		return err
 	}

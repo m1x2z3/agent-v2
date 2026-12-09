@@ -20,12 +20,10 @@ func TestIntegrationRunDocumentMigrationUpgradeAndRollback(t *testing.T) {
 	if err := migrate(ctx, st.pool, st.timeout, mapFSOf(history)); err != nil {
 		t.Fatal(err)
 	}
-	createTestConversation(t, st, testLocalTenant, "history", "")
-	if _, err := st.AppendMessage(ctx, AppendMessageParams{
-		TenantID: testLocalTenant, ConversationID: "history", ID: "assistant", Role: MessageRoleAssistant, Content: "历史答案",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// v2 历史数据使用旧列直接写入；0005 尚未应用，因此没有 created_by。
+	mustExec(t, st, `insert into conversations (tenant_id,id,title) values ('local','history','')`)
+	mustExec(t, st, `insert into messages (tenant_id,conversation_id,id,sequence,role,content)
+		values ('local','history','assistant',1,'assistant','历史答案')`)
 	for _, status := range []string{"running", "succeeded", "failed", "canceled"} {
 		assistant, code := "", ""
 		if status == "succeeded" {
@@ -34,7 +32,7 @@ func TestIntegrationRunDocumentMigrationUpgradeAndRollback(t *testing.T) {
 		if status == "failed" || status == "canceled" {
 			code = "AGENT_FAILED"
 		}
-		insertRunFixture(t, st, "history", status, status, assistant, code, "", "")
+		insertLegacyRunFixture(t, st, "history", status, status, assistant, code, "", "")
 	}
 	mustExec(t, st, `insert into tool_calls (tenant_id,run_id,id,sequence,tool_name,arguments,output)
 		values ('local','succeeded','tool',1,'fixture','{}','{}')`)
@@ -87,16 +85,18 @@ func TestIntegrationRunDocumentMigrationUpgradeAndRollback(t *testing.T) {
 			t.Fatal("upgrade or rerun modified existing data or migration history")
 		}
 	}
+	// 应用 0004/0005 后，历史行 created_by 保持 NULL：未认领前不可见，
+	// 既不能读取，也不能通过历史 key 重放或写入。
+	mustMigrate(t, st)
 	for _, status := range []RunStatus{RunStatusRunning, RunStatusSucceeded, RunStatusFailed, RunStatusCanceled} {
-		got, err := st.GetRunResult(ctx, testLocalTenant, string(status))
-		if err != nil || got.Run.Mode != RunModeAuto || got.Run.DocumentAnswer != nil || got.Run.Status != status {
-			t.Fatalf("historical run compatibility: status=%s err=%v", status, err)
+		if _, err := st.GetRunResult(ctx, testLocalTenant, testUserID, string(status)); !errors.Is(err, ErrRunNotFound) {
+			t.Fatalf("unclaimed historical run visible: status=%s err=%v", status, err)
 		}
 	}
 	p := startRunParams("history", "unused", "问题")
 	p.IdempotencyKey = "key_succeeded"
-	if got, created, err := st.StartRun(ctx, p); err != nil || created || got.ID != "succeeded" || got.Mode != RunModeAuto {
-		t.Fatalf("historical default-mode replay failed: %v", err)
+	if _, _, err := st.StartRun(ctx, p); !errors.Is(err, ErrConversationNotFound) {
+		t.Fatalf("unclaimed historical conversation accepted a run: %v", err)
 	}
 }
 
@@ -105,7 +105,8 @@ func TestIntegrationRunDocumentMigrationConstraints(t *testing.T) {
 	mustMigrate(t, st)
 	run := runningRunFixture(t, st, "constraints", "constraints")
 	if _, err := st.AppendMessage(context.Background(), AppendMessageParams{
-		TenantID: testLocalTenant, ConversationID: run.ConversationID, ID: "assistant",
+		TenantID: testLocalTenant,
+		UserID:   testUserID, ConversationID: run.ConversationID, ID: "assistant",
 		Role: MessageRoleAssistant, Content: "答案",
 	}); err != nil {
 		t.Fatal(err)
@@ -139,5 +140,39 @@ func TestIntegrationRunDocumentMigrationConstraints(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// insertLegacyRunFixture 在 0005 之前的历史 schema 上写入 Run，不包含 created_by。
+func insertLegacyRunFixture(t *testing.T, st *Store, conversationID, runID, status, assistantMessageID, errorCode, errorStage, errorOp string) {
+	t.Helper()
+	var assistant any
+	if assistantMessageID != "" {
+		assistant = assistantMessageID
+	}
+	mustExec(t, st, `insert into messages (tenant_id,conversation_id,id,sequence,role,content)
+		select 'local','`+conversationID+`','msg_`+runID+`',coalesce(max(sequence),0)+1,'user','问题'
+		from messages where tenant_id='local' and conversation_id='`+conversationID+`'`)
+	var code, stage, op any
+	if errorCode != "" {
+		code = errorCode
+	}
+	if errorStage != "" {
+		stage = errorStage
+	}
+	if errorOp != "" {
+		op = errorOp
+	}
+	if _, err := st.pool.Exec(context.Background(), `
+		insert into agent_runs
+			(tenant_id, id, conversation_id, user_message_id, assistant_message_id,
+			 request_id, idempotency_key, status, model, analysis_summary,
+			 error_code, error_stage, error_op, finished_at)
+		values ('local',$1,$2,$3,$4,$5,$6,$7,'deepseek-chat','摘要',$8,$9,$10,
+		        case when $7 = 'running' then null else now() end)`,
+		runID, conversationID, "msg_"+runID, assistant,
+		"req_"+runID, "key_"+runID, status, code, stage, op,
+	); err != nil {
+		t.Fatalf("insert legacy run fixture: %v", err)
 	}
 }

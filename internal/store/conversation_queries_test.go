@@ -23,10 +23,11 @@ func TestConversationQueriesRejectInvalidIDs(t *testing.T) {
 					conversation = value
 				}
 				st := noPoolStore()
-				_, err := st.GetConversation(context.Background(), tenant, conversation)
+				_, err := st.GetConversation(context.Background(), tenant, testUserID, conversation)
 				requireQueryInputError(t, err, field)
 				_, err = st.ListMessages(context.Background(), ListMessagesParams{
-					TenantID: tenant, ConversationID: conversation, Limit: 20,
+					TenantID: tenant,
+					UserID:   testUserID, ConversationID: conversation, Limit: 20,
 				})
 				requireQueryInputError(t, err, field)
 			})
@@ -37,23 +38,23 @@ func TestConversationQueriesRejectInvalidIDs(t *testing.T) {
 func TestListMessagesRejectsInvalidBounds(t *testing.T) {
 	for _, limit := range []int{-1, 0, 101, math.MaxInt} {
 		_, err := noPoolStore().ListMessages(context.Background(), ListMessagesParams{
-			TenantID: "local", ConversationID: "conv_1", Limit: limit,
+			TenantID: "local", UserID: testUserID, ConversationID: "conv_1", Limit: limit,
 		})
 		requireQueryInputError(t, err, "limit")
 	}
 	_, err := noPoolStore().ListMessages(context.Background(), ListMessagesParams{
-		TenantID: "local", ConversationID: "conv_1", Limit: 20, AfterSequence: -1,
+		TenantID: "local", UserID: testUserID, ConversationID: "conv_1", Limit: 20, AfterSequence: -1,
 	})
 	requireQueryInputError(t, err, "after_sequence")
 }
 
 func TestConversationQueriesAcceptValidInputBeforePool(t *testing.T) {
-	_, err := noPoolStore().GetConversation(context.Background(), " local ", " conv_secret ")
+	_, err := noPoolStore().GetConversation(context.Background(), " local ", testUserID, " conv_secret ")
 	requireQueryFailure(t, err, "store: get conversation failed")
 	for _, limit := range []int{1, 20, 100} {
 		for _, after := range []int64{0, 1, math.MaxInt64} {
 			page, err := noPoolStore().ListMessages(context.Background(), ListMessagesParams{
-				TenantID: " local ", ConversationID: " conv_secret ", Limit: limit, AfterSequence: after,
+				TenantID: " local ", UserID: testUserID, ConversationID: " conv_secret ", Limit: limit, AfterSequence: after,
 			})
 			requireQueryFailure(t, err, "store: list messages failed")
 			if page.Messages != nil || page.HasMore || page.NextAfterSequence != 0 {
@@ -71,12 +72,12 @@ func TestConversationQueriesHonorContext(t *testing.T) {
 		if expired {
 			want = context.DeadlineExceeded
 		}
-		conversation, err := st.GetConversation(ctx, "local", "conv_secret")
+		conversation, err := st.GetConversation(ctx, "local", testUserID, "conv_secret")
 		if !errors.Is(err, want) || conversation != (Conversation{}) {
 			t.Fatalf("GetConversation = (%+v, %v), want zero result and %v", conversation, err, want)
 		}
 		_, err = st.ListMessages(ctx, ListMessagesParams{
-			TenantID: "local", ConversationID: "conv_secret", Limit: 20,
+			TenantID: "local", UserID: testUserID, ConversationID: "conv_secret", Limit: 20,
 		})
 		if !errors.Is(err, want) {
 			t.Fatalf("ListMessages error = %v, want %v", err, want)
@@ -86,7 +87,7 @@ func TestConversationQueriesHonorContext(t *testing.T) {
 		}
 		// Invalid parameters remain distinguishable even on a canceled request.
 		_, err = st.ListMessages(ctx, ListMessagesParams{
-			TenantID: "local", ConversationID: "conv_1", Limit: 0,
+			TenantID: "local", UserID: testUserID, ConversationID: "conv_1", Limit: 0,
 		})
 		requireQueryInputError(t, err, "limit")
 		cancel()

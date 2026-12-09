@@ -38,7 +38,7 @@ func TestListRunsRejectsInvalidInput(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			params := ListRunsParams{TenantID: "local", ConversationID: "conv_1", Limit: 20}
+			params := ListRunsParams{TenantID: "local", UserID: testUserID, ConversationID: "conv_1", Limit: 20}
 			tc.mutate(&params)
 			runs, err := noPoolStore().ListRuns(context.Background(), params)
 			requireQueryInputError(t, err, tc.field)
@@ -52,7 +52,7 @@ func TestListRunsRejectsInvalidInput(t *testing.T) {
 func TestListRunsAcceptsValidInputBeforePool(t *testing.T) {
 	for _, limit := range []int{1, 20, 100} {
 		runs, err := noPoolStore().ListRuns(context.Background(), ListRunsParams{
-			TenantID: " local ", ConversationID: " conv_secret ", Limit: limit,
+			TenantID: " local ", UserID: testUserID, ConversationID: " conv_secret ", Limit: limit,
 		})
 		requireQueryFailure(t, err, "store: list runs failed")
 		if runs != nil {
@@ -68,7 +68,7 @@ func TestListRunsHonorsContext(t *testing.T) {
 		if expired {
 			want = context.DeadlineExceeded
 		}
-		params := ListRunsParams{TenantID: "local", ConversationID: "conv_secret", Limit: 20}
+		params := ListRunsParams{TenantID: "local", UserID: testUserID, ConversationID: "conv_secret", Limit: 20}
 		runs, err := noPoolStore().ListRuns(ctx, params)
 		if !errors.Is(err, want) || runs != nil {
 			t.Fatalf("ListRuns = (%+v, %v), want nil and %v", runs, err, want)

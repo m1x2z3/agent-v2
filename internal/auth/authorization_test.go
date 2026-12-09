@@ -1,0 +1,63 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"agent-v2/internal/store"
+)
+
+func TestAuthorizeRoleMatrix(t *testing.T) {
+	cases := []struct {
+		role store.MembershipRole
+		op   Operation
+		want bool
+	}{
+		{store.RoleViewer, OperationReadConversation, true},
+		{store.RoleViewer, OperationReadMessages, true},
+		{store.RoleViewer, OperationReadRun, true},
+		{store.RoleViewer, OperationCreateConversation, false},
+		{store.RoleDeveloper, OperationCreateConversation, true},
+		{store.RoleDeveloper, OperationSearchDocuments, true},
+		{store.RoleDeveloper, OperationCreateRun, true},
+		{store.RoleDeveloper, OperationImportDocuments, false},
+		{store.RoleMaintainer, OperationImportDocuments, true},
+		{store.RoleAdmin, OperationImportDocuments, true},
+		{store.RoleAdmin, OperationCreateRun, true},
+	}
+	for _, tc := range cases {
+		ctx, err := WithIdentity(context.Background(), CurrentIdentity{
+			UserID: "user-1",
+			Membership: store.Membership{
+				TenantID: "team-1", Role: tc.role,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Authorize(ctx, tc.op)
+		if tc.want && err != nil {
+			t.Fatalf("role=%s op=%s denied: %v", tc.role, tc.op, err)
+		}
+		if !tc.want && !errors.Is(err, ErrPermissionDenied) {
+			t.Fatalf("role=%s op=%s error=%v, want permission denied", tc.role, tc.op, err)
+		}
+	}
+}
+
+func TestAuthorizeRequiresIdentity(t *testing.T) {
+	if _, err := Authorize(context.Background(), OperationReadConversation); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatal("missing identity not rejected")
+	}
+	ctx, err := WithIdentity(context.Background(), CurrentIdentity{
+		UserID:     "user-1",
+		Membership: store.Membership{TenantID: "team-1", Role: "unknown"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Authorize(ctx, OperationReadConversation); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatal("unknown role was allowed")
+	}
+}

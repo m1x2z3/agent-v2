@@ -89,26 +89,21 @@ func TestAuthenticationCancellationAndRequestIDFailure(t *testing.T) {
 
 func TestAuthenticationIdentityContext(t *testing.T) {
 	identity := auth.CurrentIdentity{UserID: "trusted", Username: "tester", Membership: store.Membership{TenantID: "team", Role: store.RoleViewer}}
-	ctx := context.WithValue(t.Context(), authenticatedIdentityKey{}, identity)
-	if got, ok := identityFromContext(ctx); !ok || got != identity {
+	ctx, err := auth.WithIdentity(t.Context(), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := auth.IdentityFromContext(ctx); !ok || got != identity {
 		t.Fatal("私有身份未传递")
 	}
+
+	// 响应身份只来自认证结果，不从请求参数或已有 Context 的伪造值读取。
 	rec := httptest.NewRecorder()
 	scope := &requestScope{ctx: t.Context(), recorder: &statusRecorder{ResponseWriter: rec}, state: &requestLog{}, requestID: "id"}
-	scope.writeIdentity(httptest.NewRequest("GET", "/auth/me?user_id=forged", nil))
-	if rec.Code != 500 || strings.Contains(rec.Body.String(), "forged") {
-		t.Fatal("缺少可信 Context 未拒绝")
-	}
-	h := &Handler{config: HandlerConfig{PersistenceTimeout: authRequestTimeout}, newRequestID: func() (string, error) { return "id", nil }, logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		identity: identityServiceFunc(func(context.Context, string) (auth.CurrentIdentity, error) { return identity, nil }),
-	}
-	forged := auth.CurrentIdentity{UserID: "forged"}
-	req := httptest.NewRequest("GET", "/auth/me", nil).WithContext(context.WithValue(t.Context(), authenticatedIdentityKey{}, forged))
-	req.Header.Set("Authorization", "Bearer synthetic")
-	rec = httptest.NewRecorder()
-	h.serveRestrictedHTTP(rec, req)
-	if rec.Code != 200 || strings.Contains(rec.Body.String(), "forged") || !strings.Contains(rec.Body.String(), "trusted") {
-		t.Fatal("已有 Context 覆盖了认证结果")
+	scope.writeIdentity(identity)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "forged") ||
+		!strings.Contains(rec.Body.String(), "trusted") {
+		t.Fatal("身份响应被请求输入覆盖")
 	}
 }
 
@@ -118,7 +113,9 @@ func TestAuthenticationJSONLimitsAndMediaType(t *testing.T) {
 		calls++
 		return auth.LoginResult{}, nil
 	}),
-		identityServiceFunc(func(context.Context, string) (auth.CurrentIdentity, error) { return auth.CurrentIdentity{}, nil }), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		identityServiceFunc(func(context.Context, string) (auth.CurrentIdentity, error) { return auth.CurrentIdentity{}, nil }),
+		newFakeConversationStore(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: authRequestTimeout, RunModel: "deepseek-chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +151,8 @@ func TestAuthenticationSlowBodyAndQueryBudget(t *testing.T) {
 			<-ctx.Done()
 			return auth.CurrentIdentity{UserID: "private-late-result"}, nil
 		}),
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
+		newFakeConversationStore(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: authRequestTimeout, RunModel: "deepseek-chat"})
 	if err != nil {
 		t.Fatal(err)
 	}

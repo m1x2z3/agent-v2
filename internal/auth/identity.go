@@ -3,13 +3,19 @@ package auth
 import (
 	"context"
 	"errors"
+	"time"
 
 	"agent-v2/internal/store"
 )
 
+// 身份查询最多占用 5 秒，同时继承父请求更短的剩余预算。
+const identityQueryTimeout = 5 * time.Second
+
 var (
 	ErrIdentityService = errors.New("auth: identity service is not initialized")
 	ErrUnauthenticated = errors.New("auth: unauthenticated")
+	// ErrIdentityOperation 标记验签组件或身份查询的内部故障，不代表权限不足。
+	ErrIdentityOperation = errors.New("auth: identity operation failed")
 )
 
 type TokenVerifier interface {
@@ -54,6 +60,9 @@ func (s *IdentityService) Authenticate(ctx context.Context, token string) (Curre
 	if s == nil || s.store == nil || s.tokens == nil {
 		return CurrentIdentity{}, ErrIdentityService
 	}
+	if ctx == nil {
+		return CurrentIdentity{}, ErrIdentityContext
+	}
 	if err := ctx.Err(); err != nil {
 		return CurrentIdentity{}, err
 	}
@@ -69,10 +78,46 @@ func (s *IdentityService) Authenticate(ctx context.Context, token string) (Curre
 		return CurrentIdentity{}, &identityOperationError{op: "verify token", cause: err}
 	}
 
-	// 只使用签名身份作为查询条件；角色从数据库读取，不沿用登录时的快照。
-	current, err := s.store.GetUserIdentity(ctx, signed.UserID, signed.TenantID)
-	if ctx.Err() != nil {
-		return CurrentIdentity{}, ctx.Err()
+	// 入口认证与执行中复查共用查库规则，但只有入口认证负责检查原始凭证。
+	return s.readCurrentIdentity(ctx, signed.UserID, signed.TenantID)
+}
+
+// Recheck 仅复查可信 Context 绑定的用户和团队，不接受客户端或模型提供的身份参数。
+// 不重新验签、不读取或延长 Token；角色始终以本次数据库结果为准。
+func (s *IdentityService) Recheck(ctx context.Context) (CurrentIdentity, error) {
+	if s == nil || s.store == nil {
+		return CurrentIdentity{}, ErrIdentityService
+	}
+	if ctx == nil {
+		return CurrentIdentity{}, ErrIdentityContext
+	}
+	if err := ctx.Err(); err != nil {
+		return CurrentIdentity{}, err
+	}
+	trusted, ok := IdentityFromContext(ctx)
+	if !ok {
+		return CurrentIdentity{}, ErrUnauthenticated
+	}
+	// 只使用旧快照的身份键，不检查旧角色后提前放行或拒绝；升降级均在本次查询生效。
+	// 返回值不修改原 Context，调用方必须使用新身份做后续角色判断，不能继续使用旧快照。
+	return s.readCurrentIdentity(ctx, trusted.UserID, trusted.Membership.TenantID)
+}
+
+func (s *IdentityService) readCurrentIdentity(ctx context.Context, userID, tenantID string) (CurrentIdentity, error) {
+	// 两条路径均只接受格式有效的身份键；验签依赖返回坏数据时按内部故障拒绝。
+	// 不修剪 ID、不切换团队，也不使用 local 或其他成员关系兜底。
+	if !validTokenID(userID) || !validTokenID(tenantID) {
+		return CurrentIdentity{}, &identityOperationError{op: "read identity", cause: store.ErrInvalidIdentityData}
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, identityQueryTimeout)
+	defer cancel()
+	if err := queryCtx.Err(); err != nil {
+		return CurrentIdentity{}, err
+	}
+	current, err := s.store.GetUserIdentity(queryCtx, userID, tenantID)
+	if queryCtx.Err() != nil {
+		// 即便依赖在取消或超时后返回成功，也不能交付过期的身份查询结果。
+		return CurrentIdentity{}, queryCtx.Err()
 	}
 	if errors.Is(err, store.ErrUserNotFound) {
 		return CurrentIdentity{}, ErrUnauthenticated
@@ -81,7 +126,7 @@ func (s *IdentityService) Authenticate(ctx context.Context, token string) (Curre
 		return CurrentIdentity{}, &identityOperationError{op: "read identity", cause: err}
 	}
 	// 不把依赖返回的其他用户或团队当成已认证身份，边界不一致按内部故障拒绝。
-	if current.UserID != signed.UserID {
+	if current.UserID != userID {
 		return CurrentIdentity{}, &identityOperationError{op: "read identity", cause: store.ErrInvalidIdentityData}
 	}
 	// 账号禁用优先于成员缺失，避免将已失效账号误判成仅缺少团队权限。
@@ -91,7 +136,13 @@ func (s *IdentityService) Authenticate(ctx context.Context, token string) (Curre
 	if current.Membership == nil {
 		return CurrentIdentity{}, ErrTenantAccessDenied
 	}
-	if current.Membership.TenantID != signed.TenantID {
+	if current.Membership.TenantID != tenantID {
+		return CurrentIdentity{}, &identityOperationError{op: "read identity", cause: store.ErrInvalidIdentityData}
+	}
+	// 未知角色属于身份数据损坏，不当成 Viewer，也不伪装成正常的角色不足。
+	switch current.Membership.Role {
+	case store.RoleViewer, store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
+	default:
 		return CurrentIdentity{}, &identityOperationError{op: "read identity", cause: store.ErrInvalidIdentityData}
 	}
 	// 复制成员值，不向外暴露 Store/Fake 的共享指针；不保留或回传原始凭证。
@@ -106,6 +157,7 @@ type identityOperationError struct {
 	cause error
 }
 
-func (e *identityOperationError) Error() string    { return "auth: identity " + e.op + " failed" }
-func (e *identityOperationError) GoString() string { return e.Error() }
-func (e *identityOperationError) Unwrap() error    { return e.cause }
+func (e *identityOperationError) Error() string        { return "auth: identity " + e.op + " failed" }
+func (e *identityOperationError) GoString() string     { return e.Error() }
+func (e *identityOperationError) Unwrap() error        { return e.cause }
+func (e *identityOperationError) Is(target error) bool { return target == ErrIdentityOperation }

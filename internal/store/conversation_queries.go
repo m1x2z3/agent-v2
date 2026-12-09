@@ -12,7 +12,9 @@ import (
 const maxQueryLimit = 100
 
 type ListMessagesParams struct {
-	TenantID       string
+	TenantID string
+	// UserID 是可信身份中的访问者；会话必须属于该用户，否则与不存在同样处理。
+	UserID         string
 	ConversationID string
 	AfterSequence  int64
 	Limit          int
@@ -24,11 +26,13 @@ type MessagePage struct {
 	NextAfterSequence int64
 }
 
-func (s *Store) GetConversation(ctx context.Context, tenantID, conversationID string) (Conversation, error) {
-	tenantID = strings.TrimSpace(tenantID)
+func (s *Store) GetConversation(ctx context.Context, tenantID, userID, conversationID string) (Conversation, error) {
 	conversationID = strings.TrimSpace(conversationID)
 	if err := validateConversationQuery(tenantID, conversationID); err != nil {
 		return Conversation{}, err
+	}
+	if !validIdentityID(userID) {
+		return Conversation{}, invalidInput("user_id")
 	}
 	if err := ctx.Err(); err != nil {
 		return Conversation{}, fmt.Errorf("store: get conversation: %w", err)
@@ -44,8 +48,8 @@ func (s *Store) GetConversation(ctx context.Context, tenantID, conversationID st
 	err := s.pool.QueryRow(opCtx, `
 		select id, title, created_at, updated_at
 		from conversations
-		where tenant_id = $1 and id = $2`,
-		tenantID, conversationID,
+		where tenant_id = $1 and id = $2 and created_by = $3`,
+		tenantID, conversationID, userID,
 	).Scan(&conversation.ID, &conversation.Title, &conversation.CreatedAt, &conversation.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Conversation{}, ErrConversationNotFound
@@ -58,10 +62,12 @@ func (s *Store) GetConversation(ctx context.Context, tenantID, conversationID st
 
 // ListMessages returns an ordered page; its cursor remains usable after an empty read.
 func (s *Store) ListMessages(ctx context.Context, params ListMessagesParams) (MessagePage, error) {
-	params.TenantID = strings.TrimSpace(params.TenantID)
 	params.ConversationID = strings.TrimSpace(params.ConversationID)
 	if err := validateConversationQuery(params.TenantID, params.ConversationID); err != nil {
 		return MessagePage{}, err
+	}
+	if !validIdentityID(params.UserID) {
+		return MessagePage{}, invalidInput("user_id")
 	}
 	if params.AfterSequence < 0 {
 		return MessagePage{}, invalidInput("after_sequence")
@@ -78,7 +84,7 @@ func (s *Store) ListMessages(ctx context.Context, params ListMessagesParams) (Me
 	if s.pool == nil {
 		return MessagePage{}, errors.New("store: list messages failed")
 	}
-	if err := s.requireConversation(opCtx, params.TenantID, params.ConversationID, "list messages"); err != nil {
+	if err := s.requireOwnedConversation(opCtx, params.TenantID, params.UserID, params.ConversationID, "list messages"); err != nil {
 		return MessagePage{}, err
 	}
 
@@ -122,7 +128,7 @@ func (s *Store) ListMessages(ctx context.Context, params ListMessagesParams) (Me
 }
 
 func validateConversationQuery(tenantID, conversationID string) error {
-	if tenantID == "" || !validText(tenantID) {
+	if !validIdentityID(tenantID) {
 		return invalidInput("tenant_id")
 	}
 	if conversationID == "" || !validText(conversationID) {
@@ -139,6 +145,25 @@ func (s *Store) requireConversation(ctx context.Context, tenantID, conversationI
 		select id from conversations
 		where tenant_id = $1 and id = $2`,
 		tenantID, conversationID,
+	).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrConversationNotFound
+	}
+	if err != nil {
+		return storeOpError(ctx, op)
+	}
+	return nil
+}
+
+// requireOwnedConversation 在团队范围内再校验会话创建者；
+// 不属于该用户的会话与不存在的会话统一返回未找到，不泄露存在性。
+// Run 列表在第 11 步切换到本检查，当前保留旧的团队级 helper。
+func (s *Store) requireOwnedConversation(ctx context.Context, tenantID, userID, conversationID, op string) error {
+	var id string
+	err := s.pool.QueryRow(ctx, `
+		select id from conversations
+		where tenant_id = $1 and id = $2 and created_by = $3`,
+		tenantID, conversationID, userID,
 	).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrConversationNotFound

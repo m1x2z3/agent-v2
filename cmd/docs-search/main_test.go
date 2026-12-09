@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -201,6 +202,8 @@ func TestTotalBudgetIncludesDatabaseOpen(t *testing.T) {
 	})
 	f := newFake(t, "")
 	isolateConfig(t, "postgres://"+listener.Addr().String()+"/unused?sslmode=disable", f.server.URL)
+	t.Setenv("AGENT_ACCESS_TOKEN", "synthetic-token")
+	t.Setenv("AUTH_JWT_SECRET", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("s", 32))))
 	t.Setenv("DOCUMENT_SEARCH_TIMEOUT", "200ms")
 	t.Setenv("DATABASE_TIMEOUT", "5s")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

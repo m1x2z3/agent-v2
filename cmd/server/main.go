@@ -36,11 +36,11 @@ func main() {
 	}
 }
 
-// buildAgent 保留已有 Agent 装配逻辑供组件回归，当前生产启动不调用它。
+// buildAgent 装配生产 Agent；模型未配置时返回 nil，认证与查询能力不受影响。
 //
 // 未配置模型时返回 nil（不构造模型客户端或检索器、不发起网络请求），
 // 原业务 Handler 的执行接口返回 MODEL_NOT_CONFIGURED；生产入口始终先拒绝业务请求。
-func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, logger *slog.Logger) (*agent.Agent, error) {
+func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, identity tool.IdentityRechecker, logger *slog.Logger) (*agent.Agent, error) {
 	if strings.TrimSpace(cfg.LLM.APIKey) == "" {
 		logger.Info("model is not configured",
 			"effect", "POST /agent and POST /conversations/{id}/runs return 503 MODEL_NOT_CONFIGURED",
@@ -54,11 +54,14 @@ func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, logger 
 	}
 
 	// 只校验检索配置，不探测 Ollama；离线只在模型实际选择搜索时影响请求。
-	searcher, err := document.NewSearcher(st, cfg.Embedding, cfg.DocumentSearchTimeout)
+	// 模型外发检索只能命中当前团队的批准版本，未批准时按许可不足拒绝。
+	searcher, err := document.NewSearcherWithModelAccess(
+		st, cfg.Embedding, cfg.DocumentSearchTimeout, cfg.DocumentModelAccessAllowlist)
 	if err != nil {
 		return nil, fmt.Errorf("build document searcher: %w", err)
 	}
-	runner, err := agent.New(ctx, client, tool.NewExecutor(searcher))
+	// 工具执行前会用同一身份服务重新查询当前账号、成员和角色。
+	runner, err := agent.New(ctx, client, tool.NewExecutor(searcher, identity))
 	if err != nil {
 		return nil, fmt.Errorf("build agent: %w", err)
 	}
@@ -83,7 +86,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	tokens, err := auth.NewTokenManager(jwtConfig)
+	tokenManager, err := auth.NewTokenManager(jwtConfig)
 	if err != nil {
 		return err
 	}
@@ -111,16 +114,27 @@ func run(logger *slog.Logger) error {
 	logger.Info("database migrated")
 
 	// 只向登录服务注入身份读取能力；共享保护组件，不为每次请求重置额度。
-	// HTTP 不持有业务 Store 或 Agent，尚未隔离的业务仍由门禁直接拒绝。
-	login, err := auth.NewLoginService(storeDB, tokens, auth.NewLoginGuard())
+	// 认证通过后，业务请求复用同一 scope 进入 Store 与 Agent。
+	login, err := auth.NewLoginService(storeDB, tokenManager, auth.NewLoginGuard())
 	if err != nil {
 		return err
 	}
-	identity, err := auth.NewIdentityService(storeDB, tokens)
+	identity, err := auth.NewIdentityService(storeDB, tokenManager)
 	if err != nil {
 		return err
 	}
-	handler, err := httpapi.NewAuthenticationHandler(login, identity, logger)
+	// 模型未配置时 agentRunner 为 nil：认证与查询仍可用，执行请求返回 MODEL_NOT_CONFIGURED。
+	agentRunner, err := buildAgent(ctx, cfg, storeDB, identity, logger)
+	if err != nil {
+		return err
+	}
+	handler, err := httpapi.NewAuthenticationHandler(login, identity, storeDB, agentRunner, logger,
+		httpapi.HandlerConfig{
+			AgentRequestTimeout: cfg.AgentRequestTimeout,
+			// 持久化请求复用文档检索预算作为上限，均远小于整请求预算。
+			PersistenceTimeout: cfg.DocumentSearchTimeout,
+			RunModel:           cfg.LLM.Model,
+		})
 	if err != nil {
 		return err
 	}

@@ -12,13 +12,13 @@ import (
 func doRequest(t *testing.T, method, path string) *httptest.ResponseRecorder {
 	t.Helper()
 
-	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	handler.serveWithIdentity(rec, httptest.NewRequest(method, path, nil))
 	return rec
 }
 
@@ -122,11 +122,11 @@ func TestAllResponsesAreJSONObjects(t *testing.T) {
 func TestEarlyResponsesDoNotWaitForUnreadBody(t *testing.T) {
 	// 这些路由不读 body，但客户端声明了 body 却只发了一部分。net/http 默认会
 	// 尝试 drain 剩余 body 再复用连接；没有读超时就会把响应一直卡住。
-	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 	t.Cleanup(server.Close)
 
 	cases := []struct {
@@ -187,11 +187,11 @@ func TestEarlyResponsesDoNotWaitForUnreadBody(t *testing.T) {
 
 func TestHealthKeepsConnectionAliveWithoutBody(t *testing.T) {
 	// 没有 body 的正常请求不应被关闭连接，keep-alive 必须保持。
-	handler, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, newFakeConversationStore(), discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 	t.Cleanup(server.Close)
 
 	conn, reader := dialRequest(t, server, "GET /health HTTP/1.1\r\nHost: test\r\n\r\n")

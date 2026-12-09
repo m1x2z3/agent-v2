@@ -12,16 +12,15 @@ import (
 
 	"agent-v2/internal/agent"
 	"agent-v2/internal/store"
-	"agent-v2/internal/tool"
 )
 
 // newRunTestHandler 构造没有 Agent 的 handler，用于校验类用例。
 func newRunTestHandler(t *testing.T, fake *fakeConversationStore) *Handler {
 	t.Helper()
 
-	handler, err := NewHandler(nil, fake, discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(nil, fake, discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v, want nil", err)
+		t.Fatalf("newComponentHandler() error = %v, want nil", err)
 	}
 	return handler
 }
@@ -36,7 +35,7 @@ func postRun(t *testing.T, handler *Handler, path, key, body string) *httptest.R
 		req.Header.Set(idempotencyKeyHeader, key)
 	}
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	handler.serveWithIdentity(rec, req)
 	return rec
 }
 
@@ -78,7 +77,7 @@ func TestCreateRunExecutesAndPersists(t *testing.T) {
 	}
 
 	started, ok := fake.lastStarted()
-	if !ok || started.TenantID != localTenantID || started.Question != "分析构建失败" {
+	if !ok || started.TenantID != "local" || started.Question != "分析构建失败" {
 		t.Fatalf("start params = %+v", started)
 	}
 
@@ -86,7 +85,7 @@ func TestCreateRunExecutesAndPersists(t *testing.T) {
 	if !ok {
 		t.Fatal("FinishRun was not called")
 	}
-	if finishParams.TenantID != localTenantID || finishParams.RunID != started.RunID {
+	if finishParams.TenantID != "local" || finishParams.RunID != started.RunID {
 		t.Fatalf("finish params = %+v", finishParams)
 	}
 	if finishParams.Answer != "最终答案" || finishParams.AnalysisSummary != "任务摘要" {
@@ -294,13 +293,13 @@ func TestCreateRunAgentFailure(t *testing.T) {
 	model.withUsage = true
 	model.statuses = []int{http.StatusOK, http.StatusInternalServerError}
 
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v", err)
 	}
-	handler, err := NewHandler(runner, fake, discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(runner, fake, discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v", err)
+		t.Fatalf("newComponentHandler() error = %v", err)
 	}
 
 	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
@@ -332,13 +331,13 @@ func TestCreateRunRateLimited(t *testing.T) {
 	model.withUsage = true
 	model.statuses = []int{http.StatusOK, http.StatusTooManyRequests}
 
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v", err)
 	}
-	handler, err := NewHandler(runner, fake, discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(runner, fake, discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v", err)
+		t.Fatalf("newComponentHandler() error = %v", err)
 	}
 
 	rec := postRun(t, handler, "/conversations/conv_1/runs", "run-key-1", `{"question":"x"}`)
@@ -390,7 +389,7 @@ func TestCreateRunCancelWritesNoResponse(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		handler.ServeHTTP(rec, req)
+		handler.serveWithIdentity(rec, req)
 		close(done)
 	}()
 
@@ -560,13 +559,13 @@ func TestCreateRunLogsOriginalRunID(t *testing.T) {
 	model, client := newFakeModel(t,
 		`{"summary":"摘要"}`, `{"action":"answer"}`, `{"answer":"最终答案"}`)
 	model.withUsage = true
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v", err)
 	}
-	handler, err := NewHandler(runner, fake, logger, handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(runner, fake, logger, handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v", err)
+		t.Fatalf("newComponentHandler() error = %v", err)
 	}
 
 	rec := postRun(t, handler, "/conversations/conv_1/runs", "secret-key-1", `{"question":"机密问题"}`)
@@ -705,7 +704,7 @@ func TestRunRouteMatching(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(idempotencyKeyHeader, "k1")
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		handler.serveWithIdentity(rec, req)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("%s: status = %d, want 404", path, rec.Code)
 		}
@@ -716,7 +715,7 @@ func TestRunRouteMatching(t *testing.T) {
 	reqCt.Header.Set("Content-Type", "text/plain")
 	reqCt.Header.Set(idempotencyKeyHeader, "k1")
 	recCt := httptest.NewRecorder()
-	handler.ServeHTTP(recCt, reqCt)
+	handler.serveWithIdentity(recCt, reqCt)
 	if recCt.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("wrong content type: status = %d, want 415", recCt.Code)
 	}
@@ -724,7 +723,7 @@ func TestRunRouteMatching(t *testing.T) {
 	// 错误方法：405 + Allow。
 	req := httptest.NewRequest(http.MethodDelete, "/conversations/conv_1/runs", nil)
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	handler.serveWithIdentity(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want 405", rec.Code)
 	}
@@ -746,8 +745,8 @@ func TestNewHandlerRejectsInvalidRunModel(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			config := handlerTestConfig(time.Minute)
 			config.RunModel = model
-			if _, err := NewHandler(nil, newFakeConversationStore(), discardLogger(), config); err == nil {
-				t.Fatalf("NewHandler(RunModel=%q) error = nil, want an error", model)
+			if _, err := newComponentHandler(nil, newFakeConversationStore(), discardLogger(), config); err == nil {
+				t.Fatalf("newComponentHandler(RunModel=%q) error = nil, want an error", model)
 			}
 		})
 	}
@@ -757,7 +756,7 @@ func TestNewHandlerRejectsInvalidRunModel(t *testing.T) {
 // 提前响应不会被未消费 body 的自动 drain 卡住。
 func TestRunEarlyResponsesDoNotWaitForUnreadBody(t *testing.T) {
 	handler := newRunTestHandler(t, newFakeConversationStore())
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(handler.serveWithIdentity))
 	t.Cleanup(server.Close)
 
 	conn, reader := dialRequest(t, server, "POST /conversations/conv_1/runs HTTP/1.1\r\nHost: test\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\nab")
@@ -789,7 +788,7 @@ func TestAgentDoesNotCreateRuns(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, agentPath, strings.NewReader(`{"question":"hi"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	handler.serveWithIdentity(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
@@ -897,7 +896,7 @@ func TestCreateRunCancelPersistenceFailure(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		handler.ServeHTTP(rec, req)
+		handler.serveWithIdentity(rec, req)
 		close(done)
 	}()
 
@@ -927,13 +926,13 @@ func TestCreateRunWithoutUsageKeepsTokensNull(t *testing.T) {
 	model, client := newFakeModel(t,
 		`{"summary":"摘要"}`, `{"action":"answer"}`, `{"answer":"最终答案"}`)
 	// 不使用 usage：Result.Usage 为 nil，FinishRun 收到 nil TokenUsage。
-	runner, err := agent.New(context.Background(), client, tool.NewExecutor(nil))
+	runner, err := agent.New(context.Background(), client, testToolExecutor(nil))
 	if err != nil {
 		t.Fatalf("agent.New() error = %v", err)
 	}
-	handler, err := NewHandler(runner, fake, discardLogger(), handlerTestConfig(time.Minute))
+	handler, err := newComponentHandler(runner, fake, discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
-		t.Fatalf("NewHandler() error = %v", err)
+		t.Fatalf("newComponentHandler() error = %v", err)
 	}
 	_ = model
 

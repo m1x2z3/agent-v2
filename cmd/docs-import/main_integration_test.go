@@ -7,10 +7,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -21,6 +23,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"agent-v2/internal/auth"
+	"agent-v2/internal/config"
+	"agent-v2/internal/store"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -115,13 +121,13 @@ func (db *cliDatabase) snapshot(t *testing.T) []string {
 	return result
 }
 
-func (db *cliDatabase) assertNoTables(t *testing.T) {
+func (db *cliDatabase) assertNoDocuments(t *testing.T) {
 	t.Helper()
 	var count int
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := db.probe.QueryRow(ctx, `select count(*) from pg_tables where schemaname=current_schema()`).Scan(&count); err != nil || count != 0 {
-		t.Fatal("preflight unexpectedly migrated the database")
+	if err := db.probe.QueryRow(ctx, `select count(*) from documents`).Scan(&count); err != nil || count != 0 {
+		t.Fatal("preflight wrote business data")
 	}
 }
 
@@ -135,10 +141,49 @@ func successSummary(t *testing.T, output, status string) string {
 	return match[2]
 }
 
+// prepareCLIIdentity 迁移隔离 schema 并写入 CLI Token 对应的用户、团队和成员。
+func prepareCLIIdentity(t *testing.T, db *cliDatabase, role string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, err := store.Open(ctx, store.Config{DSN: db.dsn, Timeout: 10 * time.Second, MaxConns: 2})
+	if err != nil {
+		t.Fatal("open store for CLI fixtures failed")
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal("migrate CLI fixtures failed")
+	}
+	t.Setenv("AUTH_JWT_SECRET", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("c", 32))))
+	jwtConfig, err := config.LoadJWT()
+	if err != nil {
+		t.Fatal("load CLI jwt config failed")
+	}
+	manager, err := auth.NewTokenManager(jwtConfig)
+	if err != nil {
+		t.Fatal("build CLI token manager failed")
+	}
+	token, err := manager.Sign("cli-user", "local")
+	if err != nil {
+		t.Fatal("sign CLI token failed")
+	}
+	if _, err := db.probe.Exec(ctx, `insert into users(id,username,password_hash) values ('cli-user','cli-user','fixture-hash')`); err != nil {
+		t.Fatal("insert CLI user failed")
+	}
+	if _, err := db.probe.Exec(ctx, `insert into tenants(id,name,created_by) values ('local','Local','cli-user')`); err != nil {
+		t.Fatal("insert CLI tenant failed")
+	}
+	if _, err := db.probe.Exec(ctx, `insert into memberships(user_id,tenant_id,role) values ('cli-user','local',$1)`, role); err != nil {
+		t.Fatal("insert CLI membership failed")
+	}
+	t.Setenv("AGENT_ACCESS_TOKEN", token)
+}
+
 func TestIntegrationCLILifecycle(t *testing.T) {
 	db := testDatabase(t)
 	f := newFake(t, "")
 	isolateConfig(t, db.dsn, f.server.URL)
+	prepareCLIIdentity(t, db, "maintainer")
 	path := writeFixture(t, testSecret+".MD", "# "+testSecret+"\r\n正文\r\n")
 	invoke := func(status string) string {
 		t.Helper()
@@ -203,13 +248,14 @@ func TestIntegrationCLIPreflightAndFailures(t *testing.T) {
 	db := testDatabase(t)
 	normal := newFake(t, "")
 	isolateConfig(t, db.dsn, normal.server.URL)
+	prepareCLIIdentity(t, db, "maintainer")
 	path := writeFixture(t, testSecret+".txt", testSecret)
 	t.Run("invalid input", func(t *testing.T) {
 		invalid := writeFixture(t, "invalid.txt", "\x00")
 		if err := run(context.Background(), []string{"-id", "doc", "-file", invalid}, io.Discard); err == nil {
 			t.Fatal("invalid input accepted")
 		}
-		db.assertNoTables(t)
+		db.assertNoDocuments(t)
 	})
 	t.Run("invalid configuration", func(t *testing.T) {
 		t.Setenv("DOCUMENT_IMPORT_TIMEOUT", testSecret)
@@ -218,7 +264,7 @@ func TestIntegrationCLIPreflightAndFailures(t *testing.T) {
 		if err == nil || out.Len() != 0 || !strings.Contains(err.Error(), "load configuration") {
 			t.Fatal("invalid config accepted")
 		}
-		db.assertNoTables(t)
+		db.assertNoDocuments(t)
 		assertSafe(t, err.Error())
 	})
 	t.Run("connection failure", func(t *testing.T) {
@@ -228,57 +274,46 @@ func TestIntegrationCLIPreflightAndFailures(t *testing.T) {
 			t.Fatal("invalid database accepted")
 		}
 		assertSafe(t, err.Error())
-		db.assertNoTables(t)
-	})
-	t.Run("migration failure", func(t *testing.T) {
-		// 只在本测试 schema 创建冲突对象，让首次迁移明确失败。
-		if _, err := db.probe.Exec(t.Context(), "create table conversations (sentinel integer)"); err != nil {
-			t.Fatal("create migration fault failed")
-		}
-		var out bytes.Buffer
-		err := run(context.Background(), []string{"-id", "doc", "-file", path}, &out)
-		if err == nil || !strings.Contains(err.Error(), "migrate database") || out.Len() != 0 || normal.calls.Load() != 0 {
-			t.Fatal("migration error did not stop before inference")
-		}
-		if _, err := db.probe.Exec(t.Context(), "drop table conversations"); err != nil {
-			t.Fatal("remove migration fault failed")
-		}
+		db.assertNoDocuments(t)
 	})
 	if err := run(context.Background(), []string{"-id", "doc", "-file", path}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	before := db.snapshot(t)
-	t.Run("total budget includes migration wait", func(t *testing.T) {
-		tx, err := db.probe.Begin(t.Context())
+	t.Run("total budget includes database open", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			t.Fatal("begin migration lock fixture failed")
+			t.Fatal(err)
 		}
-		defer func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
-				t.Error("release migration lock failed")
+		entered, release := make(chan struct{}), make(chan struct{})
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
 			}
+			defer conn.Close()
+			close(entered)
+			<-release
 		}()
-		// 与 Store 现有迁移锁一致，仅在测试事务期间持有，验证总预算覆盖准备阶段。
-		if _, err := tx.Exec(t.Context(), "select pg_advisory_xact_lock($1)", int64(0x6167656e745f7632)); err != nil {
-			t.Fatal("acquire migration lock fixture failed")
-		}
+		t.Cleanup(func() {
+			close(release)
+			_ = listener.Close()
+		})
+		t.Setenv("DATABASE_URL", "postgres://"+listener.Addr().String()+"/unused?sslmode=disable")
 		t.Setenv("DOCUMENT_IMPORT_TIMEOUT", "200ms")
 		t.Setenv("DATABASE_TIMEOUT", "5s")
 		calls := normal.calls.Load()
 		start := time.Now()
 		var out, diag bytes.Buffer
 		code := execute(context.Background(), []string{"-id", "doc", "-file", path}, &out, &diag)
-		if code != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "migrate database: timed out") ||
+		if code != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "open database: timed out") ||
 			time.Since(start) > 2*time.Second || normal.calls.Load() != calls {
 			t.Fatal("preparation did not honor the total budget")
 		}
-		if err := tx.Rollback(t.Context()); err != nil {
-			t.Fatal("rollback lock fixture failed")
-		}
-		if !reflect.DeepEqual(before, db.snapshot(t)) {
-			t.Fatal("migration timeout changed existing rows")
+		select {
+		case <-entered:
+		default:
+			t.Fatal("database open was not attempted")
 		}
 	})
 	for _, mode := range []string{"digest", "later failure", "block"} {
@@ -334,12 +369,14 @@ func processEnv(dsn, upstream string) []string {
 		"EMBEDDING_BASE_URL=" + upstream, "EMBEDDING_MODEL=bge-m3:latest",
 		"EMBEDDING_MODEL_DIGEST=" + testDigest, "EMBEDDING_DIMENSIONS=1024", "EMBEDDING_TIMEOUT=30s",
 		"DOCUMENT_IMPORT_TIMEOUT=40s", "LLM_BASE_URL=invalid-" + testSecret, "LLM_API_KEY=" + testSecret,
+		"AUTH_JWT_SECRET=" + os.Getenv("AUTH_JWT_SECRET"), "AGENT_ACCESS_TOKEN=" + os.Getenv("AGENT_ACCESS_TOKEN"),
 		"GORACE=halt_on_error=1",
 	}
 }
 
 func TestIntegrationCLIProcessAndSignals(t *testing.T) {
 	db := testDatabase(t)
+	prepareCLIIdentity(t, db, "maintainer")
 	binary := buildCLI(t)
 	normal := newFake(t, "")
 	path := writeFixture(t, testSecret+".markdown", "# "+testSecret+"\nbody")

@@ -144,7 +144,7 @@ func TestIntegrationDocumentRunRoundTrip(t *testing.T) {
 			if err != nil || created || replayed.ID != run.ID || replayed.Status != RunStatusSucceeded {
 				t.Fatalf("completed replay: %v", err)
 			}
-			result, err := other.GetRunResult(ctx, testLocalTenant, run.ID)
+			result, err := other.GetRunResult(ctx, testLocalTenant, testUserID, run.ID)
 			if err != nil || !reflect.DeepEqual(result.Run.DocumentAnswer, want) ||
 				result.Answer != p.Answer || !reflect.DeepEqual(result.Run.TokenUsage, p.TokenUsage) ||
 				len(result.ToolCalls) != len(p.ToolCalls) {
@@ -153,14 +153,14 @@ func TestIntegrationDocumentRunRoundTrip(t *testing.T) {
 			if !reflect.DeepEqual(before, snapshotRunTables(t, st)) {
 				t.Fatal("query or replay wrote data")
 			}
-			if _, err := other.GetRunResult(ctx, "another-tenant", run.ID); !errors.Is(err, ErrRunNotFound) {
+			if _, err := other.GetRunResult(ctx, "another-tenant", testUserID, run.ID); !errors.Is(err, ErrRunNotFound) {
 				t.Fatalf("cross tenant query: %v", err)
 			}
 		})
 	}
 	// 本 schema 从未导入文档；快照仍可读取，且当前文档版本变化不会触发重新检索。
 	mustExec(t, st, `drop table chunks, documents, document_versions cascade`)
-	if _, err := st.GetRunResult(ctx, testLocalTenant, "run_answered"); err != nil {
+	if _, err := st.GetRunResult(ctx, testLocalTenant, testUserID, "run_answered"); err != nil {
 		t.Fatalf("snapshot query unexpectedly depends on document tables: %v", err)
 	}
 }
@@ -212,12 +212,13 @@ func TestIntegrationDocumentRunRollbackAndFailure(t *testing.T) {
 	for _, status := range []RunStatus{RunStatusFailed, RunStatusCanceled} {
 		run, _ := documentRunFixture(t, st, string(status))
 		failed, err := st.FailRun(ctx, FailRunParams{
-			TenantID: testLocalTenant, RunID: run.ID, Status: status, ErrorCode: "AGENT_FAILED",
+			TenantID: testLocalTenant,
+			UserID:   testUserID, RunID: run.ID, Status: status, ErrorCode: "AGENT_FAILED",
 		})
 		if err != nil || failed.Mode != RunModeDocuments || failed.DocumentAnswer != nil {
 			t.Fatalf("fail document run: %v", err)
 		}
-		result, err := st.GetRunResult(ctx, testLocalTenant, run.ID)
+		result, err := st.GetRunResult(ctx, testLocalTenant, testUserID, run.ID)
 		if err != nil || result.Run.DocumentAnswer != nil || result.Answer != "" ||
 			len(result.ToolCalls) != 0 || result.Run.TokenUsage != nil || result.Run.Status != status {
 			t.Fatalf("failed run exposed partial result: %v", err)
@@ -255,7 +256,7 @@ func TestIntegrationDocumentRunCorruptSnapshot(t *testing.T) {
 			`update agent_runs set document_answer=$1 where id=$2`, raw, run.ID); err != nil {
 			t.Fatal("failed to inject corrupt snapshot")
 		}
-		result, err := st.GetRunResult(context.Background(), testLocalTenant, run.ID)
+		result, err := st.GetRunResult(context.Background(), testLocalTenant, testUserID, run.ID)
 		if err == nil || !reflect.DeepEqual(result, RunResult{}) || strings.Contains(err.Error(), "private") {
 			t.Fatalf("corrupt snapshot not rejected safely: %v", err)
 		}
@@ -291,17 +292,17 @@ func TestIntegrationDocumentRunTenantIsolation(t *testing.T) {
 	if _, err := st.FinishRun(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	got, err := st.GetRunResult(ctx, "other", run.ID)
+	got, err := st.GetRunResult(ctx, "other", testUserID, run.ID)
 	if err != nil || got.Run.Mode != RunModeAuto || got.Run.Status != RunStatusRunning ||
 		got.Run.DocumentAnswer != nil || got.Answer != "" {
 		t.Fatalf("other tenant observed document result: %v", err)
 	}
-	first, err := st.GetRunResult(ctx, testLocalTenant, run.ID)
+	first, err := st.GetRunResult(ctx, testLocalTenant, testUserID, run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	first.Run.DocumentAnswer.Citations[0].HeadingPath[0] = "changed"
-	second, err := st.GetRunResult(ctx, testLocalTenant, run.ID)
+	second, err := st.GetRunResult(ctx, testLocalTenant, testUserID, run.ID)
 	if err != nil || !reflect.DeepEqual(second.Run.DocumentAnswer, p.DocumentAnswer) {
 		t.Fatalf("separate queries shared mutable snapshot: %v", err)
 	}
@@ -355,7 +356,8 @@ func TestIntegrationDocumentRunConcurrentCompletion(t *testing.T) {
 					var err error
 					if i == 1 && fail {
 						_, err = st.FailRun(context.Background(), FailRunParams{
-							TenantID: testLocalTenant, RunID: run.ID, Status: RunStatusFailed, ErrorCode: "AGENT_FAILED",
+							TenantID: testLocalTenant,
+							UserID:   testUserID, RunID: run.ID, Status: RunStatusFailed, ErrorCode: "AGENT_FAILED",
 						})
 					} else {
 						_, err = st.FinishRun(context.Background(), documentFinishParams(run))
@@ -371,7 +373,7 @@ func TestIntegrationDocumentRunConcurrentCompletion(t *testing.T) {
 			if first != nil || !errors.Is(second, ErrRunNotRunning) {
 				t.Fatalf("completion winners: %v, %v", first, second)
 			}
-			got, err := st.GetRunResult(context.Background(), testLocalTenant, run.ID)
+			got, err := st.GetRunResult(context.Background(), testLocalTenant, testUserID, run.ID)
 			if err != nil {
 				t.Fatal(err)
 			}

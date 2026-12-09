@@ -14,9 +14,6 @@ import (
 
 // 会话与消息接口的稳定错误码与边界。
 const (
-	// localTenantID 是本阶段唯一的固定租户；真实身份接入后由请求决定。
-	localTenantID = "local"
-
 	// maxTitleRunes 与 maxContentRunes 是业务长度上限，传输层校验。
 	maxTitleRunes   = 200
 	maxContentRunes = 4000
@@ -103,18 +100,27 @@ func (p appendMessageRequest) content() (string, *requestProblem) {
 	return content, nil
 }
 
-// serveCreateConversation 处理 POST /conversations。
+// serveCreateConversation 处理 POST /conversations（组件路径，自行建立 scope）。
 func (h *Handler) serveCreateConversation(w http.ResponseWriter, r *http.Request) {
 	scope, ok := h.beginJSONRequest(w, r, requestOptions{timeout: h.config.PersistenceTimeout, msg: "conversation request"})
 	defer scope.finish()
 	if !ok {
 		return
 	}
+	h.handleCreateConversation(scope, r)
+}
 
-	w = scope.recorder
+// handleCreateConversation 在已认证的生产 scope 上执行；
+// 团队与创建者只来自本次请求的可信身份，缺失时按未认证拒绝。
+func (h *Handler) handleCreateConversation(scope *requestScope, r *http.Request) {
+	w := scope.recorder
 	state := scope.state
 	requestID := scope.requestID
 	ctx := scope.ctx
+	identity, ok := scope.requireIdentity()
+	if !ok {
+		return
+	}
 
 	var payload createConversationRequest
 	consumed, problem := readStrictJSONObject(ctx, scope.recorder.ResponseWriter, r, &payload)
@@ -138,7 +144,8 @@ func (h *Handler) serveCreateConversation(w http.ResponseWriter, r *http.Request
 	}
 
 	conversation, err := h.store.CreateConversation(ctx, store.CreateConversationParams{
-		TenantID: localTenantID,
+		TenantID: identity.Membership.TenantID,
+		UserID:   identity.UserID,
 		ID:       conversationID,
 		Title:    title,
 	})
@@ -156,7 +163,7 @@ func (h *Handler) serveCreateConversation(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// serveCreateMessage 处理 POST /conversations/{conversation_id}/messages。
+// serveCreateMessage 处理 POST /conversations/{conversation_id}/messages（组件路径）。
 //
 // conversationID 由路由层解析并传入：未命中该模式时路由层直接 404。
 func (h *Handler) serveCreateMessage(w http.ResponseWriter, r *http.Request, conversationID string) {
@@ -165,11 +172,19 @@ func (h *Handler) serveCreateMessage(w http.ResponseWriter, r *http.Request, con
 	if !ok {
 		return
 	}
+	h.handleCreateMessage(scope, r, conversationID)
+}
 
-	w = scope.recorder
+// handleCreateMessage 在已认证的生产 scope 上执行；身份缺失时按未认证拒绝。
+func (h *Handler) handleCreateMessage(scope *requestScope, r *http.Request, conversationID string) {
+	w := scope.recorder
 	state := scope.state
 	requestID := scope.requestID
 	ctx := scope.ctx
+	identity, ok := scope.requireIdentity()
+	if !ok {
+		return
+	}
 
 	var payload appendMessageRequest
 	consumed, problem := readStrictJSONObject(ctx, scope.recorder.ResponseWriter, r, &payload)
@@ -193,7 +208,8 @@ func (h *Handler) serveCreateMessage(w http.ResponseWriter, r *http.Request, con
 	}
 
 	message, err := h.store.AppendMessage(ctx, store.AppendMessageParams{
-		TenantID:       localTenantID,
+		TenantID:       identity.Membership.TenantID,
+		UserID:         identity.UserID,
 		ConversationID: conversationID,
 		ID:             messageID,
 		Role:           store.MessageRoleUser,

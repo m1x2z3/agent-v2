@@ -17,7 +17,6 @@ import (
 
 // 普通回归使用真实服务子进程和隔离 PostgreSQL，两个模型端点均为 HTTP Fake。
 func TestIntegrationDocumentAnswerAfterRestart(t *testing.T) {
-	skipBusinessHTTPAcceptance(t)
 	runDocumentAnswerAcceptance(t, false)
 }
 
@@ -75,13 +74,14 @@ func runDocumentAnswerAcceptance(t *testing.T, realEmbedding bool) {
 		}
 	}
 	environment := []string{
+		fixtureModelAccess(t, cfg, map[string]string{"answer-doc": source}),
 		"EMBEDDING_BASE_URL=" + cfg.BaseURL, "EMBEDDING_MODEL=" + cfg.Model,
 		"EMBEDDING_MODEL_DIGEST=" + cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
 		"EMBEDDING_TIMEOUT=90s", "DOCUMENT_SEARCH_TIMEOUT=120s", "AGENT_REQUEST_TIMEOUT=150s",
 	}
 	binary := buildRestartServer(t)
 	first := startRestartServer(t, &children, binary, isolatedDSN, dialogue.URL, restartKey, restartModel, environment...)
-	api := newRestartAPI(t, first.url)
+	api := newAuthorizedRestartAPI(t, first.url, fixtures)
 	api.client.Timeout = 3 * time.Minute
 	wantCalls := documentAgentCounts{}
 	assertCalls := func() {
@@ -157,7 +157,7 @@ func runDocumentAnswerAcceptance(t *testing.T, realEmbedding bool) {
 			restartEqual(t, "dialogue-only usage", result["token_usage"], documentAgentJSON(t, map[string]int{
 				"prompt_tokens": modelCalls * 10, "completion_tokens": modelCalls * 5, "total_tokens": modelCalls * 15,
 			}))
-			stored, err := fixtures.GetRunResult(t.Context(), "local", restartString(t, result, "run_id"))
+			stored, err := fixtures.GetRunResult(t.Context(), "local", "user-1", restartString(t, result, "run_id"))
 			if err != nil || stored.Run.DocumentAnswer == nil || len(stored.ToolCalls) != 1 {
 				t.Fatal("document answer snapshot was not persisted")
 			}
@@ -315,7 +315,7 @@ func runDocumentAnswerAcceptance(t *testing.T, realEmbedding bool) {
 	first.stop(t)
 	for _, key := range []string{restartKey, ""} {
 		process := startRestartServer(t, &children, binary, isolatedDSN, dialogue.URL, key, restartModel+"-changed", environment...)
-		api = newRestartAPI(t, process.url)
+		api = newAuthorizedRestartAPI(t, process.url, fixtures)
 		readSaved(key != "")
 		for i, path := range paths {
 			restartEqual(t, "restart conversation/list snapshot",

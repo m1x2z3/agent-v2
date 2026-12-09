@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"agent-v2/internal/document"
 	"agent-v2/internal/embedding"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
@@ -218,7 +217,7 @@ func questionFrom(user string) string {
 }
 
 func TestNewRejectsNilClient(t *testing.T) {
-	agent, err := New(context.Background(), nil, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), nil, newTestExecutor(nil))
 	if err == nil || agent != nil {
 		t.Fatalf("New() = (%v, %v), want nil Agent and an error", agent, err)
 	}
@@ -248,7 +247,7 @@ func TestNewRejectsNilExecutor(t *testing.T) {
 
 func TestNewDoesNotCallModel(t *testing.T) {
 	upstream, client := newFakeUpstream(t)
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil || agent == nil {
 		t.Fatalf("New() = (%v, %v), want non-nil Agent and nil error", agent, err)
 	}
@@ -274,19 +273,16 @@ func TestAgentUsesInjectedExecutor(t *testing.T) {
 		_, _ = io.WriteString(w, "private-embedding-response")
 	}))
 	defer fake.Close()
-	searcher, err := document.NewSearcher(&store.Store{}, embedding.Config{
+	searcher := newModelAccessSearcher(t, &store.Store{}, embedding.Config{
 		BaseURL: fake.URL, Model: "bge-m3:latest",
 		Digest:     "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
 		Dimensions: 1024, Timeout: time.Second,
 	}, time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	agent, err := New(context.Background(), client, tool.NewExecutor(searcher))
+	agent, err := New(context.Background(), client, newTestExecutor(searcher))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
-	result, err := agent.Run(context.Background(), "查找 Eino 文档")
+	result, err := agent.Run(authedContext(), "查找 Eino 文档")
 	var modelErr *embedding.Error
 	if !errors.Is(err, tool.ErrToolFailed) || !errors.As(err, &modelErr) || modelErr.Code != embedding.CodeRateLimited {
 		t.Fatalf("Run() error = %v, want the injected embedding failure", err)
@@ -313,12 +309,12 @@ func TestAgentRunSucceeds(t *testing.T) {
 		chatReply(`{"answer":"结构化输出便于程序校验。"}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "  为什么结构化输出便于校验  ")
+	result, err := agent.Run(authedContext(), "  为什么结构化输出便于校验  ")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -414,13 +410,13 @@ func TestAgentRunSucceeds(t *testing.T) {
 func TestAgentRejectsEmptyQuestion(t *testing.T) {
 	upstream, client := newFakeUpstream(t, chatReply(`{"summary":"unused"}`))
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
 	for _, question := range []string{"", "   \n\t "} {
-		if _, err := agent.Run(context.Background(), question); !errors.Is(err, ErrEmptyQuestion) {
+		if _, err := agent.Run(authedContext(), question); !errors.Is(err, ErrEmptyQuestion) {
 			t.Fatalf("Run(%q) error = %v, want ErrEmptyQuestion", question, err)
 		}
 	}
@@ -432,12 +428,12 @@ func TestAgentRejectsEmptyQuestion(t *testing.T) {
 func TestAgentAnalysisModelError(t *testing.T) {
 	upstream, client := newFakeUpstream(t, reply{status: http.StatusInternalServerError, body: `{"error":"boom"}`})
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	_, err = agent.Run(context.Background(), "问题")
+	_, err = agent.Run(authedContext(), "问题")
 	stageErr := stageErrorOf(t, err)
 	if stageErr.Stage != StageAnalysis || stageErr.Op != opModel {
 		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageAnalysis, opModel)
@@ -470,12 +466,12 @@ func TestAgentAnalysisDecodeError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, client := newFakeUpstream(t, chatReply(tt.content), chatReply(`{"action":"answer"}`))
 
-			agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+			agent, err := New(context.Background(), client, newTestExecutor(nil))
 			if err != nil {
 				t.Fatalf("New() error = %v, want nil", err)
 			}
 
-			_, err = agent.Run(context.Background(), "问题")
+			_, err = agent.Run(authedContext(), "问题")
 			stageErr := stageErrorOf(t, err)
 			if stageErr.Stage != StageAnalysis || stageErr.Op != opDecode {
 				t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageAnalysis, opDecode)
@@ -496,12 +492,12 @@ func TestAgentDecisionModelError(t *testing.T) {
 		reply{status: http.StatusInternalServerError, body: `{"error":"boom"}`},
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	_, err = agent.Run(context.Background(), "问题")
+	_, err = agent.Run(authedContext(), "问题")
 	stageErr := stageErrorOf(t, err)
 	if stageErr.Stage != StageToolDecision || stageErr.Op != opModel {
 		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageToolDecision, opModel)
@@ -531,12 +527,12 @@ func TestAgentDecisionDecodeError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, client := newFakeUpstream(t, chatReply(`{"summary":"摘要"}`), chatReply(tt.content))
 
-			agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+			agent, err := New(context.Background(), client, newTestExecutor(nil))
 			if err != nil {
 				t.Fatalf("New() error = %v, want nil", err)
 			}
 
-			_, err = agent.Run(context.Background(), "问题")
+			_, err = agent.Run(authedContext(), "问题")
 			stageErr := stageErrorOf(t, err)
 			if stageErr.Stage != StageToolDecision || stageErr.Op != opDecode {
 				t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageToolDecision, opDecode)
@@ -559,12 +555,12 @@ func TestAgentContinueThenAnswer(t *testing.T) {
 		chatReply(`{"answer":"答案"}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -600,12 +596,12 @@ func TestAgentExecutesToolOnce(t *testing.T) {
 		chatReply(`{"answer":"上海现在是 18 点。"}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "上海现在几点")
+	result, err := agent.Run(authedContext(), "上海现在几点")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -662,12 +658,12 @@ func TestAgentUnknownToolFails(t *testing.T) {
 		chatReply(`{"action":"call_tool","tool_name":"rm_rf","arguments":{}}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err == nil {
 		t.Fatal("Run() error = nil, want an unknown-tool error")
 	}
@@ -693,12 +689,12 @@ func TestAgentAnswerModelError(t *testing.T) {
 		reply{status: http.StatusInternalServerError, body: `{"error":"boom"}`},
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	_, err = agent.Run(context.Background(), "问题")
+	_, err = agent.Run(authedContext(), "问题")
 	stageErr := stageErrorOf(t, err)
 	if stageErr.Stage != StageAnswer || stageErr.Op != opModel {
 		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageAnswer, opModel)
@@ -732,12 +728,12 @@ func TestAgentAnswerDecodeError(t *testing.T) {
 				chatReply(tt.content),
 			)
 
-			agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+			agent, err := New(context.Background(), client, newTestExecutor(nil))
 			if err != nil {
 				t.Fatalf("New() error = %v, want nil", err)
 			}
 
-			_, err = agent.Run(context.Background(), "问题")
+			_, err = agent.Run(authedContext(), "问题")
 			stageErr := stageErrorOf(t, err)
 			if stageErr.Stage != StageAnswer || stageErr.Op != opDecode {
 				t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageAnswer, opDecode)
@@ -755,7 +751,7 @@ func TestAgentAnswerDecodeError(t *testing.T) {
 func TestAgentPropagatesCancellationBeforeRun(t *testing.T) {
 	upstream, client := newFakeUpstream(t, chatReply(`{"summary":"不会被用到"}`))
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -764,7 +760,7 @@ func TestAgentPropagatesCancellationBeforeRun(t *testing.T) {
 	cancel()
 
 	// Eino 会在图级别先发现 ctx 取消，这里只要求 Context 判断能力不被吞掉。
-	_, err = agent.Run(ctx, "问题")
+	_, err = agent.Run(withTestIdentity(ctx), "问题")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want it to wrap context.Canceled", err)
 	}
@@ -798,7 +794,7 @@ func TestAgentStopsAfterCancellationDuringFirstModel(t *testing.T) {
 		t.Fatalf("llm.NewClient() error = %v, want nil", err)
 	}
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -808,7 +804,7 @@ func TestAgentStopsAfterCancellationDuringFirstModel(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		_, runErr := agent.Run(ctx, "问题")
+		_, runErr := agent.Run(withTestIdentity(ctx), "问题")
 		result <- runErr
 	}()
 
@@ -839,16 +835,16 @@ func TestAgentReusesChainWithoutStateLeak(t *testing.T) {
 		chatReply(`{"answer":"第二次答案"}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	first, err := agent.Run(context.Background(), "第一个问题")
+	first, err := agent.Run(authedContext(), "第一个问题")
 	if err != nil {
 		t.Fatalf("first Run() error = %v, want nil", err)
 	}
-	second, err := agent.Run(context.Background(), "第二个问题")
+	second, err := agent.Run(authedContext(), "第二个问题")
 	if err != nil {
 		t.Fatalf("second Run() error = %v, want nil", err)
 	}
@@ -886,12 +882,12 @@ func TestAgentErrorsDoNotLeakModelContent(t *testing.T) {
 
 	upstream, client := newFakeUpstream(t, chatReply(marker+" 这不是 JSON"))
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	_, err = agent.Run(context.Background(), "问题")
+	_, err = agent.Run(authedContext(), "问题")
 	if err == nil {
 		t.Fatal("Run() error = nil, want an error")
 	}
@@ -929,7 +925,7 @@ func TestAgentConcurrentRunsAreIsolated(t *testing.T) {
 		}
 	}
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -945,7 +941,7 @@ func TestAgentConcurrentRunsAreIsolated(t *testing.T) {
 
 			question := fmt.Sprintf("问题 %d", i)
 
-			result, err := agent.Run(context.Background(), question)
+			result, err := agent.Run(authedContext(), question)
 			if err != nil {
 				errs <- err
 				return
@@ -986,12 +982,12 @@ func TestAgentEndToEndToolLoop(t *testing.T) {
 		chatReply(`{"answer":"已查询上海和 UTC 时间。"}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "请查询上海和 UTC 当前时间")
+	result, err := agent.Run(authedContext(), "请查询上海和 UTC 当前时间")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -1093,12 +1089,12 @@ func TestAgentRejectsAmbiguousDecision(t *testing.T) {
 		chatReply(`{"action":"answer","action":"call_tool","tool_name":"get_current_time","arguments":{}}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err == nil {
 		t.Fatal("Run() error = nil, want a decode error")
 	}
@@ -1129,12 +1125,12 @@ func TestAgentRejectsCaseVariantDecision(t *testing.T) {
 		chatReply(`{"action":"answer","Action":"call_tool","tool_name":"get_current_time","arguments":{}}`),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err == nil {
 		t.Fatal("Run() error = nil, want a decode error")
 	}
@@ -1164,12 +1160,12 @@ func TestAgentAggregatesUsageAcrossModelCalls(t *testing.T) {
 		chatReplyWithUsage(`{"answer":"最终答案"}`, 30, 20),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -1193,12 +1189,12 @@ func TestAgentAggregatesUsageWithToolCalls(t *testing.T) {
 		chatReplyWithUsage(`{"answer":"最终答案"}`, 40, 20),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -1224,12 +1220,12 @@ func TestAgentMissingUsageReturnsNil(t *testing.T) {
 		chatReplyWithUsage(`{"answer":"最终答案"}`, 30, 20),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	result, err := agent.Run(context.Background(), "问题")
+	result, err := agent.Run(authedContext(), "问题")
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -1247,12 +1243,12 @@ func TestAgentUsageOverflowFails(t *testing.T) {
 		chatReplyWithUsage(`{"action":"answer"}`, 1, 0),
 	)
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 
-	_, err = agent.Run(context.Background(), "问题")
+	_, err = agent.Run(authedContext(), "问题")
 	stageErr := stageErrorOf(t, err)
 	if stageErr.Stage != StageToolDecision || stageErr.Op != opModel {
 		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageToolDecision, opModel)
@@ -1300,7 +1296,7 @@ func TestAgentConcurrentUsageIsolation(t *testing.T) {
 		}
 	}
 
-	agent, err := New(context.Background(), client, tool.NewExecutor(nil))
+	agent, err := New(context.Background(), client, newTestExecutor(nil))
 	if err != nil {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
@@ -1315,7 +1311,7 @@ func TestAgentConcurrentUsageIsolation(t *testing.T) {
 			defer wg.Done()
 
 			question := fmt.Sprintf("问题 %d", i)
-			result, err := agent.Run(context.Background(), question)
+			result, err := agent.Run(authedContext(), question)
 			if err != nil {
 				errs <- err
 				return

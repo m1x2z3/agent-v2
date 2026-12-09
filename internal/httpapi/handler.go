@@ -91,8 +91,8 @@ type persistenceStore interface {
 	StartRun(context.Context, store.StartRunParams) (store.Run, bool, error)
 	FinishRun(context.Context, store.FinishRunParams) (store.Run, error)
 	FailRun(context.Context, store.FailRunParams) (store.Run, error)
-	GetRunResult(context.Context, string, string) (store.RunResult, error)
-	GetConversation(context.Context, string, string) (store.Conversation, error)
+	GetRunResult(context.Context, string, string, string) (store.RunResult, error)
+	GetConversation(context.Context, string, string, string) (store.Conversation, error)
 	ListMessages(context.Context, store.ListMessagesParams) (store.MessagePage, error)
 	ListRuns(context.Context, store.ListRunsParams) ([]store.RunSummary, error)
 }
@@ -129,12 +129,9 @@ type Handler struct {
 	newMessageID      func() (string, error)
 }
 
-// NewHandler 构造已有业务处理组件；当前生产入口必须使用 NewAuthenticationHandler。
-//
-// agentRunner 为 nil 表示未配置模型；logger 为 nil 时退回 slog.Default()，
-// 避免调用方忘记传入时 panic；requestTimeout 必须大于 0，否则返回错误，
-// 不隐藏第二个默认值。
-func NewHandler(
+// newHandler 构造业务 Handler；认证入口与组件测试共用同一套校验。
+// 生产必须再装配登录/身份服务，不能直接暴露此函数。
+func newHandler(
 	agentRunner *agent.Agent,
 	persistence persistenceStore,
 	logger *slog.Logger,
@@ -156,16 +153,10 @@ func NewHandler(
 	if logger == nil {
 		logger = slog.Default()
 	}
-
 	return &Handler{
-		agent:             agentRunner,
-		store:             persistence,
-		logger:            logger,
-		config:            config,
-		newRequestID:      newRequestID,
-		newRunID:          newRunID,
-		newConversationID: newConversationID,
-		newMessageID:      newMessageID,
+		agent: agentRunner, store: persistence, logger: logger, config: config,
+		newRequestID: newRequestID, newRunID: newRunID,
+		newConversationID: newConversationID, newMessageID: newMessageID,
 	}, nil
 }
 

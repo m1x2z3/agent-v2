@@ -22,7 +22,6 @@ import (
 
 // 真实服务与 PostgreSQL、Fake 对话与向量：验证采集，不宣称真实模型质量。
 func TestIntegrationDocumentQualityCollection(t *testing.T) {
-	skipBusinessHTTPAcceptance(t)
 	data := qualityDatasetFixture(t) // 冻结题集必须在任何外部 I/O 前校验。
 	dsn := strings.TrimSpace(os.Getenv("DATABASE_TEST_URL"))
 	if dsn == "" {
@@ -106,10 +105,11 @@ func runQualityCollectionRegression(t *testing.T, data qualityDataset, dsn, bina
 	cfg := agentBuildConfig(fake.URL).Embedding
 	cfg.Timeout = 5 * time.Second
 	process := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, restartKey, restartModel,
+		qualityModelAccess(t, data),
 		"EMBEDDING_BASE_URL="+fake.URL, "EMBEDDING_MODEL="+cfg.Model,
 		"EMBEDDING_MODEL_DIGEST="+cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
 		"EMBEDDING_TIMEOUT=5s", "DOCUMENT_SEARCH_TIMEOUT=5s")
-	api := newRestartAPI(t, process.url)
+	api := newAuthorizedRestartAPI(t, process.url, fixtures)
 	// 新连接避免客户端因失效的复用连接进行透明重试；采集不重试付费执行。
 	api.client.Transport.(*http.Transport).DisableKeepAlives = true
 	importer, err := document.NewImporter(fixtures, cfg, time.Minute)
@@ -186,13 +186,13 @@ func runQualityCollectionRegression(t *testing.T, data qualityDataset, dsn, bina
 			t.Fatal("quality request order or original question differs")
 		}
 		sensitive = append(sensitive, key)
-		stored, err := fixtures.GetRunResult(t.Context(), "local", runID)
+		stored, err := fixtures.GetRunResult(t.Context(), "local", "user-1", runID)
 		if err != nil || stored.Run.ConversationID != conversationID ||
 			(status == "succeeded") != (results.Rows[i].Outcome != "failed") {
 			rows.Close()
 			t.Fatal("quality stored result differs")
 		}
-		if _, err := fixtures.GetRunResult(t.Context(), "foreign", runID); !errors.Is(err, store.ErrRunNotFound) {
+		if _, err := fixtures.GetRunResult(t.Context(), "foreign", "user-1", runID); !errors.Is(err, store.ErrRunNotFound) {
 			rows.Close()
 			t.Fatal("quality foreign tenant could read a local run")
 		}

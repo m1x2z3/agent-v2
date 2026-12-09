@@ -14,6 +14,7 @@ import (
 
 	"github.com/cloudwego/eino/compose"
 
+	"agent-v2/internal/auth"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/structuredoutput"
 	"agent-v2/internal/tool"
@@ -198,8 +199,29 @@ func (a *Agent) Run(ctx context.Context, question string) (Result, error) {
 	if trimmed == "" {
 		return Result{}, ErrEmptyQuestion
 	}
+	// 可信身份与执行权限来自调用方 Context；缺失或角色不足时在首次模型调用前拒绝。
+	if err := authorizeRun(ctx); err != nil {
+		return Result{}, err
+	}
 
 	return a.run.Invoke(ctx, trimmed)
+}
+
+// authorizeRun 检查本次 Agent 执行的可信身份与角色，不查库、不缓存。
+// 工具执行前还会由 Executor 重新复查当前账号、成员和角色。
+func authorizeRun(ctx context.Context) error {
+	if ctx == nil {
+		return auth.ErrIdentityContext
+	}
+	// 请求级取消优先：保留 context.Canceled / DeadlineExceeded 的分类，
+	// 不把已取消的请求误报为未认证。
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("agent: run: %w", err)
+	}
+	if _, err := auth.Authorize(ctx, auth.OperationRunAgent); err != nil {
+		return err
+	}
+	return nil
 }
 
 // prepareAnalysis 把用户问题变成分析阶段的消息。

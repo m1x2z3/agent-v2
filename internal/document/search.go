@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"agent-v2/internal/config"
 	"agent-v2/internal/embedding"
 	"agent-v2/internal/store"
 )
@@ -23,18 +24,43 @@ var (
 	ErrInvalidSearchQuery  = errors.New("document: query must be valid UTF-8 without NUL, within 8 KiB raw and 1 to 200 trimmed characters")
 	ErrInvalidSearchLimit  = errors.New("document: search limit must be between 1 and 20")
 	ErrInvalidSearchTenant = errors.New("document: search tenant must be nonblank UTF-8 without NUL")
+	// ErrModelAccessNotApproved 表示当前团队没有任何可外发的文档版本；
+	// 这是许可不足，不是“无召回”，也不能回退到其他版本或团队。
+	ErrModelAccessNotApproved = errors.New("document: no approved model-access versions for tenant")
 )
 
 // Searcher 只编排问题向量化与只读查询，不负责配置加载或 Store 生命周期。
 // 字段构造后不变，每次查询独立保存输入及结果，可以并发复用。
 type Searcher struct {
-	store   *store.Store
-	client  *embedding.Client
-	timeout time.Duration
+	store       *store.Store
+	client      *embedding.Client
+	timeout     time.Duration
+	modelAccess *config.DocumentModelAccessAllowlist
 }
 
-// NewSearcher 只校验并复制配置，不联网，也不迁移数据库。
+// NewSearcher 构造本地授权检索器；模型外发路径需要显式注入白名单。
+// 只校验并复制配置，不联网，也不迁移数据库。
 func NewSearcher(st *store.Store, cfg embedding.Config, timeout time.Duration) (*Searcher, error) {
+	return newSearcher(st, cfg, timeout, nil)
+}
+
+// NewSearcherWithModelAccess 在本地检索能力之外注入只读的模型外发白名单。
+// 未注入或团队无批准时，模型专用路径返回 ErrModelAccessNotApproved。
+func NewSearcherWithModelAccess(
+	st *store.Store,
+	cfg embedding.Config,
+	timeout time.Duration,
+	access *config.DocumentModelAccessAllowlist,
+) (*Searcher, error) {
+	return newSearcher(st, cfg, timeout, access)
+}
+
+func newSearcher(
+	st *store.Store,
+	cfg embedding.Config,
+	timeout time.Duration,
+	access *config.DocumentModelAccessAllowlist,
+) (*Searcher, error) {
 	if st == nil || timeout <= 0 || !matchesEmbeddingConfig(cfg) {
 		return nil, ErrSearchConfig
 	}
@@ -42,7 +68,7 @@ func NewSearcher(st *store.Store, cfg embedding.Config, timeout time.Duration) (
 	if err != nil {
 		return nil, searchFailure("configure search embedding", err)
 	}
-	return &Searcher{store: st, client: client, timeout: timeout}, nil
+	return &Searcher{store: st, client: client, timeout: timeout, modelAccess: access}, nil
 }
 
 // NormalizeSearchQuery 先限制原始字节数，再校验并修剪；不能用大量空白绕过输入上限。
@@ -66,9 +92,25 @@ func ValidateSearchLimit(limit int) error {
 	return nil
 }
 
-// Search 将一个问题转换成一个向量，再按固定模型身份查询当前版本的片段。
-// 空候选是正常结果；模型或数据库故障必须返回错误，不能伪装成无候选。
+// Search 走本地授权检索：只读取当前团队、当前生效且模型身份兼容的片段，
+// 不受对话模型外发白名单限制。
 func (s *Searcher) Search(ctx context.Context, tenantID, query string, limit int) ([]store.DocumentSearchHit, error) {
+	return s.search(ctx, tenantID, query, limit, false)
+}
+
+// SearchForModel 走模型外发路径：只有当前团队已批准的具体版本可以进入候选，
+// 且在 SQL 排序与 Top-K 之前过滤；无批准时返回 ErrModelAccessNotApproved，
+// 有批准但无候选时按获批范围内无召回返回空结果，不退回旧版本或其他团队。
+func (s *Searcher) SearchForModel(ctx context.Context, tenantID, query string, limit int) ([]store.DocumentSearchHit, error) {
+	return s.search(ctx, tenantID, query, limit, true)
+}
+
+func (s *Searcher) search(
+	ctx context.Context,
+	tenantID, query string,
+	limit int,
+	forModel bool,
+) ([]store.DocumentSearchHit, error) {
 	if ctx == nil {
 		return nil, ErrSearchContext
 	}
@@ -88,6 +130,18 @@ func (s *Searcher) Search(ctx context.Context, tenantID, query string, limit int
 	if err := ValidateSearchLimit(limit); err != nil {
 		return nil, err
 	}
+
+	var approved []config.DocumentModelAccessVersion
+	if forModel {
+		// 许可检查在向量化之前：无批准的团队不发起 Embedding 或 SQL。
+		if s.modelAccess != nil {
+			approved = s.modelAccess.ForTenant(tenantID)
+		}
+		if len(approved) == 0 {
+			return nil, ErrModelAccessNotApproved
+		}
+	}
+
 	// Embed 内部的模型检查和推理受自身超时约束，同时继承本次检索的总截止时间。
 	// 模型计算期间不访问数据库、不持有事务，失败不重试。
 	batch, err := s.client.Embed(ctx, []string{query})
@@ -100,12 +154,29 @@ func (s *Searcher) Search(ctx context.Context, tenantID, query string, limit int
 	if err := ctx.Err(); err != nil {
 		return nil, searchFailure("before document search", err)
 	}
-	// 不重新开始总预算；Store 只能在剩余时间和数据库操作超时中取更短者。
-	hits, err := s.store.SearchDocumentChunks(ctx, store.SearchDocumentChunksParams{
-		TenantID: tenantID, Embedding: batch.Vectors[0],
-		EmbeddingModel: embeddingModel, EmbeddingDigest: embeddingDigest,
-		EmbeddingDimensions: embeddingDimensions, Limit: limit,
-	})
+
+	var hits []store.DocumentSearchHit
+	if forModel {
+		refs := make([]store.DocumentVersionRef, 0, len(approved))
+		for _, entry := range approved {
+			refs = append(refs, store.DocumentVersionRef{
+				DocumentID: entry.DocumentID,
+				VersionID:  entry.VersionID,
+			})
+		}
+		hits, err = s.store.SearchModelDocumentChunks(ctx, store.SearchModelChunksParams{
+			TenantID: tenantID, Embedding: batch.Vectors[0],
+			EmbeddingModel: embeddingModel, EmbeddingDigest: embeddingDigest,
+			EmbeddingDimensions: embeddingDimensions, Limit: limit,
+			AllowedVersions: refs,
+		})
+	} else {
+		hits, err = s.store.SearchDocumentChunks(ctx, store.SearchDocumentChunksParams{
+			TenantID: tenantID, Embedding: batch.Vectors[0],
+			EmbeddingModel: embeddingModel, EmbeddingDigest: embeddingDigest,
+			EmbeddingDimensions: embeddingDimensions, Limit: limit,
+		})
+	}
 	if err != nil {
 		return nil, searchFailure("search document chunks", err)
 	}

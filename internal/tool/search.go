@@ -11,7 +11,6 @@ import (
 )
 
 const (
-	searchTenant         = "local"
 	searchLimit          = 3
 	maxSearchOutputBytes = 32 << 10
 )
@@ -41,7 +40,7 @@ type SearchOutput struct {
 	Truncated bool          `json:"truncated"`
 }
 
-func (e *Executor) searchProjectDocs(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
+func (e *Executor) searchProjectDocs(ctx context.Context, raw json.RawMessage, tenantID string) (json.RawMessage, error) {
 	// encoding/json 会替换非法 UTF-8，必须在解码前拒绝，不能静默修改问题。
 	// 解码错误也不回显未知字段名，防止模型把敏感内容放在 JSON 的 key 中。
 	var args searchArguments
@@ -53,9 +52,10 @@ func (e *Executor) searchProjectDocs(ctx context.Context, raw json.RawMessage) (
 		return nil, fmt.Errorf("%w: query is invalid", ErrInvalidArguments)
 	}
 
-	// 租户、数量和数据源只来自可信装配，不接受模型传入。Searcher 负责整次检索预算，
-	// 不套时间工具的 2 秒限制，也不在失败时改用静态语料或伪造空候选。
-	hits, err := e.searcher.Search(ctx, searchTenant, query, searchLimit)
+	// 团队只来自本次复查的可信身份，不接受模型参数。模型外发路径要求当前团队
+	// 存在批准的版本白名单，未批准时返回许可错误，不回退本地检索或静态语料。
+	// Searcher 负责整次检索预算，不套时间工具的 2 秒限制。
+	hits, err := e.searcher.SearchForModel(ctx, tenantID, query, searchLimit)
 	if err != nil {
 		return nil, &searchToolError{cause: err}
 	}

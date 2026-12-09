@@ -188,7 +188,7 @@ func TestIntegrationIdentityMigrationUpgradeAndRollback(t *testing.T) {
 				where = " where version <= 3"
 			}
 			var row string
-			if err := st.pool.QueryRow(ctx, `select coalesce(jsonb_agg(to_jsonb(t)
+			if err := st.pool.QueryRow(ctx, `select coalesce(jsonb_agg(to_jsonb(t)-'created_by'
 				order by to_jsonb(t)::text),'[]'::jsonb)::text from `+table+" t"+where,
 			).Scan(&row); err != nil {
 				t.Fatal("cannot snapshot v3 data")
@@ -220,7 +220,7 @@ func TestIntegrationIdentityMigrationUpgradeAndRollback(t *testing.T) {
 		if err := st.Migrate(ctx); err != nil {
 			t.Fatal("identity upgrade or repeat migration failed")
 		}
-		if countMigrations(t, st) != 4 || !reflect.DeepEqual(before, snapshot()) {
+		if countMigrations(t, st) != 5 || !reflect.DeepEqual(before, snapshot()) {
 			t.Fatal("identity migration changed v3 data or migration history")
 		}
 		for _, table := range []string{"users", "tenants", "memberships"} {

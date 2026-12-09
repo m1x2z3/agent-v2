@@ -16,7 +16,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const testLocalTenant = "local"
+const (
+	testLocalTenant = "local"
+	// testUserID 是集成测试的统一创建者；0005 要求新会话必须有真实用户归属。
+	testUserID = "test-user"
+)
 
 // mustMigrate 在测试 schema 上执行迁移。
 func mustMigrate(t *testing.T, st *Store) {
@@ -27,12 +31,21 @@ func mustMigrate(t *testing.T, st *Store) {
 	}
 }
 
+// ensureTestUser 保证测试 schema 中存在归属用户；会话外键要求真实用户。
+func ensureTestUser(t *testing.T, st *Store) {
+	t.Helper()
+	mustExec(t, st, `insert into users(id,username,password_hash) values ('`+testUserID+`','`+testUserID+`','fixture-hash')
+		on conflict (id) do nothing`)
+}
+
 // createTestConversation 创建会话并返回。
 func createTestConversation(t *testing.T, st *Store, tenantID, id, title string) Conversation {
 	t.Helper()
+	ensureTestUser(t, st)
 
 	conv, err := st.CreateConversation(context.Background(), CreateConversationParams{
 		TenantID: tenantID,
+		UserID:   testUserID,
 		ID:       id,
 		Title:    title,
 	})
@@ -48,6 +61,7 @@ func appendTestMessage(t *testing.T, st *Store, tenantID, conversationID, id, co
 
 	msg, err := st.AppendMessage(context.Background(), AppendMessageParams{
 		TenantID:       tenantID,
+		UserID:         testUserID,
 		ConversationID: conversationID,
 		ID:             id,
 		Role:           MessageRoleUser,
@@ -149,6 +163,7 @@ func TestIntegrationConcurrentAppendMessage(t *testing.T) {
 
 			_, err := st.AppendMessage(context.Background(), AppendMessageParams{
 				TenantID:       testLocalTenant,
+				UserID:         testUserID,
 				ConversationID: "conv_concurrent",
 				ID:             fmt.Sprintf("msg_%02d", index),
 				Role:           MessageRoleUser,
@@ -225,6 +240,7 @@ func TestIntegrationAppendMessageRejectsOtherTenant(t *testing.T) {
 	// 目标 ID 在 local 租户中真实存在；用另一个租户追加必须按未找到处理。
 	_, err := st.AppendMessage(ctx, AppendMessageParams{
 		TenantID:       "other",
+		UserID:         testUserID,
 		ConversationID: "conv_private",
 		ID:             "msg_attack",
 		Role:           MessageRoleUser,
@@ -276,6 +292,7 @@ func TestIntegrationAppendMessageRollsBackOnDuplicateID(t *testing.T) {
 	// 同 ID 再插一次：主键冲突，整个事务回滚。
 	_, err := st.AppendMessage(ctx, AppendMessageParams{
 		TenantID:       testLocalTenant,
+		UserID:         testUserID,
 		ConversationID: "conv_rollback",
 		ID:             "msg_dup",
 		Role:           MessageRoleUser,
@@ -345,6 +362,7 @@ func TestIntegrationAppendMessageWaitsForConversationLock(t *testing.T) {
 
 	_, err = shortStore.AppendMessage(ctx, AppendMessageParams{
 		TenantID:       testLocalTenant,
+		UserID:         testUserID,
 		ConversationID: "conv_lock",
 		ID:             "msg_blocked",
 		Role:           MessageRoleUser,
@@ -378,6 +396,7 @@ func TestIntegrationWritesHonorCanceledContext(t *testing.T) {
 
 	_, err := st.CreateConversation(canceled, CreateConversationParams{
 		TenantID: testLocalTenant,
+		UserID:   testUserID,
 		ID:       "conv_cancel_new",
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -397,6 +416,7 @@ func TestIntegrationWritesHonorCanceledContext(t *testing.T) {
 
 	_, err = st.AppendMessage(canceled, AppendMessageParams{
 		TenantID:       testLocalTenant,
+		UserID:         testUserID,
 		ConversationID: "conv_cancel",
 		ID:             "msg_canceled",
 		Role:           MessageRoleUser,
@@ -448,6 +468,7 @@ func TestIntegrationIDsAreScopedByTenant(t *testing.T) {
 	// 同租户重复会话 ID 必须冲突。
 	_, err := st.CreateConversation(ctx, CreateConversationParams{
 		TenantID: testLocalTenant,
+		UserID:   testUserID,
 		ID:       "conv_shared",
 	})
 	if err == nil {
@@ -463,6 +484,7 @@ func TestIntegrationInvalidInputWritesNoRows(t *testing.T) {
 	// 真实库只确认前置失败没有产生记录；参数校验本身由普通测试覆盖。
 	_, err := st.AppendMessage(ctx, AppendMessageParams{
 		TenantID:       testLocalTenant,
+		UserID:         testUserID,
 		ConversationID: "conv_does_not_matter",
 		ID:             "msg_invalid",
 		Role:           MessageRoleUser,
@@ -472,7 +494,8 @@ func TestIntegrationInvalidInputWritesNoRows(t *testing.T) {
 		t.Fatalf("error = %v, want ErrInvalidInput", err)
 	}
 
-	_, err = st.CreateConversation(ctx, CreateConversationParams{TenantID: " ", ID: "conv_invalid"})
+	_, err = st.CreateConversation(ctx, CreateConversationParams{TenantID: " ",
+		UserID: testUserID, ID: "conv_invalid"})
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("error = %v, want ErrInvalidInput", err)
 	}
@@ -499,8 +522,10 @@ func TestIntegrationInvalidEncodingWritesNoRows(t *testing.T) {
 		name   string
 		params AppendMessageParams
 	}{
-		{"nul content", AppendMessageParams{TenantID: testLocalTenant, ConversationID: "conv_x", ID: "msg_nul", Role: MessageRoleUser, Content: "a\x00b"}},
-		{"invalid utf8 content", AppendMessageParams{TenantID: testLocalTenant, ConversationID: "conv_x", ID: "msg_utf8", Role: MessageRoleUser, Content: "\xff"}},
+		{"nul content", AppendMessageParams{TenantID: testLocalTenant,
+			UserID: testUserID, ConversationID: "conv_x", ID: "msg_nul", Role: MessageRoleUser, Content: "a\x00b"}},
+		{"invalid utf8 content", AppendMessageParams{TenantID: testLocalTenant,
+			UserID: testUserID, ConversationID: "conv_x", ID: "msg_utf8", Role: MessageRoleUser, Content: "\xff"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

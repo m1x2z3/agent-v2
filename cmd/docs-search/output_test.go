@@ -214,6 +214,7 @@ func TestCLIBlockedHelpOutput(t *testing.T) {
 
 func TestIntegrationCLIBlockedResults(t *testing.T) {
 	db := testDatabase(t)
+	prepareCLIIdentity(t, db)
 	db.prepare(t, true)
 	before := db.snapshot(t)
 	binary := buildCLI(t)

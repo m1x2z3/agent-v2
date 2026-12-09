@@ -1,4 +1,5 @@
-// Command docs-import 将一个本地普通文件导入固定 local 租户。
+// Command docs-import 使用进程环境中的 AGENT_ACCESS_TOKEN 校验身份，
+// 把一个本地普通文件导入该身份所属团队；Token 不从参数或 .env 补齐。
 package main
 
 import (
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
 	"agent-v2/internal/document"
 	"agent-v2/internal/embedding"
@@ -56,14 +58,23 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// Token 只来自进程环境；未授权命令在读取文件、配置与数据库之前失败。
+	token := strings.TrimSpace(os.Getenv("AGENT_ACCESS_TOKEN"))
+	if token == "" {
+		return errors.New("AGENT_ACCESS_TOKEN is required")
+	}
 	source, format, err := readFile(ctx, path)
 	if err != nil {
 		return err
 	}
-	// 先完成文件输入检查，再加载配置与联网；失败参数不能触发迁移或模型请求。
+	// 先完成文件输入检查，再加载配置与联网；失败参数不能触发 Embedding 或发布。
 	cfg, err := config.Load()
 	if err != nil {
 		return commandError("load configuration", err)
+	}
+	jwtConfig, err := config.LoadJWT()
+	if err != nil {
+		return commandError("load jwt configuration", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, cfg.DocumentImportTimeout)
 	defer cancel()
@@ -72,14 +83,31 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		return commandError("open database", err)
 	}
 	defer st.Close()
-	if err := st.Migrate(ctx); err != nil {
-		return commandError("migrate database", err)
+	// 导入命令不再自动迁移；数据库结构由服务启动或既有流程准备。
+	tokenManager, err := auth.NewTokenManager(jwtConfig)
+	if err != nil {
+		return commandError("configure token verifier", err)
+	}
+	identityService, err := auth.NewIdentityService(st, tokenManager)
+	if err != nil {
+		return commandError("configure identity service", err)
+	}
+	identity, err := identityService.Authenticate(ctx, token)
+	if err != nil {
+		return commandError("authenticate", err)
+	}
+	ctx, err = auth.WithIdentity(ctx, identity)
+	if err != nil {
+		return commandError("attach identity", err)
+	}
+	if _, err := auth.Authorize(ctx, auth.OperationImportDocuments); err != nil {
+		return commandError("authorize import", err)
 	}
 	importer, err := document.NewImporter(st, cfg.Embedding, cfg.DocumentImportTimeout)
 	if err != nil {
 		return commandError("configure importer", err)
 	}
-	result, err := importer.Import(ctx, "local", id, source, format)
+	result, err := importer.Import(ctx, identity.Membership.TenantID, id, source, format)
 	if err != nil {
 		return commandError("import document", err)
 	}
