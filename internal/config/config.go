@@ -98,6 +98,9 @@ type Config struct {
 	// DocumentModelAccessAllowlist 是只读的文档模型访问配置；nil 表示没有任何批准。
 	// 此处只加载批准范围，不执行检索或授权检查。
 	DocumentModelAccessAllowlist *DocumentModelAccessAllowlist
+	// IssueModelAccessAllowlist 是只读的 Issue 模型外发配置；nil 表示没有任何批准。
+	// 只加载批准范围，不执行查询或授权检查。
+	IssueModelAccessAllowlist *IssueModelAccessAllowlist
 	// Database 是 PostgreSQL 连接配置。
 	// 依赖方向为 config -> store；store 不反向导入本包。
 	Database store.Config
@@ -148,6 +151,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	issueModelAccessAllowlist, err := issueModelAccessAllowlistValue(dotenvValues)
+	if err != nil {
+		return Config{}, err
+	}
 
 	llmTimeout, err := durationValue(envLLMTimeout, dotenvValues, defaultLLMTimeout)
 	if err != nil {
@@ -182,6 +189,7 @@ func Load() (Config, error) {
 		DocumentImportTimeout:        documentImportTimeout,
 		DocumentSearchTimeout:        documentSearchTimeout,
 		DocumentModelAccessAllowlist: documentModelAccessAllowlist,
+		IssueModelAccessAllowlist:    issueModelAccessAllowlist,
 		Database: store.Config{
 			DSN:      stringValue(envDatabaseURL, dotenvValues, defaultDatabaseURL),
 			Timeout:  databaseTimeout,

@@ -234,14 +234,13 @@ func TestIntegrationAgentDocumentSearch(t *testing.T) {
 	for generation, key := range []string{restartKey, ""} {
 		process := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, key, restartModel+"-changed", environment...)
 		api = newAuthorizedRestartAPI(t, process.url, fixtures)
+		var queryRequestID string
 		for index, path := range paths {
 			value := api.request(t, http.MethodGet, path, "", nil, 200)
 			restartEqual(t, "restart snapshot", withoutRestartRequestID(value), baseline[index])
 			if path == "/runs/"+runID {
 				restartEqual(t, "restart preserved original tool/model/usage", withoutRestartRequestID(value), saved)
-				if !process.logs.hasRequest("run query", restartString(t, value, "request_id"), runID, 200) {
-					t.Fatal("restart query lacks request/run log correlation")
-				}
+				queryRequestID = restartString(t, value, "request_id")
 			}
 		}
 		if generation == 0 {
@@ -256,6 +255,11 @@ func TestIntegrationAgentDocumentSearch(t *testing.T) {
 		restartEqual(t, "restart/read/replay writes nothing", restartDBSnapshot(t, observer), beforeRestart)
 		upstream.assertCounts(t, counts)
 		process.stop(t)
+		// 响应到达与父进程读完 stdout 没有同步保证；Wait 完成后日志已收齐，
+		// 此时仍按同一个 request/run ID 检查，不能用额外请求或放宽断言掩盖缺失。
+		if queryRequestID == "" || !process.logs.hasRequest("run query", queryRequestID, runID, 200) {
+			t.Fatal("restart query lacks request/run log correlation")
+		}
 	}
 	parsed, _ := url.Parse(dsn)
 	if password, present := parsed.User.Password(); present && password != "" {

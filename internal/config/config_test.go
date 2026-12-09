@@ -68,6 +68,7 @@ func clearConfigEnv(t *testing.T) {
 		envLLMBaseURL, envLLMAPIKey, envLLMModel, envLLMTimeout,
 		envEmbeddingBaseURL, envEmbeddingModel, envEmbeddingDigest,
 		envEmbeddingDimensions, envEmbeddingTimeout, envDocumentImportTimeout, envDocumentSearchTimeout,
+		envDocumentModelAccessAllowlist, envIssueModelAccessAllowlist,
 	} {
 		unsetEnv(t, key)
 	}

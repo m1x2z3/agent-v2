@@ -2,7 +2,8 @@
 //
 // 模型只能通过结构化决策"请求"工具；执行权在这里：名称精确匹配静态白名单、
 // 参数经过有界严格解码、每次调用有超时与输出大小上限。时间工具只读本机时钟，
-// 文档搜索通过已配置的 Searcher 访问 Embedding 与数据库，不接受用户指定的数据源。
+// 文档搜索通过 Searcher 访问 Embedding 与数据库，Issue 通过 Reader 查询并校验外发批准；
+// 两者都只使用可信团队，不接受模型指定的数据源。
 package tool
 
 import (
@@ -14,6 +15,7 @@ import (
 
 	"agent-v2/internal/auth"
 	"agent-v2/internal/document"
+	"agent-v2/internal/issue"
 )
 
 const (
@@ -43,6 +45,7 @@ var (
 const (
 	NameGetCurrentTime    = "get_current_time"
 	NameSearchProjectDocs = "search_project_docs"
+	NameGetIssue          = "get_issue"
 )
 
 // Definition 是可信工具目录的一项，用于构造决策提示词。
@@ -70,12 +73,14 @@ type Executor struct {
 	now      func() time.Time
 	searcher *document.Searcher
 	identity IdentityRechecker
+	issues   *issue.Reader
 }
 
-// NewExecutor 注入检索器与身份复查依赖。searcher 为 nil 时只提供时间工具，
-// 不回退内置语料；identity 为 nil 时所有工具拒绝执行，不提供匿名或 local 兜底。
-func NewExecutor(searcher *document.Searcher, identity IdentityRechecker) *Executor {
-	return &Executor{now: time.Now, searcher: searcher, identity: identity}
+// NewExecutor 注入检索器、身份复查与 Issue Reader。
+// searcher 为 nil 时不提供文档检索；issues 为 nil 时不公布 get_issue，
+// 直接调用返回未知工具；identity 为 nil 时所有工具拒绝执行。
+func NewExecutor(searcher *document.Searcher, identity IdentityRechecker, issues *issue.Reader) *Executor {
+	return &Executor{now: time.Now, searcher: searcher, identity: identity, issues: issues}
 }
 
 // authorize 在每次工具执行前复查当前身份，并用新身份判断本次操作权限。
@@ -116,6 +121,13 @@ func (e *Executor) Definitions() []Definition {
 			ArgumentsSchema: `{"query":"Eino"}`,
 		})
 	}
+	if e.issues != nil {
+		definitions = append(definitions, Definition{
+			Name:            NameGetIssue,
+			Description:     "按编号查询当前团队已批准外发的 Issue。issue_id 必填，例如 ISSUE-001；未找到返回 found=false，未批准或查询故障返回错误。",
+			ArgumentsSchema: `{"issue_id":"ISSUE-001"}`,
+		})
+	}
 	return definitions
 }
 
@@ -124,7 +136,8 @@ func (e *Executor) Definitions() []Definition {
 // 名称必须精确匹配白名单；参数由具体工具独立严格解码，不假设调用方已经校验过。
 // 调用前后都会检查 Context，取消与超时保留 errors.Is 判断能力。
 //
-// 时间工具独立限制为 2 秒；搜索由 Searcher 限制总预算，二者都继承父级截止时间。
+// 时间工具独立限制为 2 秒；搜索由 Searcher 限制总预算，Issue 查询与批准由 Reader
+// 限制数据库预算，所有工具都继承父级截止时间。
 func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMessage) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("tool: %s: %w", truncateName(name), err)
@@ -140,6 +153,11 @@ func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMe
 			return Result{}, fmt.Errorf("%w: %s", ErrUnknownTool, NameSearchProjectDocs)
 		}
 		operation = auth.OperationSearchDocuments
+	case NameGetIssue:
+		if e.issues == nil {
+			return Result{}, fmt.Errorf("%w: %s", ErrUnknownTool, NameGetIssue)
+		}
+		operation = auth.OperationGetIssue
 	default:
 		return Result{}, fmt.Errorf("%w: %q", ErrUnknownTool, truncateName(name))
 	}
@@ -172,6 +190,8 @@ func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMe
 		}
 	case NameSearchProjectDocs:
 		encoded, execErr = e.searchProjectDocs(recheckedCtx, arguments, identity.Membership.TenantID)
+	case NameGetIssue:
+		encoded, execErr = e.getIssue(recheckedCtx, arguments, identity.Membership.TenantID)
 	}
 	if execErr != nil {
 		return Result{}, execErr

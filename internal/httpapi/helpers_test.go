@@ -45,7 +45,7 @@ func (testRechecker) Recheck(context.Context) (auth.CurrentIdentity, error) {
 }
 
 func testToolExecutor(searcher *document.Searcher) *tool.Executor {
-	return tool.NewExecutor(searcher, testRechecker{})
+	return tool.NewExecutor(searcher, testRechecker{}, nil)
 }
 
 // newTestHandler 构造带测试身份的组件 Handler，避免每个用例重复注入 Context。

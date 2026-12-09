@@ -140,7 +140,7 @@ func TestBusinessToolRecheckFailureFinalizesRun(t *testing.T) {
 			model, client := newFakeModel(t,
 				`{"summary":"摘要"}`, `{"action":"call_tool","tool_name":"get_current_time","arguments":{}}`,
 			)
-			runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity))
+			runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, nil))
 			if err != nil {
 				t.Fatal(err)
 			}

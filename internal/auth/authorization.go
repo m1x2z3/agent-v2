@@ -22,6 +22,8 @@ const (
 	OperationRunAgent           Operation = "run_agent"
 	OperationSearchDocuments    Operation = "search_documents"
 	OperationImportDocuments    Operation = "import_documents"
+	OperationGetIssue           Operation = "get_issue"
+	OperationSeedIssues         Operation = "seed_issues"
 )
 
 // Authorize 检查可信 Context 中的身份快照是否具有该操作所需的角色。
@@ -64,6 +66,18 @@ func roleAllows(role store.MembershipRole, operation Operation) bool {
 		// 更新文档与导入使用同一权限；Admin 不因角色较高而获得他人的私有资源。
 		switch role {
 		case store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	case OperationGetIssue:
+		// Viewer 不能执行 Issue 工具；团队内查询不区分项目或逐条授权。
+		switch role {
+		case store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	case OperationSeedIssues:
+		// 种子导入只允许当前团队 Admin，不是全平台初始化权限。
+		switch role {
+		case store.RoleAdmin:
 			return true
 		}
 	}

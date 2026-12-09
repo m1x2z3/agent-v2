@@ -11,15 +11,18 @@ import (
 	"agent-v2/internal/agent"
 	"agent-v2/internal/auth"
 	"agent-v2/internal/document"
+	"agent-v2/internal/issue"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
+	"agent-v2/internal/tool"
 )
 
 // /agent 与 Run 执行共用的稳定错误码。
 const (
-	codeModelNotConfigured = "MODEL_NOT_CONFIGURED"
-	codeRateLimited        = "LLM_RATE_LIMITED"
-	codeAgentFailed        = "AGENT_FAILED"
+	codeModelNotConfigured     = "MODEL_NOT_CONFIGURED"
+	codeRateLimited            = "LLM_RATE_LIMITED"
+	codeAgentFailed            = "AGENT_FAILED"
+	codeModelAccessNotApproved = "MODEL_ACCESS_NOT_APPROVED"
 )
 
 // maxQuestionRunes 是 question 去空白后的最大字符数。
@@ -255,6 +258,20 @@ func classifyAgentFailure(ctx context.Context, err error) agentFailure {
 			Code:   codeRequestCanceled,
 			Stage:  failure.Stage,
 			Op:     failure.Op,
+		}
+	}
+
+	// Issue 外发未批准是稳定 403；查询/存量数据故障是内部错误，不能伪装成模型故障。
+	if errors.Is(err, issue.ErrModelAccessNotApproved) {
+		return agentFailure{
+			Status: http.StatusForbidden, Code: codeModelAccessNotApproved,
+			Message: "model access is not approved", Stage: failure.Stage, Op: failure.Op,
+		}
+	}
+	if errors.Is(err, tool.ErrIssueLookupFailed) {
+		return agentFailure{
+			Status: http.StatusInternalServerError, Code: codeInternalError,
+			Message: "could not complete the request", Stage: failure.Stage, Op: failure.Op,
 		}
 	}
 

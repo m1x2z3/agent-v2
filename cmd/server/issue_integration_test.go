@@ -1,0 +1,351 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"agent-v2/internal/config"
+	"agent-v2/internal/issue"
+	"agent-v2/internal/store"
+)
+
+// 每次请求前重置决策序号，但保留总调用数和实际请求，用于证明拒绝与重放不外发。
+type issueProcessModel struct {
+	mu       sync.Mutex
+	id       string
+	step     int
+	calls    int
+	requests []string
+}
+
+func (m *issueProcessModel) selectIssue(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.id, m.step = id, 0
+}
+func (m *issueProcessModel) snapshot() (int, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls, strings.Join(m.requests, "\n")
+}
+func (m *issueProcessModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var body json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid fake request", 400)
+		return
+	}
+	m.requests = append(m.requests, string(body))
+	m.calls++
+	decision, _ := json.Marshal(map[string]any{"action": "call_tool", "tool_name": "get_issue", "arguments": map[string]string{"issue_id": m.id}})
+	replies := []string{`{"summary":"合成工单查询"}`, string(decision), `{"action":"answer"}`, `{"answer":"已完成合成工单查询。"}`}
+	if m.step >= len(replies) {
+		http.Error(w, "unexpected model call", 500)
+		return
+	}
+	content := replies[m.step]
+	m.step++
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": content}}},
+		"usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
+}
+
+func issueProcessApproval(t *testing.T, item store.Issue) string {
+	t.Helper()
+	hash, err := store.IssueContentHash(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal([]config.IssueModelAccessVersion{{TenantID: item.TenantID, IssueID: item.IssueID, ContentHash: hash}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "ISSUE_MODEL_ACCESS_ALLOWLIST=" + string(raw)
+}
+
+type issueSeedSummary struct {
+	DatasetVersion string                           `json:"dataset_version"`
+	Inserted       int                              `json:"inserted"`
+	Skipped        int                              `json:"skipped"`
+	Candidates     []config.IssueModelAccessVersion `json:"candidates"`
+}
+
+func issueSeedProcess(t *testing.T, binary string, process *restartProcess, token string, wantSuccess bool) issueSeedSummary {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), binary)
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(append([]string{}, process.cmd.Env...), "AGENT_ACCESS_TOKEN="+token)
+	var out, diag bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &diag
+	err := cmd.Run()
+	if (err == nil) != wantSuccess {
+		t.Fatalf("seed exit mismatch; success expected=%t", wantSuccess)
+	}
+	if strings.Contains(diag.String(), token) || strings.Contains(diag.String(), "postgres://") {
+		t.Fatal("seed diagnostics leaked credentials")
+	}
+	if !wantSuccess {
+		if out.Len() != 0 || diag.Len() == 0 {
+			t.Fatal("failed seed emitted summary or no diagnostic")
+		}
+		return issueSeedSummary{}
+	}
+	var result issueSeedSummary
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal("seed did not emit JSON")
+	}
+	if result.DatasetVersion != "issue-demo-v1" || len(result.Candidates) != 50 || diag.Len() != 0 {
+		t.Fatal("invalid seed summary")
+	}
+	return result
+}
+
+func TestIntegrationIssueLifecycle(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("DATABASE_TEST_URL"))
+	if dsn == "" {
+		t.Skip("DATABASE_TEST_URL is not set; real Issue processes not verified")
+	}
+	if err := validateRestartDSN(dsn); err != nil {
+		t.Fatal(err)
+	}
+	var children []*restartProcess
+	fixtures, observer, isolated := restartDatabase(t, dsn, &children)
+	model := &issueProcessModel{}
+	upstream := httptest.NewServer(model)
+	t.Cleanup(upstream.Close)
+	item := issue.DemoIssues("local")[0]
+	serverBinary := buildRestartServer(t)
+	process := startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, issueProcessApproval(t, item))
+	owner := newAuthorizedRestartAPI(t, process.url, fixtures)
+	seedBinary := filepath.Join(t.TempDir(), "issues-seed")
+	build := exec.CommandContext(t.Context(), restartGo, "build", "-race", "-o", seedBinary, "../issues-seed")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build seed failed: %v %s", err, output)
+	}
+
+	// 真正运行 CLI，首次写入与重复跳过必须对应同一组候选，且不更新时间戳。
+	first := issueSeedProcess(t, seedBinary, process, owner.token, true)
+	if first.Inserted != 50 || first.Skipped != 0 {
+		t.Fatal("first seed counts incorrect")
+	}
+	rows := func() string {
+		var snapshot string
+		if err := observer.QueryRow(t.Context(), `select coalesce(jsonb_agg(to_jsonb(i) order by tenant_id,issue_id),'[]'::jsonb)::text from issues i`).Scan(&snapshot); err != nil {
+			t.Fatal("snapshot issues failed")
+		}
+		return snapshot
+	}
+	before := rows()
+	repeated := issueSeedProcess(t, seedBinary, process, owner.token, true)
+	if repeated.Inserted != 0 || repeated.Skipped != 50 || before != rows() {
+		t.Fatal("repeat changed rows or counts")
+	}
+	restartEqual(t, "candidate stability", first.Candidates, repeated.Candidates)
+	for i, candidate := range first.Candidates {
+		expected := issue.DemoIssues("local")[i]
+		hash, err := store.IssueContentHash(expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if candidate.TenantID != "local" || candidate.IssueID != expected.IssueID || candidate.ContentHash != hash {
+			t.Fatal("candidate does not match seeded content")
+		}
+	}
+	issueSeedProcess(t, seedBinary, process, "invalid-private-token", false)
+	if before != rows() {
+		t.Fatal("invalid token changed data")
+	}
+
+	// 查询四角色矩阵；非 Admin 的种子命令拒绝，拒绝发生在模型及写入之前。
+	for _, role := range []store.MembershipRole{store.RoleViewer, store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin} {
+		if err := fixtures.SetMembership(t.Context(), "user-1", "local", role); err != nil {
+			t.Fatal(err)
+		}
+		model.selectIssue("ISSUE-001")
+		count, _ := model.snapshot()
+		status, wantCalls := 200, 4
+		if role == store.RoleViewer {
+			status, wantCalls = 403, 0
+		}
+		owner.request(t, "POST", "/agent", "", map[string]any{"question": "查询合成工单", "mode": "auto"}, status)
+		now, _ := model.snapshot()
+		if now-count != wantCalls {
+			t.Fatal("role check caused unexpected model calls")
+		}
+		if role != store.RoleAdmin {
+			issueSeedProcess(t, seedBinary, process, owner.token, false)
+		}
+	}
+	if before != rows() {
+		t.Fatal("queries or denied seed mutated Issue rows")
+	}
+
+	// 保存、读取和重放真实 Run；工具快照必须保留原始内容，不能靠 Fake 回答文本冒充。
+	model.selectIssue("ISSUE-001")
+	c := owner.request(t, "POST", "/conversations", "", map[string]any{"title": "Issue fixture"}, 201)
+	path := "/conversations/" + restartString(t, c, "id") + "/runs"
+	payload := map[string]any{"question": "查询合成工单", "mode": "auto"}
+	run := owner.request(t, "POST", path, "issue-success-key", payload, 201)
+	runID := restartString(t, run, "run_id")
+	saved, err := fixtures.GetRunResult(t.Context(), "local", "user-1", runID)
+	if err != nil || saved.Run.Status != store.RunStatusSucceeded || len(saved.ToolCalls) != 1 || !strings.Contains(string(saved.ToolCalls[0].Output), item.Description) {
+		t.Fatal("Issue tool snapshot not persisted")
+	}
+	count, _ := model.snapshot()
+	again := owner.request(t, "POST", path, "issue-success-key", payload, 200)
+	if again["run_id"] != runID || again["created"] != false {
+		t.Fatal("idempotent replay changed identity")
+	}
+	owner.request(t, "GET", "/runs/"+runID, "", nil, 200)
+	if now, _ := model.snapshot(); now != count {
+		t.Fatal("query/replay invoked model")
+	}
+	if before != rows() {
+		t.Fatal("Run mutated Issue rows")
+	}
+
+	process.stop(t)
+	process = startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, issueProcessApproval(t, item))
+	owner.url = process.url
+	owner.request(t, "GET", "/runs/"+runID, "", nil, 200)
+	owner.request(t, "POST", path, "issue-success-key", payload, 200)
+	if now, _ := model.snapshot(); now != count {
+		t.Fatal("restart replay invoked model")
+	}
+	// 不存在无需白名单；成功工具结果明确 found=false。
+	model.selectIssue("ISSUE-999")
+	missing := owner.request(t, "POST", path, "issue-missing-key", payload, 201)
+	result, err := fixtures.GetRunResult(t.Context(), "local", "user-1", restartString(t, missing, "run_id"))
+	// JSONB 的字段顺序/空格不是契约，使用结构化断言。
+	if err != nil || len(result.ToolCalls) != 1 {
+		t.Fatal("missing result not persisted")
+	}
+	var output struct {
+		Found bool `json:"found"`
+		Issue any  `json:"issue"`
+	}
+	if err := json.Unmarshal(result.ToolCalls[0].Output, &output); err != nil || output.Found || output.Issue != nil {
+		t.Fatal("missing shape changed")
+	}
+
+	// 外发批准绑定实际内容；变更后必须失败，失败 Run 不保存工具快照。
+	const changed = "private-changed-issue-marker"
+	if _, err := observer.Exec(t.Context(), `update issues set description=$1 where tenant_id='local' and issue_id='ISSUE-001'`, changed); err != nil {
+		t.Fatal(err)
+	}
+	model.selectIssue("ISSUE-001")
+	count, _ = model.snapshot()
+	denied := owner.request(t, "POST", path, "issue-denied-key", payload, 403)
+	deniedID := restartString(t, denied, "run_id")
+	failed, err := fixtures.GetRunResult(t.Context(), "local", "user-1", deniedID)
+	if err != nil || failed.Run.Status != store.RunStatusFailed || failed.Run.ErrorCode != "MODEL_ACCESS_NOT_APPROVED" || failed.Run.ErrorStage != "tool" || len(failed.ToolCalls) != 0 || failed.Answer != "" {
+		t.Fatal("failed Issue Run not safely finalized")
+	}
+	now, requests := model.snapshot()
+	if now-count != 2 || strings.Contains(requests, changed) {
+		t.Fatal("unapproved content reached model")
+	}
+	issueSeedProcess(t, seedBinary, process, owner.token, false)
+	current, err := fixtures.GetIssue(t.Context(), "local", "ISSUE-001")
+	if err != nil || current.Description != changed {
+		t.Fatal("seed conflict overwrote content")
+	}
+	owner.request(t, "POST", path, "issue-denied-key", payload, 200)
+	if now, _ := model.snapshot(); now != count+2 {
+		t.Fatal("failed replay executed Agent")
+	}
+
+	// 新批准必须经重启加载；旧白名单不会随数据库修改而自动更新。
+	process.stop(t)
+	process = startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, issueProcessApproval(t, current))
+	owner.url = process.url
+	model.selectIssue("ISSUE-001")
+	owner.request(t, "POST", "/agent", "", payload, 200)
+	if _, requests := model.snapshot(); !strings.Contains(requests, changed) {
+		t.Fatal("explicitly reapproved content did not reach model")
+	}
+
+	// 第二团队同编号独立导入，但不能沿用第一团队的批准。
+	if err := fixtures.CreateTenant(t.Context(), store.CreateTenantParams{TenantID: "issue-other", Name: "Other", CreatedBy: "user-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixtures.SetMembership(t.Context(), "user-1", "issue-other", store.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	login := authenticationRequest(t, process.url, "POST", "/auth/login", "", map[string]string{"username": "business-owner", "password": authenticationTestPassword, "tenant_id": "issue-other"}, 200)
+	foreign := newRestartAPI(t, process.url)
+	foreign.token = restartString(t, login, "access_token")
+	// 关闭 stdout 读端，真实触发 EPIPE；CLI 必须说明已提交，不能声称回滚。
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), seedBinary)
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(append([]string{}, process.cmd.Env...), "AGENT_ACCESS_TOKEN="+foreign.token)
+	var diagnostics bytes.Buffer
+	cmd.Stdout, cmd.Stderr = writer, &diagnostics
+	runErr := cmd.Run()
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if runErr == nil || !strings.Contains(diagnostics.String(), "seed committed but summary output failed") {
+		t.Fatal("committed output failure misreported")
+	}
+	foreignSummary := issueSeedProcess(t, seedBinary, process, foreign.token, true)
+	if foreignSummary.Skipped != 50 || foreignSummary.Inserted != 0 {
+		t.Fatal("output failure rolled back or retry duplicated")
+	}
+	// 两团队内容完全相同仍不能共用批准，避免把哈希不匹配误当成租户隔离证据。
+	if _, err := observer.Exec(t.Context(), `update issues set description=$1 where tenant_id='issue-other' and issue_id='ISSUE-001'`, changed); err != nil {
+		t.Fatal(err)
+	}
+	model.selectIssue("ISSUE-001")
+	count, _ = model.snapshot()
+	foreign.request(t, "POST", "/agent", "", payload, 403)
+	if now, _ := model.snapshot(); now-count != 2 {
+		t.Fatal("foreign approval boundary failed")
+	}
+	foreign.request(t, "GET", "/runs/"+runID, "", nil, 404)
+	if err := fixtures.SetUserDisabled(t.Context(), "user-1", true); err != nil {
+		t.Fatal(err)
+	}
+	owner.request(t, "POST", "/agent", "", payload, 401)
+	if err := fixtures.SetUserDisabled(t.Context(), "user-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixtures.RemoveMembership(t.Context(), "user-1", "issue-other"); err != nil {
+		t.Fatal(err)
+	}
+	foreign.request(t, "POST", "/agent", "", payload, 403)
+
+	// 数据库故障不能冒充未找到；真实 Run 必须落到 failed。
+	if _, err := observer.Exec(t.Context(), `drop table issues`); err != nil {
+		t.Fatal(err)
+	}
+	model.selectIssue("ISSUE-001")
+	broken := owner.request(t, "POST", path, "issue-fault-key", payload, 500)
+	brokenResult, err := fixtures.GetRunResult(t.Context(), "local", "user-1", restartString(t, broken, "run_id"))
+	if err != nil || brokenResult.Run.ErrorCode != "INTERNAL_ERROR" || brokenResult.Run.Status != store.RunStatusFailed || len(brokenResult.ToolCalls) != 0 {
+		t.Fatal("database failure not finalized")
+	}
+	for _, child := range children {
+		child.stop(t)
+		logs, overflow := child.logs.snapshot()
+		if overflow || restartLogSafety(logs, []string{owner.token, foreign.token, authenticationTestPassword, isolated, item.Description, item.Title, changed, "查询合成工单", "issue-success-key", "issue-denied-key"}) != nil {
+			t.Fatal("Issue logs leaked sensitive data")
+		}
+	}
+}

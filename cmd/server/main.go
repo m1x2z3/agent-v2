@@ -21,6 +21,7 @@ import (
 	"agent-v2/internal/config"
 	"agent-v2/internal/document"
 	"agent-v2/internal/httpapi"
+	"agent-v2/internal/issue"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
 	"agent-v2/internal/tool"
@@ -39,7 +40,7 @@ func main() {
 // buildAgent 装配生产 Agent；模型未配置时返回 nil，认证与查询能力不受影响。
 //
 // 未配置模型时返回 nil（不构造模型客户端或检索器、不发起网络请求），
-// 原业务 Handler 的执行接口返回 MODEL_NOT_CONFIGURED；生产入口始终先拒绝业务请求。
+// 执行接口返回 MODEL_NOT_CONFIGURED；认证与授权查询继续使用正式业务链路。
 func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, identity tool.IdentityRechecker, logger *slog.Logger) (*agent.Agent, error) {
 	if strings.TrimSpace(cfg.LLM.APIKey) == "" {
 		logger.Info("model is not configured",
@@ -60,8 +61,13 @@ func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, identit
 	if err != nil {
 		return nil, fmt.Errorf("build document searcher: %w", err)
 	}
+	// Issue 工具同样只读取当前团队；Reader 的查询与校验共享数据库单次预算。
+	issueReader, err := issue.NewReader(st, cfg.IssueModelAccessAllowlist, cfg.Database.Timeout)
+	if err != nil {
+		return nil, fmt.Errorf("build issue reader: %w", err)
+	}
 	// 工具执行前会用同一身份服务重新查询当前账号、成员和角色。
-	runner, err := agent.New(ctx, client, tool.NewExecutor(searcher, identity))
+	runner, err := agent.New(ctx, client, tool.NewExecutor(searcher, identity, issueReader))
 	if err != nil {
 		return nil, fmt.Errorf("build agent: %w", err)
 	}

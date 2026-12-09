@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-**第四周第二阶段已接入业务身份、私有归属与模型访问白名单，第 20 步审查修复与验证记录见[阶段方案](z_docs/plan/week4-stage2-business-authorization.md)。** 业务按「方法检查 → 建立请求预算 → 认证 → 角色检查 → 业务处理」执行；用户和团队 ID 精确匹配。无模型时认证与查询仍可用，执行请求返回 `503 MODEL_NOT_CONFIGURED`。当前 `cmd/server` 默认监听 `127.0.0.1:18080`，配置只接受数字回环 IP；启动必须提供合法 JWT 配置，随后连接 PostgreSQL 并应用 0001～0005 嵌入迁移，再按 `LLM_API_KEY` 装配 Agent。业务路径必须携带 `Authorization: Bearer`。开发库未代为迁移或认领，未创建真实账号；实现和回归结果不代替 Owner 阶段确认。
+**第四周第三阶段 `get_issue` 只读工具已完成 14/14 步及本机测试审查，等待 Owner 阶段确认，尚未提交。** 业务仍按「方法检查 → 建立请求预算 → 认证 → 角色检查 → 业务处理」执行；用户和团队 ID 精确匹配。无模型时认证与查询可用，执行请求返回 `503 MODEL_NOT_CONFIGURED`。当前 `cmd/server` 启动时应用 0001～0006 嵌入迁移，再按 `LLM_API_KEY` 装配 Agent；`issues-seed` 只导入固定演示数据，不迁移数据库。Issue 内容进入对话模型前还需 `ISSUE_MODEL_ACCESS_ALLOWLIST` 对团队、编号和内容哈希的精确批准。普通/race、vet、build 和格式检查通过；真实进程验证使用本机 PostgreSQL 17.12 与 Fake 模型，不代表真实模型质量。开发库未代为迁移、认领或导入种子。
 
 本机导入、检索和 smoke CLI 从进程环境读取 `AGENT_ACCESS_TOKEN`，验签并检查当前团队及角色，仍只面向可信本机操作者。原七项业务进程验收已恢复条件执行：普通进程用例需要 `DATABASE_TEST_URL`，真实模型用例还需对应显式开关；未启用的 Skip 不计通过。
 
@@ -26,16 +26,22 @@
 
 需要 Go 1.25.1 和已在 `public` 安装 pgvector **0.8.7** 的 PostgreSQL。本阶段验证环境为本机 PostgreSQL 17.12；现有 Compose 的普通 PostgreSQL 镜像未包含本阶段所需扩展，不能只执行 `docker compose up` 就启动当前服务，本步骤不修改 Compose 或切换数据库。使用项目 `.env` 时从项目根目录启动；全部配置由环境变量注入时不依赖该目录。
 
-### 第四周第二阶段运行顺序
+### 第四周第二、三阶段运行顺序
 
-1. **数据库结构**：启动 `cmd/server` 会按版本应用 `0001`～`0005` 迁移。`cmd/docs-import` 已移除自动迁移；不要再依赖导入命令补表。
+1. **数据库结构**：启动 `cmd/server` 会按版本应用 `0001`～`0006` 迁移。`cmd/docs-import` 与 `cmd/issues-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
 2. **历史归属认领**：仅当库中存在旧会话/Run 且 `created_by` 为 `NULL` 时执行；目标用户只从 `tenants(id='local').created_by` 推导，没有目标用户参数，也不会覆盖已有归属：
    ```bash
    env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/auth-admin claim-local-conversations
    ```
-3. **模型外发白名单**：`DOCUMENT_MODEL_ACCESS_ALLOWLIST` 只控制对话模型的文档检索，`[]` 表示不批准任何版本；本地 `docs-search` 不受它影响。格式见 `.env.example`。
-4. **CLI Token**：`docs-import`、`docs-search`、`agent-smoke` 只从进程环境读取 `AGENT_ACCESS_TOKEN`；不接受命令行 Token，也不从 `.env` 补齐。
-5. **业务 HTTP**：所有业务路径需要 `Authorization: Bearer <token>`；无模型 Key 时认证与查询可用，`POST /agent`、`POST /conversations/{id}/runs` 返回 `503 MODEL_NOT_CONFIGURED`。
+3. **Issue 演示种子**：以当前团队 Admin 身份运行，Token 只从进程环境读取，命令不迁移数据库：
+   ```bash
+   AGENT_ACCESS_TOKEN='...' env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/issues-seed
+   ```
+   成功输出 `dataset_version=issue-demo-v1`、新增/跳过数量及 50 项候选；重复执行相同内容不会更新时间戳。
+4. **模型外发白名单**：`DOCUMENT_MODEL_ACCESS_ALLOWLIST` 只控制文档检索；`ISSUE_MODEL_ACCESS_ALLOWLIST` 只控制 Issue 外发，`[]` 表示不批准任何内容。本地 `docs-search` 不受影响。格式见 `.env.example`。
+5. **人工批准并重启**：检查 `issues-seed` 输出的候选后，把需要的 `{tenant_id, issue_id, content_hash}` 写入 `ISSUE_MODEL_ACCESS_ALLOWLIST`；内容变化会使旧哈希失效，必须重新批准。配置只在重启后生效。
+6. **CLI Token**：`docs-import`、`docs-search`、`agent-smoke`、`issues-seed` 只从进程环境读取 `AGENT_ACCESS_TOKEN`；不接受命令行 Token，也不从 `.env` 补齐。
+7. **业务 HTTP**：所有业务路径需要 `Authorization: Bearer <token>`；无模型 Key 时认证与查询可用，执行请求返回 `503 MODEL_NOT_CONFIGURED`。`get_issue` 只通过 `POST /agent` 或 Run 的 `auto` 模式调用，不新增 HTTP 路由。
 
 本机数据库准备（已经安装、启动或创建的项目不要重复执行）：
 
@@ -83,7 +89,7 @@ Content-Type: application/json
 | `HTTP_SHUTDOWN_TIMEOUT` | `10s` | 收到退出信号后等待在途请求结束的上限，必须大于 0 |
 | `AGENT_REQUEST_TIMEOUT` | `15m` | Agent/创建 Run 的整请求上限，覆盖认证、正文读取和业务执行，必须大于 0 |
 
-数据库配置（`cmd/server` 和 `embedding-smoke -check-db` 使用；其余 smoke 模式不连接数据库）：
+数据库配置（服务器、需要数据库的文档/种子 CLI、`agent-smoke` 身份复查及 `embedding-smoke -check-db` 使用）：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -93,7 +99,7 @@ Content-Type: application/json
 
 连接串不会出现在错误信息或日志里（`String`/`GoString` 只显示是否设置）。
 
-模型配置（供 smoke 与保留的业务组件使用；`cmd/server` 当前只加载配置，不构造模型客户端）：
+模型配置（供 smoke 与正式业务入口使用；`cmd/server` 在有模型 Key 时构造客户端和 Agent）：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -193,6 +199,7 @@ config.Load -> config.LoadJWT -> auth.NewTokenManager -> signal.NotifyContext
 | 迁移 | 内容 |
 | --- | --- |
 | `0001_core.sql` | 会话、消息、Run、工具调用四张核心表；原文件保持不变。 |
+| `0006_issues.sql` | 合成 Issue 只读表；`(tenant_id, issue_id)` 主键、团队外键、编号/长度/枚举约束，迁移不插数据。 |
 | `0002_documents.sql` | 首次创建 `documents`、`document_versions`、`chunks` 三张文档表，要求预先安装 `public.vector 0.8.7`。 |
 | `0003_document_answer.sql` | 仅给 `agent_runs` 增加 `mode`、`document_answer` 和模式/状态约束；历史 Run 为 `auto`、引用快照为 SQL NULL。 |
 | `0004_identity.sql` | 创建 `users`、`tenants`、`memberships` 三张身份表；不创建账号或团队，不向旧业务表追加外键。 |
@@ -250,7 +257,7 @@ set-user-status -user-id <用户ID> -status <enabled|disabled>
 
 ID 精确匹配，不会自动修剪或把用户名当作用户 ID；用户 ID 可取自账号创建输出。创建团队只记录创建者，角色通过 `set-membership` 显式分配。禁用不删除成员，重新启用不改变成员角色；不增加最后一个 Admin 保护。创建团队成功输出 `{"status":"created"}`，设置角色/状态输出 `{"status":"updated"}`（包括相同值的无变化成功），移除输出 `{"status":"removed"}`；不回显目标 ID、名称或角色。缺失用户、团队、成员及重复团队分别报错。
 
-第 4 步仅在随机隔离测试 schema 中验证，未启动开发服务或升级开发库。以后手动启动 `cmd/server` 时会自动应用 `0004_identity.sql` 与 `0005_business_ownership.sql`；`cmd/docs-import` 已不再自动迁移。不会自动创建 Owner、`local` 团队或迁移旧数据归属。
+第 4 步仅在随机隔离测试 schema 中验证，未启动开发服务或升级开发库。以后手动启动 `cmd/server` 时会自动应用 `0004_identity.sql`、`0005_business_ownership.sql` 与 `0006_issues.sql`；`cmd/docs-import`、`cmd/issues-seed` 都不自动迁移。不会自动创建 Owner、`local` 团队或迁移旧数据归属。
 
 文档、版本和 Chunk 通过包含 `tenant_id` 的复合主外键关联；当前版本外键延迟到事务提交时检查。三表包含内容大小、摘要格式、来源区间、序号及 1024 维向量等基本约束，不增加级联删除或向量索引。
 
@@ -260,7 +267,7 @@ Store 已提供 `GetDocumentImportState` 与 `PublishDocumentVersion`：单次�
 
 `document.NewSearcher(st, embeddingConfig, timeout)` 构造内部检索器，`Search(ctx, tenantID, query, limit)` 串联单条问题向量化与 Store 查询。问题必须为有效 UTF-8、无 NUL，原始输入最多 8 KiB，修剪首尾空白后为 1～200 个字符；Limit 为 1～20，非法输入在联网前拒绝。租户按原值匹配，问题不拼接提示词、不拆批或截断。导入器和检索器共用固定模型身份及批次校验；模型故障不会变成成功空结果，不重试、不在推理期间持有数据库事务。
 
-`DOCUMENT_SEARCH_TIMEOUT` 默认 `90s`，覆盖整次问题向量化与数据库查询；`docs-search` 从配置加载后、打开数据库前开始计时，并覆盖结果管道写入。模型和数据库的单次超时仍独立生效，进入数据库阶段不重置总预算。保留的 `buildAgent` 组件在有 Key 时构造 Searcher，Agent 选择 `search_project_docs` 后才真正检索；**当前生产启动不调用 `buildAgent`，无论是否有 Key 都不构造 Agent/Searcher**。客户端配置校验与组件测试保留，共用配置加载的基本校验仍执行。确定性检索测试使用真实客户端 + HTTP Fake + PostgreSQL/pgvector 隔离 schema；真实 Ollama CLI 验收仍需另行显式开启，不能等同于已暂停的 Agent 进程验收。
+`DOCUMENT_SEARCH_TIMEOUT` 默认 `90s`，覆盖整次问题向量化与数据库查询；`docs-search` 从配置加载后、打开数据库前开始计时，并覆盖结果管道写入。模型和数据库的单次超时仍独立生效，进入数据库阶段不重置总预算。生产启动在有 Key 时调用 `buildAgent` 构造 Searcher、Issue Reader 与 Agent；模型选择 `search_project_docs` 或 `get_issue` 后才真正检索/查询。无 Key 时返回 nil Agent，认证与查询不受影响，执行请求返回 `503 MODEL_NOT_CONFIGURED`。客户端配置校验与组件测试保留，共用配置加载的基本校验仍执行。确定性检索测试使用真实客户端 + HTTP Fake + PostgreSQL/pgvector 隔离 schema；真实 Ollama CLI 验收仍需另行显式开启，不能等同于已暂停的 Agent 进程验收。
 
 本地检索已导入的当前文档：
 
@@ -269,7 +276,7 @@ env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/docs-search \
   -query '项目如何导入文档？' -limit 5
 ```
 
-- 复用现有数据库与固定 Embedding 配置，租户固定为 `local`；`-limit` 默认 5、允许 1～20。
+- 复用现有数据库与固定 Embedding 配置，租户来自 Token 对应的当前可信身份；`-limit` 默认 5、允许 1～20。
 - `-query` 可能出现在 shell 历史和进程参数中，只建议使用非敏感问题。拒绝未知、重复、位置参数及非法输入，帮助和输入错误不联网。
 - 搜索不执行迁移或导入，缺表明确失败。先通过既有迁移/导入流程准备数据库；当前开发库未导入文档时，正常结果为空。
 - stdout 仅输出一个 JSON：`{"hits":[...]}`。每条包含 `document_id`、`version_id`、`sequence`、`heading_path`、`start_byte`、`end_byte`、`start_line`、`end_line`、`content`、`distance`；来源和正文不截断，不返回向量或问题，无候选为 `{"hits":[]}`。
@@ -317,9 +324,9 @@ env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/docs-import \
   -id handbook -file /absolute/path/to/handbook.md
 ```
 
-固定租户为 `local`，只接受一个 `.md`、`.markdown` 或 `.txt` 普通文件（扩展名不区分大小写），最多 1 MiB；ID 为 1～128 字节 ASCII 字母、数字、点、下划线或短横线。更新内容仍使用同一 ID，不以文件路径标识文档；不接受租户参数、目录扫描、标准输入或远程 URL。当前 Unix 入口允许指向普通文件的符号链接，拒绝目录、FIFO、Socket 等特殊文件。
+租户来自 Token 对应的当前可信身份，只接受一个 `.md`、`.markdown` 或 `.txt` 普通文件（扩展名不区分大小写），最多 1 MiB；ID 为 1～128 字节 ASCII 字母、数字、点、下划线或短横线。更新内容仍使用同一 ID，不以文件路径标识文档；不接受租户参数、目录扫描、标准输入或远程 URL。当前 Unix 入口允许指向普通文件的符号链接，拒绝目录、FIFO、Socket 等特殊文件。
 
-入口先校验文件，再加载配置、连接数据库和执行迁移；总超时从配置加载后覆盖数据库准备及导入。SIGINT/SIGTERM 取消在途调用；常规文件读取与 Markdown 同步解析只能在前后检查取消。
+入口先校验文件，再加载配置、连接数据库并认证授权；不执行迁移，数据库结构须预先准备。总超时从配置加载后覆盖数据库准备及导入。SIGINT/SIGTERM 取消在途调用；常规文件读取与 Markdown 同步解析只能在前后检查取消。
 
 成功仅输出一行 `status=created|updated|reactivated|unchanged version_id=<64位摘要> chunks=<数量>`。失败不输出成功摘要，stderr 只含受控诊断，进程退出码为 1；帮助 `-h`/`--help` 返回 0，不联网。提交结果未知时先核对数据库状态，不自动重试；发布成功但 stdout 不可写时也返回 1，并明确提示摘要输出失败，不能据此判断数据未落库。输出已部分写入的字节无法撤回。
 
@@ -689,6 +696,8 @@ Content-Type: application/json
 | 未配置模型（`LLM_API_KEY` 为空） | 503 | `MODEL_NOT_CONFIGURED` |
 | ID 随机源失败 | 500 | `INTERNAL_ERROR` |
 | 上游限流 | 429 | `LLM_RATE_LIMITED` |
+| Issue 存在但未获外发批准 | 403 | `MODEL_ACCESS_NOT_APPROVED` |
+| Issue 查询或存量数据故障 | 500 | `INTERNAL_ERROR` |
 | 整请求超时或单次模型超时（含上游 408） | 504 | `REQUEST_TIMEOUT` |
 | 其他模型、结构化输出或工具错误 | 502 | `AGENT_FAILED` |
 
@@ -920,7 +929,8 @@ Run(question)
 | 工具 | 参数 | 输出 |
 | --- | --- | --- |
 | `get_current_time` | `{"timezone":"Asia/Shanghai"}`（可省略，默认 UTC；显式空值与非 IANA 的 `Local` 都判非法） | `{"timezone","current_time"}`，RFC3339 |
-| `search_project_docs` | `{"query":"Eino"}`（必填，修剪后 1～200 字符） | 当前版本的向量 Top-3，完整正文与来源；租户固定为 `local`，不接受模型指定租户/Limit |
+| `search_project_docs` | `{"query":"Eino"}`（必填，修剪后 1～200 字符） | 当前版本的向量 Top-3，完整正文与来源；团队来自可信身份，不接受模型指定租户/Limit |
+| `get_issue` | `{"issue_id":"ISSUE-001"}`（必填，1～64 字节 ASCII） | `{"schema_version":1,"data_source":"seed","found":true/false,"issue":...}`；Issue 含六个业务字段与 `content_hash`，不含租户/时间戳 |
 
 可信执行边界：
 
@@ -930,6 +940,7 @@ Run(question)
 - 搜索通过本机 Ollama 和 PostgreSQL 只读查询，返回 `{"documents":[...],"truncated":false}`。每项包含 `document_id`、`version_id`、`sequence`、`heading_path`、`start_byte`、`end_byte`、`start_line`、`end_line`、`content`、`distance`，不返回向量。
 - 搜索完整 JSON 上限 32 KiB，超限从末尾删除整条 Chunk 并设置 `truncated=true`；首条仍超限则失败，不截断正文或来源。该标志仅表示字节预算裁剪，不代表数据库是否还有候选。无候选返回空数组，不把错误转换为空结果。
 - 搜索参数要求有效 UTF-8，不允许 NUL；仅接受 `query`。失败立即终止 Agent，不回退静态语料。工具 JSON 沿用现有 Run 存储方式，历史结果不迁移；Usage 仍只汇总对话模型 token。
+- `get_issue` 参数只接受 `issue_id`；不存在返回 `found:false`，不要求为不存在的编号配置白名单。已有内容必须精确匹配团队、编号和内容哈希，未批准返回 403 `MODEL_ACCESS_NOT_APPROVED`；数据库或存量数据故障返回 500，不伪装成未找到。未批准正文不进入工具结果、后续模型请求或 Run 快照。
 - 工具结果作为**不可信数据**进入后续 Prompt，最终回答之后没有任何工具执行路径。
 
 **结构化输出**由 `internal/structuredoutput` 严格解码：64 KiB 上限、只接受单个 JSON object、拒绝未知字段与重复 key、仅做有限的代码围栏规范化（语言标记与内容之间允许没有换行，围栏外不得有其它文字）。
@@ -951,7 +962,7 @@ Run(question)
 - Agent 内部不额外限制问题长度；HTTP 入口已将问题限制为最多 4000 runes、请求体最多 16 KiB。
 - 调试提示：时间工具超时是 **2 秒墙钟时间**，搜索有独立预算；在调试器里停在断点上也会消耗预算，用 Run 模式验证超时行为。
 
-`agent.New` 显式接收执行器，同时编译 `run` 和 `documents` 两条独立链。server 注入带 Searcher 的执行器，`agent-smoke` 使用 `tool.NewExecutor(nil)`，仅提供时间工具且不连接数据库；请求搜索会返回未知工具错误，没有内置语料回退。server 的 `/agent` 或创建 Run 入口中，auto 是否搜索由模型决策，documents 则调用 `RunDocuments` 固定搜索一次，不进入工具决策循环，也不在失败后回退 auto。
+`agent.New` 显式接收执行器，同时编译 `run` 和 `documents` 两条独立链。server 注入带 Searcher 与 Issue Reader 的执行器；`agent-smoke` 传 nil 检索器与 nil Reader，仅提供时间工具，但登录身份验证与工具前权限复查仍需数据库；请求搜索或 Issue 会返回未知工具错误，没有内置语料回退。server 的 `/agent` 或创建 Run 入口中，auto 是否搜索由模型决策，documents 则调用 `RunDocuments` 固定搜索一次，不进入工具决策循环，也不在失败后回退 auto。
 
 手动验证（`agent-smoke` 会调用配置的真实对话模型）：
 
@@ -962,6 +973,19 @@ $GO run ./cmd/agent-smoke
 # 换成不需要工具的问题时，会看到 tool_calls: (none)
 $GO run ./cmd/agent-smoke -question "用一句话说明为什么结构化输出便于程序校验"
 ```
+
+### Issue 测试与 Debug
+
+`internal/httpapi/issue_debug_test.go` 的 `TestIssueAgentDebugFlow` 在同一测试进程中串联真实登录/JWT、Agent、工具身份复查、Issue 查询与批准、Run 保存及幂等重放，适合直接单步调试。需要本机专用测试库，使用随机 schema 并自动清理；对话模型为 Fake，不读取实际 `.env`、不调用真实模型、不改开发库。断点停留仍计入真实 Context 超时，调试长时间暂停后返回超时是预期行为。
+
+```bash
+env -u GOROOT GOTOOLCHAIN=local \
+  DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go test -mod=readonly ./internal/httpapi \
+  -run '^TestIssueAgentDebugFlow$' -count=1 -v
+```
+
+`cmd/server/issue_integration_test.go` 的 `TestIntegrationIssueLifecycle` 另覆盖真实种子 CLI、两团队四角色、批准失效及重新批准、服务重启、只读/幂等重放、失败 Run、输出断管与日志脱敏。未设置 `DATABASE_TEST_URL` 时这两个用例明确 Skip，不计为数据库验收通过；完整记录见[第四周第三阶段方案](z_docs/plan/week4-stage3-get-issue.md)。
 
 ### 真实工具路径记录
 

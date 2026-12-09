@@ -30,6 +30,8 @@ func agentBuildConfig(url string) config.Config {
 			Dimensions: 1024, Timeout: time.Second,
 		},
 		DocumentSearchTimeout: time.Minute,
+		// Issue Reader 使用数据库单次预算；测试夹具给出正超时，不连接数据库。
+		Database: store.Config{Timeout: time.Second},
 	}
 }
 
