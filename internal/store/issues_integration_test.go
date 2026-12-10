@@ -280,7 +280,7 @@ func TestIntegrationIssueMigrationUpgradeRollback(t *testing.T) {
 		if err := st.pool.QueryRow(t.Context(), `select count(*) from issues`).Scan(&count); err != nil || count != 0 {
 			t.Fatal("migration inserted seed data")
 		}
-		if countMigrations(t, st) != 6 || before != snapshot() {
+		if countMigrations(t, st) != 7 || before != snapshot() {
 			t.Fatal("upgrade changed prior rows")
 		}
 	}

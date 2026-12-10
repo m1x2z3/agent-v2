@@ -106,7 +106,7 @@ func TestIssueHTTPAndRunBoundaries(t *testing.T) {
 					}
 					return 200, replies[len(requests)-1]
 				}
-				runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, reader))
+				runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, reader, nil))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -226,7 +226,7 @@ func TestIssueRequestEndFinalizesRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			model, client := newFakeModel(t, `{"summary":"合成摘要"}`, `{"action":"call_tool","tool_name":"get_issue","arguments":{"issue_id":"ISSUE-001"}}`)
-			runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, testRechecker{}, reader))
+			runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, testRechecker{}, reader, nil))
 			if err != nil {
 				t.Fatal(err)
 			}

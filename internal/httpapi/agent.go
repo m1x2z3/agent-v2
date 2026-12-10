@@ -11,6 +11,7 @@ import (
 	"agent-v2/internal/agent"
 	"agent-v2/internal/auth"
 	"agent-v2/internal/document"
+	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/issue"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/store"
@@ -258,6 +259,28 @@ func classifyAgentFailure(ctx context.Context, err error) agentFailure {
 			Code:   codeRequestCanceled,
 			Stage:  failure.Stage,
 			Op:     failure.Op,
+		}
+	}
+
+	// 仓库不存在、停用或跨团队与角色不足使用同一 403，避免泄露仓库是否存在。
+	if errors.Is(err, gitrepo.ErrRepositoryUnavailable) {
+		return agentFailure{
+			Status: http.StatusForbidden, Code: codePermissionDenied,
+			Message: "permission denied", Stage: failure.Stage, Op: failure.Op,
+		}
+	}
+	// 任一提交未获团队/仓库批准是稳定 403；不能返回部分提交或伪装成未找到。
+	if errors.Is(err, gitrepo.ErrModelAccessNotApproved) {
+		return agentFailure{
+			Status: http.StatusForbidden, Code: codeModelAccessNotApproved,
+			Message: "model access is not approved", Stage: failure.Stage, Op: failure.Op,
+		}
+	}
+	// Git 局部预算耗尽、查库/目录/解析故障都是内部错误；整请求超时已在上方优先处理。
+	if errors.Is(err, gitrepo.ErrGitReadTimeout) || errors.Is(err, tool.ErrCommitLookupFailed) {
+		return agentFailure{
+			Status: http.StatusInternalServerError, Code: codeInternalError,
+			Message: "could not complete the request", Stage: failure.Stage, Op: failure.Op,
 		}
 	}
 

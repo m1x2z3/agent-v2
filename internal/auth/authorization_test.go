@@ -33,6 +33,14 @@ func TestAuthorizeRoleMatrix(t *testing.T) {
 		{store.RoleDeveloper, OperationSeedIssues, false},
 		{store.RoleMaintainer, OperationSeedIssues, false},
 		{store.RoleAdmin, OperationSeedIssues, true},
+		{store.RoleViewer, OperationListRecentCommits, false},
+		{store.RoleDeveloper, OperationListRecentCommits, true},
+		{store.RoleMaintainer, OperationListRecentCommits, true},
+		{store.RoleAdmin, OperationListRecentCommits, true},
+		{store.RoleViewer, OperationPreviewRecentCommits, false},
+		{store.RoleDeveloper, OperationPreviewRecentCommits, false},
+		{store.RoleMaintainer, OperationPreviewRecentCommits, false},
+		{store.RoleAdmin, OperationPreviewRecentCommits, true},
 	}
 	for _, tc := range cases {
 		ctx, err := WithIdentity(context.Background(), CurrentIdentity{

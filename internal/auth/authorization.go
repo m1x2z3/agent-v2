@@ -13,17 +13,19 @@ var ErrPermissionDenied = errors.New("auth: operation not permitted")
 type Operation string
 
 const (
-	OperationReadConversation   Operation = "read_conversation"
-	OperationReadMessages       Operation = "read_messages"
-	OperationReadRun            Operation = "read_run"
-	OperationCreateConversation Operation = "create_conversation"
-	OperationAppendMessage      Operation = "append_message"
-	OperationCreateRun          Operation = "create_run"
-	OperationRunAgent           Operation = "run_agent"
-	OperationSearchDocuments    Operation = "search_documents"
-	OperationImportDocuments    Operation = "import_documents"
-	OperationGetIssue           Operation = "get_issue"
-	OperationSeedIssues         Operation = "seed_issues"
+	OperationReadConversation     Operation = "read_conversation"
+	OperationReadMessages         Operation = "read_messages"
+	OperationReadRun              Operation = "read_run"
+	OperationCreateConversation   Operation = "create_conversation"
+	OperationAppendMessage        Operation = "append_message"
+	OperationCreateRun            Operation = "create_run"
+	OperationRunAgent             Operation = "run_agent"
+	OperationSearchDocuments      Operation = "search_documents"
+	OperationImportDocuments      Operation = "import_documents"
+	OperationGetIssue             Operation = "get_issue"
+	OperationSeedIssues           Operation = "seed_issues"
+	OperationListRecentCommits    Operation = "list_recent_commits"
+	OperationPreviewRecentCommits Operation = "preview_recent_commits"
 )
 
 // Authorize 检查可信 Context 中的身份快照是否具有该操作所需的角色。
@@ -76,6 +78,19 @@ func roleAllows(role store.MembershipRole, operation Operation) bool {
 		}
 	case OperationSeedIssues:
 		// 种子导入只允许当前团队 Admin，不是全平台初始化权限。
+		switch role {
+		case store.RoleAdmin:
+			return true
+		}
+	case OperationListRecentCommits:
+		// 提交摘要只读查询；Viewer 不能执行任何新工具。
+		switch role {
+		case store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	case OperationPreviewRecentCommits:
+		// 本机预览会读取当前团队的未批准提交候选，只允许该团队 Admin。
+		// 仓库登记/启停是可信 Owner 的数据库运维入口，不使用业务 Token 角色。
 		switch role {
 		case store.RoleAdmin:
 			return true

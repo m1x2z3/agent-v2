@@ -1,7 +1,6 @@
 // Command server 启动 agent-v2 的 HTTP 服务。
 //
-// 启动顺序：配置及 JWT 校验 -> PostgreSQL 连接与迁移 -> 认证 HTTP 入口 -> HTTP 监听。
-// 隔离尚未完成，当前不构造 Agent/检索器，只开放健康检查、登录和当前身份。
+// 启动顺序：配置及 JWT 校验 -> PostgreSQL 连接与迁移 -> 认证入口/Agent 装配 -> HTTP 监听。
 // 数据库是必需依赖：连接或迁移失败时服务在监听端口前退出。
 package main
 
@@ -20,6 +19,7 @@ import (
 	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
 	"agent-v2/internal/document"
+	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/httpapi"
 	"agent-v2/internal/issue"
 	"agent-v2/internal/llm"
@@ -66,8 +66,20 @@ func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, identit
 	if err != nil {
 		return nil, fmt.Errorf("build issue reader: %w", err)
 	}
+	// Git 工具不按启动时仓库数量决定是否公布；空表仍暴露静态定义，调用时查库。
+	// Git 可执行文件是装配依赖，缺失时启动失败，避免公布一个无法执行的工具。
+	gitClient, err := gitrepo.NewClient("")
+	if err != nil {
+		return nil, fmt.Errorf("build git client: %w", err)
+	}
+	commitsReader, err := gitrepo.NewReader(
+		st, gitClient, cfg.GitModelAccessAllowlist, cfg.GitReadTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("build commit reader: %w", err)
+	}
 	// 工具执行前会用同一身份服务重新查询当前账号、成员和角色。
-	runner, err := agent.New(ctx, client, tool.NewExecutor(searcher, identity, issueReader))
+	runner, err := agent.New(ctx, client, tool.NewExecutor(
+		searcher, identity, issueReader, commitsReader))
 	if err != nil {
 		return nil, fmt.Errorf("build agent: %w", err)
 	}

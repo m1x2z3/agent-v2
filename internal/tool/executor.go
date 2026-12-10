@@ -15,6 +15,7 @@ import (
 
 	"agent-v2/internal/auth"
 	"agent-v2/internal/document"
+	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/issue"
 )
 
@@ -46,6 +47,7 @@ const (
 	NameGetCurrentTime    = "get_current_time"
 	NameSearchProjectDocs = "search_project_docs"
 	NameGetIssue          = "get_issue"
+	NameListRecentCommits = "list_recent_commits"
 )
 
 // Definition 是可信工具目录的一项，用于构造决策提示词。
@@ -74,13 +76,14 @@ type Executor struct {
 	searcher *document.Searcher
 	identity IdentityRechecker
 	issues   *issue.Reader
+	commits  *gitrepo.Reader
 }
 
 // NewExecutor 注入检索器、身份复查与 Issue Reader。
 // searcher 为 nil 时不提供文档检索；issues 为 nil 时不公布 get_issue，
 // 直接调用返回未知工具；identity 为 nil 时所有工具拒绝执行。
-func NewExecutor(searcher *document.Searcher, identity IdentityRechecker, issues *issue.Reader) *Executor {
-	return &Executor{now: time.Now, searcher: searcher, identity: identity, issues: issues}
+func NewExecutor(searcher *document.Searcher, identity IdentityRechecker, issues *issue.Reader, commits *gitrepo.Reader) *Executor {
+	return &Executor{now: time.Now, searcher: searcher, identity: identity, issues: issues, commits: commits}
 }
 
 // authorize 在每次工具执行前复查当前身份，并用新身份判断本次操作权限。
@@ -128,6 +131,13 @@ func (e *Executor) Definitions() []Definition {
 			ArgumentsSchema: `{"issue_id":"ISSUE-001"}`,
 		})
 	}
+	if e.commits != nil {
+		definitions = append(definitions, Definition{
+			Name:            NameListRecentCommits,
+			Description:     "查询当前团队已登记的本地 Git 仓库 main 第一父链提交摘要。repository_id 必填；目标不明确时应请用户补充，不要猜测或默认选择。limit 可选，默认 5，最多 20。",
+			ArgumentsSchema: `{"repository_id":"app-api","limit":5}`,
+		})
+	}
 	return definitions
 }
 
@@ -158,6 +168,11 @@ func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMe
 			return Result{}, fmt.Errorf("%w: %s", ErrUnknownTool, NameGetIssue)
 		}
 		operation = auth.OperationGetIssue
+	case NameListRecentCommits:
+		if e.commits == nil {
+			return Result{}, fmt.Errorf("%w: %s", ErrUnknownTool, NameListRecentCommits)
+		}
+		operation = auth.OperationListRecentCommits
 	default:
 		return Result{}, fmt.Errorf("%w: %q", ErrUnknownTool, truncateName(name))
 	}
@@ -192,6 +207,8 @@ func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMe
 		encoded, execErr = e.searchProjectDocs(recheckedCtx, arguments, identity.Membership.TenantID)
 	case NameGetIssue:
 		encoded, execErr = e.getIssue(recheckedCtx, arguments, identity.Membership.TenantID)
+	case NameListRecentCommits:
+		encoded, execErr = e.listRecentCommits(recheckedCtx, arguments, identity.Membership.TenantID)
 	}
 	if execErr != nil {
 		return Result{}, execErr

@@ -98,7 +98,7 @@ func run() error {
 
 	// smoke 只演示时间工具；检索依赖为 nil，不提供内置文档搜索。
 	// 工具执行前会使用同一身份复查依赖重新查询当前角色。
-	chain, err := agent.New(ctx, client, tool.NewExecutor(nil, identityService, nil))
+	chain, err := agent.New(ctx, client, tool.NewExecutor(nil, identityService, nil, nil))
 	if err != nil {
 		return err
 	}

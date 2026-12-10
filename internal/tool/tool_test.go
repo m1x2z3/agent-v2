@@ -14,7 +14,7 @@ import (
 
 func newFixedExecutor(t *testing.T) *Executor {
 	t.Helper()
-	executor := NewExecutor(nil, testRechecker{}, nil)
+	executor := NewExecutor(nil, testRechecker{}, nil, nil)
 	executor.now = func() time.Time {
 		return time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	}
@@ -30,7 +30,7 @@ func requireToolError(t *testing.T, err error, want error) {
 
 func TestDefinitionsAreCopies(t *testing.T) {
 	for _, configured := range []bool{false, true} {
-		executor := NewExecutor(nil, testRechecker{}, nil)
+		executor := NewExecutor(nil, testRechecker{}, nil, nil)
 		want := 1
 		if configured {
 			executor = searchTestExecutor(t, nil, newSearchFake(t, nil), time.Minute)
@@ -58,7 +58,7 @@ func TestDefinitionsAreCopies(t *testing.T) {
 
 func TestInvokeUnknownTool(t *testing.T) {
 	for _, name := range []string{"rm_rf", strings.Repeat("n", 200), NameSearchProjectDocs} {
-		result, err := NewExecutor(nil, testRechecker{}, nil).Invoke(authedContext(), name, json.RawMessage(`{}`))
+		result, err := NewExecutor(nil, testRechecker{}, nil, nil).Invoke(authedContext(), name, json.RawMessage(`{}`))
 		requireToolError(t, err, ErrUnknownTool)
 		if result.Output != nil || result.ToolName != "" || len([]rune(err.Error())) > 200 {
 			t.Fatal("unknown tool returned output or an unbounded error")
@@ -173,20 +173,20 @@ func (deniedRechecker) Recheck(context.Context) (auth.CurrentIdentity, error) {
 }
 
 func TestInvokeRequiresCurrentPermission(t *testing.T) {
-	executor := NewExecutor(nil, viewerRechecker{}, nil)
+	executor := NewExecutor(nil, viewerRechecker{}, nil, nil)
 	_, err := executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
 	if !errors.Is(err, auth.ErrPermissionDenied) {
 		t.Fatalf("viewer time tool error = %v, want permission denied", err)
 	}
 
-	executor = NewExecutor(nil, deniedRechecker{}, nil)
+	executor = NewExecutor(nil, deniedRechecker{}, nil, nil)
 	_, err = executor.Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
 	if !errors.Is(err, auth.ErrTenantAccessDenied) {
 		t.Fatalf("denied recheck error = %v, want tenant access denied", err)
 	}
 
 	// 缺少复查依赖时默认拒绝，不提供匿名兜底。
-	_, err = NewExecutor(nil, nil, nil).Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
+	_, err = NewExecutor(nil, nil, nil, nil).Invoke(authedContext(), NameGetCurrentTime, json.RawMessage(`{}`))
 	if !errors.Is(err, auth.ErrUnauthenticated) {
 		t.Fatalf("missing rechecker error = %v, want unauthenticated", err)
 	}

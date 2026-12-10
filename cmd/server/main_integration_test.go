@@ -446,6 +446,10 @@ func buildRestartServer(t *testing.T) string {
 
 func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, upstream, key, model string, overrides ...string) *restartProcess {
 	t.Helper()
+	gitBinary, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal("真实服务验收需要 Git")
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal("reserve loopback port failed")
@@ -458,6 +462,7 @@ func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, 
 	p.cmd.Dir = t.TempDir()
 	p.cmd.WaitDelay = 2 * time.Second
 	p.cmd.Env = []string{
+		"PATH=" + filepath.Dir(gitBinary) + ":/usr/bin:/bin",
 		"HTTP_ADDR=" + addr, "HTTP_READ_HEADER_TIMEOUT=2s", "HTTP_SHUTDOWN_TIMEOUT=3s",
 		"AGENT_REQUEST_TIMEOUT=10s", "DATABASE_URL=" + dsn, "DATABASE_TIMEOUT=5s", "DATABASE_MAX_CONNS=3",
 		"LLM_BASE_URL=" + upstream + "/v1", "LLM_API_KEY=" + key, "LLM_MODEL=" + model, "LLM_TIMEOUT=2s",

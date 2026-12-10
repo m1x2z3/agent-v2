@@ -101,7 +101,7 @@ func searchTestExecutor(t *testing.T, st *store.Store, f *searchFake, timeout ti
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewExecutor(s, testRechecker{}, nil)
+	return NewExecutor(s, testRechecker{}, nil, nil)
 }
 
 func TestSearchRejectsInvalidArgumentsBeforeIO(t *testing.T) {

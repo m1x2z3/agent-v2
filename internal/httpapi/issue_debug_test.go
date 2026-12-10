@@ -73,7 +73,7 @@ func TestIssueAgentDebugFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	model, client := newFakeModel(t, `{"summary":"查询合成工单"}`, `{"action":"call_tool","tool_name":"get_issue","arguments":{"issue_id":"ISSUE-001"}}`, `{"action":"answer"}`, `{"answer":"已读取合成工单。"}`)
-	runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, reader))
+	runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, reader, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
