@@ -80,7 +80,7 @@ func TestGitCommitsAgentDebugFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	model, client := newFakeModel(t, `{"summary":"读取合成提交"}`, `{"action":"call_tool","tool_name":"list_recent_commits","arguments":{"repository_id":"debug-repo"}}`, `{"action":"answer"}`, `{"answer":"已读取合成提交。"}`)
-	runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, nil, reader))
+	runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, nil, reader, nil))
 	if err != nil {
 		t.Fatal(err)
 	}

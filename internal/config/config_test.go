@@ -69,6 +69,7 @@ func clearConfigEnv(t *testing.T) {
 		envEmbeddingBaseURL, envEmbeddingModel, envEmbeddingDigest,
 		envEmbeddingDimensions, envEmbeddingTimeout, envDocumentImportTimeout, envDocumentSearchTimeout,
 		envDocumentModelAccessAllowlist, envIssueModelAccessAllowlist,
+		envErrorLogSearchTimeout, envErrorLogModelAccess,
 	} {
 		unsetEnv(t, key)
 	}
@@ -93,6 +94,7 @@ func defaultConfig() Config {
 		DocumentImportTimeout: 5 * time.Minute,
 		DocumentSearchTimeout: 90 * time.Second,
 		GitReadTimeout:        5 * time.Second,
+		ErrorLogSearchTimeout: 5 * time.Second,
 		Database: store.Config{
 			DSN:      defaultDatabaseURL,
 			Timeout:  10 * time.Second,

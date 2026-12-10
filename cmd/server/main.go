@@ -19,6 +19,7 @@ import (
 	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
 	"agent-v2/internal/document"
+	"agent-v2/internal/errorlog"
 	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/httpapi"
 	"agent-v2/internal/issue"
@@ -77,9 +78,15 @@ func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, identit
 	if err != nil {
 		return nil, fmt.Errorf("build commit reader: %w", err)
 	}
+	// 日志 Reader 只持有查库依赖、总预算和只读白名单；不按启动时日志数量公布工具。
+	errorLogReader, err := errorlog.NewReader(
+		st, cfg.ErrorLogModelAccessAllowlist, cfg.ErrorLogSearchTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("build error log reader: %w", err)
+	}
 	// 工具执行前会用同一身份服务重新查询当前账号、成员和角色。
 	runner, err := agent.New(ctx, client, tool.NewExecutor(
-		searcher, identity, issueReader, commitsReader))
+		searcher, identity, issueReader, commitsReader, errorLogReader))
 	if err != nil {
 		return nil, fmt.Errorf("build agent: %w", err)
 	}

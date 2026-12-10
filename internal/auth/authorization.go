@@ -26,6 +26,8 @@ const (
 	OperationSeedIssues           Operation = "seed_issues"
 	OperationListRecentCommits    Operation = "list_recent_commits"
 	OperationPreviewRecentCommits Operation = "preview_recent_commits"
+	OperationSearchErrorLogs      Operation = "search_error_logs"
+	OperationSeedErrorLogs        Operation = "seed_error_logs"
 )
 
 // Authorize 检查可信 Context 中的身份快照是否具有该操作所需的角色。
@@ -91,6 +93,18 @@ func roleAllows(role store.MembershipRole, operation Operation) bool {
 	case OperationPreviewRecentCommits:
 		// 本机预览会读取当前团队的未批准提交候选，只允许该团队 Admin。
 		// 仓库登记/启停是可信 Owner 的数据库运维入口，不使用业务 Token 角色。
+		switch role {
+		case store.RoleAdmin:
+			return true
+		}
+	case OperationSearchErrorLogs:
+		// 日志是团队级资源；Developer/Viewer 不能通过工具读取。
+		switch role {
+		case store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	case OperationSeedErrorLogs:
+		// 固定日志种子只允许当前团队 Admin，不是全平台初始化权限。
 		switch role {
 		case store.RoleAdmin:
 			return true

@@ -11,6 +11,7 @@ import (
 	"agent-v2/internal/agent"
 	"agent-v2/internal/auth"
 	"agent-v2/internal/document"
+	"agent-v2/internal/errorlog"
 	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/issue"
 	"agent-v2/internal/llm"
@@ -278,6 +279,20 @@ func classifyAgentFailure(ctx context.Context, err error) agentFailure {
 	}
 	// Git 局部预算耗尽、查库/目录/解析故障都是内部错误；整请求超时已在上方优先处理。
 	if errors.Is(err, gitrepo.ErrGitReadTimeout) || errors.Is(err, tool.ErrCommitLookupFailed) {
+		return agentFailure{
+			Status: http.StatusInternalServerError, Code: codeInternalError,
+			Message: "could not complete the request", Stage: failure.Stage, Op: failure.Op,
+		}
+	}
+
+	// 日志外发未批准是稳定 403；局部预算/查询/行校验故障是内部错误。
+	if errors.Is(err, errorlog.ErrModelAccessNotApproved) {
+		return agentFailure{
+			Status: http.StatusForbidden, Code: codeModelAccessNotApproved,
+			Message: "model access is not approved", Stage: failure.Stage, Op: failure.Op,
+		}
+	}
+	if errors.Is(err, errorlog.ErrSearchTimeout) || errors.Is(err, tool.ErrErrorLogSearchFailed) {
 		return agentFailure{
 			Status: http.StatusInternalServerError, Code: codeInternalError,
 			Message: "could not complete the request", Stage: failure.Stage, Op: failure.Op,

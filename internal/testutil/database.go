@@ -68,7 +68,7 @@ func Database(t *testing.T) (*store.Store, *pgx.Conn) {
 	t.Setenv("DATABASE_URL", u.String())
 	t.Setenv("DATABASE_TIMEOUT", "5s")
 	t.Setenv("GIT_READ_TIMEOUT", "5s")
-	for _, key := range []string{"GIT_REPOSITORIES", "GIT_REPOSITORY_PATH", "GIT_REPOSITORY_TENANT_ID", "GIT_MODEL_ACCESS_ALLOWLIST", "DOCUMENT_MODEL_ACCESS_ALLOWLIST", "ISSUE_MODEL_ACCESS_ALLOWLIST"} {
+	for _, key := range []string{"GIT_REPOSITORIES", "GIT_REPOSITORY_PATH", "GIT_REPOSITORY_TENANT_ID", "GIT_MODEL_ACCESS_ALLOWLIST", "DOCUMENT_MODEL_ACCESS_ALLOWLIST", "ISSUE_MODEL_ACCESS_ALLOWLIST", "ERROR_LOG_MODEL_ACCESS_ALLOWLIST", "ERROR_LOG_SEARCH_TIMEOUT"} {
 		t.Setenv(key, "")
 	}
 	st, err := store.Open(t.Context(), store.Config{DSN: u.String(), Timeout: 5 * time.Second, MaxConns: 4})

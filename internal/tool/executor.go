@@ -15,6 +15,7 @@ import (
 
 	"agent-v2/internal/auth"
 	"agent-v2/internal/document"
+	"agent-v2/internal/errorlog"
 	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/issue"
 )
@@ -48,6 +49,7 @@ const (
 	NameSearchProjectDocs = "search_project_docs"
 	NameGetIssue          = "get_issue"
 	NameListRecentCommits = "list_recent_commits"
+	NameSearchErrorLogs   = "search_error_logs"
 )
 
 // Definition 是可信工具目录的一项，用于构造决策提示词。
@@ -72,18 +74,19 @@ type IdentityRechecker interface {
 
 // Executor 持有可信工具依赖，构造后不可变；Store 生命周期由调用方管理。
 type Executor struct {
-	now      func() time.Time
-	searcher *document.Searcher
-	identity IdentityRechecker
-	issues   *issue.Reader
-	commits  *gitrepo.Reader
+	now       func() time.Time
+	searcher  *document.Searcher
+	identity  IdentityRechecker
+	issues    *issue.Reader
+	commits   *gitrepo.Reader
+	errorLogs *errorlog.Reader
 }
 
-// NewExecutor 注入检索器、身份复查与 Issue Reader。
-// searcher 为 nil 时不提供文档检索；issues 为 nil 时不公布 get_issue，
-// 直接调用返回未知工具；identity 为 nil 时所有工具拒绝执行。
-func NewExecutor(searcher *document.Searcher, identity IdentityRechecker, issues *issue.Reader, commits *gitrepo.Reader) *Executor {
-	return &Executor{now: time.Now, searcher: searcher, identity: identity, issues: issues, commits: commits}
+// NewExecutor 注入身份复查及文档、Issue、Git、错误日志读取依赖。
+// 对应读取依赖为 nil 时不公布该工具，直接调用返回未知工具；
+// identity 为 nil 时所有工具拒绝执行。
+func NewExecutor(searcher *document.Searcher, identity IdentityRechecker, issues *issue.Reader, commits *gitrepo.Reader, errorLogs *errorlog.Reader) *Executor {
+	return &Executor{now: time.Now, searcher: searcher, identity: identity, issues: issues, commits: commits, errorLogs: errorLogs}
 }
 
 // authorize 在每次工具执行前复查当前身份，并用新身份判断本次操作权限。
@@ -138,6 +141,13 @@ func (e *Executor) Definitions() []Definition {
 			ArgumentsSchema: `{"repository_id":"app-api","limit":5}`,
 		})
 	}
+	if e.errorLogs != nil {
+		definitions = append(definitions, Definition{
+			Name:            NameSearchErrorLogs,
+			Description:     "查询当前团队固定种子错误日志。start_time 和 end_time 必填（RFC3339，最多 6 位小数秒，半开区间）；service/error_type 可选精确匹配，keyword 可选区分大小写字面包含；limit 可选默认 10、最多 20。结果仅为人工确认的非敏感样例。",
+			ArgumentsSchema: `{"start_time":"2026-12-01T00:00:00Z","end_time":"2026-12-02T00:00:00Z","service":"auth-api","error_type":"timeout","keyword":"timed out","limit":10}`,
+		})
+	}
 	return definitions
 }
 
@@ -146,8 +156,8 @@ func (e *Executor) Definitions() []Definition {
 // 名称必须精确匹配白名单；参数由具体工具独立严格解码，不假设调用方已经校验过。
 // 调用前后都会检查 Context，取消与超时保留 errors.Is 判断能力。
 //
-// 时间工具独立限制为 2 秒；搜索由 Searcher 限制总预算，Issue 查询与批准由 Reader
-// 限制数据库预算，所有工具都继承父级截止时间。
+// 时间工具独立限制为 2 秒；搜索由 Searcher 限制总预算，Issue/Git/日志查询与批准
+// 分别由各自 Reader 限制预算，所有工具都继承父级截止时间。
 func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMessage) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("tool: %s: %w", truncateName(name), err)
@@ -173,6 +183,11 @@ func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMe
 			return Result{}, fmt.Errorf("%w: %s", ErrUnknownTool, NameListRecentCommits)
 		}
 		operation = auth.OperationListRecentCommits
+	case NameSearchErrorLogs:
+		if e.errorLogs == nil {
+			return Result{}, fmt.Errorf("%w: %s", ErrUnknownTool, NameSearchErrorLogs)
+		}
+		operation = auth.OperationSearchErrorLogs
 	default:
 		return Result{}, fmt.Errorf("%w: %q", ErrUnknownTool, truncateName(name))
 	}
@@ -209,6 +224,8 @@ func (e *Executor) Invoke(ctx context.Context, name string, arguments json.RawMe
 		encoded, execErr = e.getIssue(recheckedCtx, arguments, identity.Membership.TenantID)
 	case NameListRecentCommits:
 		encoded, execErr = e.listRecentCommits(recheckedCtx, arguments, identity.Membership.TenantID)
+	case NameSearchErrorLogs:
+		encoded, execErr = e.searchErrorLogs(recheckedCtx, arguments, identity.Membership.TenantID)
 	}
 	if execErr != nil {
 		return Result{}, execErr

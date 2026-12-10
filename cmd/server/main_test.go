@@ -32,8 +32,9 @@ func agentBuildConfig(url string) config.Config {
 		DocumentSearchTimeout: time.Minute,
 		// Issue Reader 使用数据库单次预算；Git Reader 使用 Git 预算。
 		// 测试夹具给出正超时，不连接数据库、不读取仓库。
-		Database:       store.Config{Timeout: time.Second},
-		GitReadTimeout: time.Second,
+		Database:              store.Config{Timeout: time.Second},
+		GitReadTimeout:        time.Second,
+		ErrorLogSearchTimeout: time.Second,
 	}
 }
 

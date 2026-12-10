@@ -111,7 +111,7 @@ func TestCommitsHTTPAndRunBoundaries(t *testing.T) {
 					}
 					return 200, replies[len(requests)-1]
 				}
-				runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, nil, reader))
+				runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, nil, reader, nil))
 				if err != nil {
 					t.Fatal(err)
 				}

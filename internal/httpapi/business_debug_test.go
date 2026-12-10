@@ -93,7 +93,7 @@ func TestBusinessAuthorizationDebugFlow(t *testing.T) {
 	}
 	model, client := newFakeModel(t, `{"summary":"摘要"}`, `{"action":"call_tool","tool_name":"get_current_time","arguments":{}}`,
 		`{"action":"answer"}`, `{"answer":"答案"}`)
-	runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, nil, nil))
+	runner, err := agent.New(t.Context(), client, tool.NewExecutor(nil, identity, nil, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}

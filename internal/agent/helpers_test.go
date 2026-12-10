@@ -47,7 +47,7 @@ func (testRechecker) Recheck(context.Context) (auth.CurrentIdentity, error) {
 
 // newTestExecutor 构造带身份复查依赖的工具执行器。
 func newTestExecutor(searcher *document.Searcher) *tool.Executor {
-	return tool.NewExecutor(searcher, testRechecker{}, nil, nil)
+	return tool.NewExecutor(searcher, testRechecker{}, nil, nil, nil)
 }
 
 // newModelAccessSearcher 构造带团队外发白名单的检索器，供模型路径测试使用。

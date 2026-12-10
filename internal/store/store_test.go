@@ -238,8 +238,12 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(embedded) error = %v, want nil", err)
 	}
-	if len(migrations) != 7 {
-		t.Fatalf("embedded migrations = %d, want 7", len(migrations))
+	if len(migrations) != 8 {
+		t.Fatalf("embedded migrations = %d, want 8", len(migrations))
+	}
+	if migrations[7].version != 8 || migrations[7].name != "0008_error_logs.sql" ||
+		!strings.Contains(migrations[7].sql, "create table error_logs") {
+		t.Fatal("eighth migration must create error logs")
 	}
 	if migrations[6].version != 7 || migrations[6].name != "0007_git_repositories.sql" ||
 		!strings.Contains(migrations[6].sql, "create table git_repositories") {

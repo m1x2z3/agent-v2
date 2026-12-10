@@ -36,7 +36,7 @@ func issueExecutor(t *testing.T, db *toolIssueStore, approved bool, identity Ide
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewExecutor(nil, identity, reader, nil)
+	return NewExecutor(nil, identity, reader, nil, nil)
 }
 
 func TestIssueToolArgumentsAndAuthorization(t *testing.T) {
@@ -74,7 +74,7 @@ func TestIssueToolArgumentsAndAuthorization(t *testing.T) {
 			}
 		})
 	}
-	without := NewExecutor(nil, testRechecker{}, nil, nil)
+	without := NewExecutor(nil, testRechecker{}, nil, nil, nil)
 	for _, definition := range without.Definitions() {
 		if definition.Name == NameGetIssue {
 			t.Fatal("missing dependency published")

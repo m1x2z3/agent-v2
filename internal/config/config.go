@@ -106,6 +106,11 @@ type Config struct {
 	// GitModelAccessAllowlist 是提交外发白名单；nil 表示没有任何批准。
 	// 仅加载静态安全策略，不查库、不扫描文件系统。
 	GitModelAccessAllowlist *GitModelAccessAllowlist
+	// ErrorLogSearchTimeout 是日志 Reader 查询、校验、哈希与批准的总预算。
+	ErrorLogSearchTimeout time.Duration
+	// ErrorLogModelAccessAllowlist 是日志外发白名单；nil 表示没有任何批准。
+	// 配置加载不查库、不读取日志内容。
+	ErrorLogModelAccessAllowlist *ErrorLogModelAccessAllowlist
 	// Database 是 PostgreSQL 连接配置。
 	// 依赖方向为 config -> store；store 不反向导入本包。
 	Database store.Config
@@ -168,6 +173,14 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	errorLogSearchTimeout, err := errorLogSearchTimeoutValue(dotenvValues)
+	if err != nil {
+		return Config{}, err
+	}
+	errorLogModelAccessAllowlist, err := errorLogModelAccessValue(dotenvValues)
+	if err != nil {
+		return Config{}, err
+	}
 
 	llmTimeout, err := durationValue(envLLMTimeout, dotenvValues, defaultLLMTimeout)
 	if err != nil {
@@ -205,6 +218,8 @@ func Load() (Config, error) {
 		IssueModelAccessAllowlist:    issueModelAccessAllowlist,
 		GitReadTimeout:               gitReadTimeout,
 		GitModelAccessAllowlist:      gitModelAccessAllowlist,
+		ErrorLogSearchTimeout:        errorLogSearchTimeout,
+		ErrorLogModelAccessAllowlist: errorLogModelAccessAllowlist,
 		Database: store.Config{
 			DSN:      stringValue(envDatabaseURL, dotenvValues, defaultDatabaseURL),
 			Timeout:  databaseTimeout,

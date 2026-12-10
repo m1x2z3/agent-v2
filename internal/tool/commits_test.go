@@ -34,7 +34,7 @@ func commitExecutor(t *testing.T, source commitSource, approved bool, identity I
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewExecutor(nil, identity, nil, reader)
+	return NewExecutor(nil, identity, nil, reader, nil)
 }
 
 func TestCommitToolArgumentsAndRecheck(t *testing.T) {
@@ -71,7 +71,7 @@ func TestCommitToolArgumentsAndRecheck(t *testing.T) {
 			t.Fatal("拒绝身份仍读仓库")
 		}
 	}
-	without := NewExecutor(nil, testRechecker{}, nil, nil)
+	without := NewExecutor(nil, testRechecker{}, nil, nil, nil)
 	if _, err := without.Invoke(authedContext(), NameListRecentCommits, json.RawMessage(`{}`)); !errors.Is(err, ErrUnknownTool) {
 		t.Fatal("未装配工具可调用")
 	}
