@@ -50,6 +50,15 @@ func TestAuthorizeRoleMatrix(t *testing.T) {
 		{store.RoleMaintainer, OperationSeedErrorLogs, false},
 		{store.RoleAdmin, OperationSeedErrorLogs, true},
 	}
+	for _, operation := range []Operation{OperationReadTeamMembers, OperationManageTeamMembers} {
+		for _, role := range []store.MembershipRole{store.RoleViewer, store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin} {
+			cases = append(cases, struct {
+				role store.MembershipRole
+				op   Operation
+				want bool
+			}{role: role, op: operation, want: role == store.RoleAdmin})
+		}
+	}
 	for _, tc := range cases {
 		ctx, err := WithIdentity(context.Background(), CurrentIdentity{
 			UserID: "user-1",

@@ -217,7 +217,7 @@ func TestIntegrationGitRepositoryMigrationUpgrade(t *testing.T) {
 		if err := st.pool.QueryRow(t.Context(), "select count(*) from git_repositories").Scan(&n); err != nil || n != 0 {
 			t.Fatal("迁移插入了默认仓库")
 		}
-		if countMigrations(t, st) != 8 || snapshot() != before {
+		if countMigrations(t, st) != 9 || snapshot() != before {
 			t.Fatal("升级改变已有业务数据")
 		}
 	}

@@ -4,7 +4,9 @@
 
 ## 当前状态
 
-**第四周第五阶段 `search_error_logs` 已完成 16/16 步实施与验证，阶段代码审查通过，等待 Owner 确认，尚未提交。** 日志是团队级合成样例，由当前团队 Admin 用 `error-logs-seed` 导入；Maintainer/Admin 才能查询，模型外发还需 `ERROR_LOG_MODEL_ACCESS_ALLOWLIST` 按团队、日志编号和实际内容哈希逐条批准。`cmd/server` 启动时应用 0001～0008 嵌入迁移；所有业务 CLI 都不自动迁移。空日志表或空批准仍公布静态工具，调用时查库；未批准内容整批 403，查库/行校验/局部预算故障为 500。带/不带隔离 PostgreSQL 的全量普通与 race 测试、vet、构建及格式检查通过；真实 HTTP/CLI/重启验收使用 Fake 模型，见[审查报告](z_docs/code_review/week4-stage5-search-error-logs.md)。开发库未代为迁移、导入日志或写入批准，未调用真实模型，不代表整周验收或线上日志接入完成。
+**第四周第六阶段“团队成员管理授权”8/8 步实现及总体审查整改已完成，等待 Owner 复审。** 普通团队 Admin 可通过 `GET/POST /team/members`、`POST /team/members/set-role`、`POST /team/members/remove` 管理当前团队成员；只能添加已有启用账号，不能自降级或自移除，也不能读取其他成员私有会话/Run。写接口拒绝查询参数，团队与操作者只来自认证身份。`cmd/server` 启动时应用 0001～0009 嵌入迁移；所有业务 CLI 都不自动迁移。可信 Owner 的本机 `auth-admin` 命令保留维护与恢复权限。
+
+第六阶段当前验证：总体审查发现的写接口查询串未拒绝、并发测试随机失败、关键测试缺口和文档状态矛盾已整改。原并发用例连续 50 次、新增契约/锁用例连续 10 轮通过；带/不带隔离 PostgreSQL 的全量普通与 race、vet、构建及格式检查通过。真实进程验收使用 PostgreSQL 17.12 和 Fake 模型，覆盖重启持久化、权限变化及私有资源隔离。开发库未迁移，未创建真实账号，未调用真实模型；第四周整体验收仍待 Owner 确认。
 
 本机导入、检索和 smoke CLI 从进程环境读取 `AGENT_ACCESS_TOKEN`，验签并检查当前团队及角色，仍只面向可信本机操作者。原七项业务进程验收已恢复条件执行：普通进程用例需要 `DATABASE_TEST_URL`，真实模型用例还需对应显式开关；未启用的 Skip 不计通过。
 
@@ -33,9 +35,9 @@ env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go test \
 
 需要 Go 1.25.1 和已在 `public` 安装 pgvector **0.8.7** 的 PostgreSQL。本阶段验证环境为本机 PostgreSQL 17.12；现有 Compose 的普通 PostgreSQL 镜像未包含本阶段所需扩展，不能只执行 `docker compose up` 就启动当前服务，本步骤不修改 Compose 或切换数据库。使用项目 `.env` 时从项目根目录启动；全部配置由环境变量注入时不依赖该目录。
 
-### 第四周第二至五阶段运行顺序
+### 第四周第二至六阶段运行顺序
 
-1. **数据库结构**：启动 `cmd/server` 会按版本应用 `0001`～`0008` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
+1. **数据库结构**：启动 `cmd/server` 会按版本应用 `0001`～`0009` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
 2. **历史归属认领**：仅当库中存在旧会话/Run 且 `created_by` 为 `NULL` 时执行；目标用户只从 `tenants(id='local').created_by` 推导，没有目标用户参数，也不会覆盖已有归属：
    ```bash
    env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/auth-admin claim-local-conversations
@@ -228,6 +230,7 @@ config.Load -> config.LoadJWT -> auth.NewTokenManager -> signal.NotifyContext
 | `0006_issues.sql` | 合成 Issue 只读表；`(tenant_id, issue_id)` 主键、团队外键、编号/长度/枚举约束，迁移不插数据。 |
 | `0007_git_repositories.sql` | 本地 Git 仓库登记表；团队外键、仓库 ID/名称/路径/目录身份约束、路径与目录身份全局唯一，迁移不插数据。 |
 | `0008_error_logs.sql` | 合成错误日志表；团队外键、复合主键、字段/时间约束与查询索引，迁移不插数据。 |
+| `0009_memberships_tenant_index.sql` | 团队成员分页索引 `(tenant_id, user_id COLLATE "C")`；不新增表、不改历史成员数据。 |
 | `0002_documents.sql` | 首次创建 `documents`、`document_versions`、`chunks` 三张文档表，要求预先安装 `public.vector 0.8.7`。 |
 | `0003_document_answer.sql` | 仅给 `agent_runs` 增加 `mode`、`document_answer` 和模式/状态约束；历史 Run 为 `auto`、引用快照为 SQL NULL。 |
 | `0004_identity.sql` | 创建 `users`、`tenants`、`memberships` 三张身份表；不创建账号或团队，不向旧业务表追加外键。 |
@@ -285,7 +288,7 @@ set-user-status -user-id <用户ID> -status <enabled|disabled>
 
 ID 精确匹配，不会自动修剪或把用户名当作用户 ID；用户 ID 可取自账号创建输出。创建团队只记录创建者，角色通过 `set-membership` 显式分配。禁用不删除成员，重新启用不改变成员角色；不增加最后一个 Admin 保护。创建团队成功输出 `{"status":"created"}`，设置角色/状态输出 `{"status":"updated"}`（包括相同值的无变化成功），移除输出 `{"status":"removed"}`；不回显目标 ID、名称或角色。缺失用户、团队、成员及重复团队分别报错。
 
-第 4 步仅在随机隔离测试 schema 中验证，未启动开发服务或升级开发库。以后手动启动 `cmd/server` 时会自动应用 `0004_identity.sql`、`0005_business_ownership.sql`、`0006_issues.sql`、`0007_git_repositories.sql` 与 `0008_error_logs.sql`；`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移。不会自动创建 Owner、`local` 团队或迁移旧数据归属。
+第 4 步仅在随机隔离测试 schema 中验证，未启动开发服务或升级开发库。以后手动启动 `cmd/server` 时会自动应用 `0004_identity.sql`、`0005_business_ownership.sql`、`0006_issues.sql`、`0007_git_repositories.sql`、`0008_error_logs.sql` 与 `0009_memberships_tenant_index.sql`；`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移。不会自动创建 Owner、`local` 团队或迁移旧数据归属。
 
 文档、版本和 Chunk 通过包含 `tenant_id` 的复合主外键关联；当前版本外键延迟到事务提交时检查。三表包含内容大小、摘要格式、来源区间、序号及 1024 维向量等基本约束，不增加级联删除或向量索引。
 
@@ -648,6 +651,50 @@ env -u GOROOT AGENT_DOCUMENT_SEARCH_REAL_TEST=1 \
 
 所有响应都是 `Content-Type: application/json`，并设置 `Cache-Control: no-store`。每个请求只生成一个 `X-Request-ID`、只写一条结束日志；认证查询在父级剩余预算内最多 5 秒，不重置整请求时间。有未读 body 时关闭连接，避免自动 drain 阻塞响应；无 body 时可复用连接。
 
+
+### 团队成员管理
+
+仅当前团队 **Admin** 可调用；团队与操作者只来自 Bearer Token，不接受 `tenant_id` 或操作者 ID 参数。所有响应只包含 `user_id`、`username`、`role`、`disabled`。
+
+```bash
+# 列表：limit 默认 20、1～100；after_user_id 为上一页返回的游标
+curl -s "$BASE/team/members?limit=20" -H "Authorization: Bearer $AGENT_ACCESS_TOKEN"
+
+# 添加已有启用账号
+curl -i -X POST "$BASE/team/members" \
+  -H "Authorization: Bearer $AGENT_ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"user_id":"替换为已有账号 ID","role":"developer"}'
+
+# 修改角色
+curl -i -X POST "$BASE/team/members/set-role" \
+  -H "Authorization: Bearer $AGENT_ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"user_id":"替换为成员 ID","role":"maintainer"}'
+
+# 移除成员
+curl -i -X POST "$BASE/team/members/remove" \
+  -H "Authorization: Bearer $AGENT_ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"user_id":"替换为成员 ID"}'
+```
+
+账号 ID 来源：
+
+- 新账号由可信 Owner 用 `cmd/auth-admin create-user` 创建并返回 ID；
+- 已有账号可从 `GET /auth/me` 获取自身 ID；
+- 不提供全平台账号搜索、注册或邀请接口。
+
+规则：
+
+- `role` 只能是 `viewer`、`developer`、`maintainer`、`admin`；
+- 相同角色重复设置成功且不刷新更新时间；
+- Admin 不能自降级或自移除；给自己重复设置 Admin 成功；
+- 添加接口只添加已有启用账号，已是成员返回 409，不改角色；
+- 角色变更在后续请求和工具执行前重新查到的身份中生效，不强制中断已开始的请求；
+- 移除成员只删除成员关系，不删除账号、会话、Run 或其他历史数据；其私有资源仍只对其本人可见；
+- Owner 的 `auth-admin` 维护/恢复权限不受这些 HTTP 限制；普通 HTTP 操作不会移除最后一个有效 Admin。
+
 ### 旧业务组件契约
 
 下面的成功响应和业务错误来自组件回归，当前生产入口在认证与角色检查通过后复用同一套 Handler；不能绕过认证门禁直接调用旧构造路径。
@@ -731,6 +778,11 @@ Content-Type: application/json
 | 仓库查询、目录复查或 Git 读取故障 | 500 | `INTERNAL_ERROR` |
 | 日志未获团队/内容哈希批准 | 403 | `MODEL_ACCESS_NOT_APPROVED` |
 | 日志查询、行校验或局部预算故障 | 500 | `INTERNAL_ERROR` |
+| 团队管理自降级 / 自移除 | 403 | `SELF_MEMBERSHIP_CHANGE_FORBIDDEN` |
+| 添加不存在/禁用账号 | 404 | `USER_NOT_AVAILABLE` |
+| 目标已是成员 | 409 | `MEMBERSHIP_EXISTS` |
+| 目标不是当前团队成员 | 404 | `MEMBERSHIP_NOT_FOUND` |
+| 成员写入提交结果不确定 | 500 | `MEMBERSHIP_COMMIT_UNKNOWN` |
 | 整请求超时或单次模型超时（含上游 408） | 504 | `REQUEST_TIMEOUT` |
 | 其他模型、结构化输出或工具错误 | 502 | `AGENT_FAILED` |
 

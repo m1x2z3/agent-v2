@@ -238,8 +238,12 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(embedded) error = %v, want nil", err)
 	}
-	if len(migrations) != 8 {
-		t.Fatalf("embedded migrations = %d, want 8", len(migrations))
+	if len(migrations) != 9 {
+		t.Fatalf("embedded migrations = %d, want 9", len(migrations))
+	}
+	if migrations[8].version != 9 || migrations[8].name != "0009_memberships_tenant_index.sql" ||
+		!strings.Contains(migrations[8].sql, "memberships_tenant_user_c_idx") {
+		t.Fatal("ninth migration must create the team member index")
 	}
 	if migrations[7].version != 8 || migrations[7].name != "0008_error_logs.sql" ||
 		!strings.Contains(migrations[7].sql, "create table error_logs") {

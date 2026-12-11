@@ -157,21 +157,21 @@ func validateMembershipIdentity(userID, tenantID string) error {
 }
 
 func requireMembershipParents(ctx context.Context, tx pgx.Tx, userID, tenantID string) error {
-	// 固定先用户后团队的读取顺序，KEY SHARE 允许普通状态/角色更新，
-	// 但在本次写入结束前保护父记录不被删除或改键。
+	// 与团队成员 HTTP 写入保持同一顺序：先团队行写锁，再用户行 SHARE 锁。
+	// 这样 Owner 命令与普通 Admin 的添加/改角色/移除会按同一把团队锁串行。
 	var id string
-	err := tx.QueryRow(ctx, `select id from users where id=$1 for key share`, userID).Scan(&id)
-	if ctx.Err() == nil && errors.Is(err, pgx.ErrNoRows) {
-		return ErrUserNotFound
-	}
-	if err != nil {
-		return identityWriteError(ctx, "read membership user", err)
-	}
-	err = tx.QueryRow(ctx, `select id from tenants where id=$1 for key share`, tenantID).Scan(&id)
+	err := tx.QueryRow(ctx, `select id from tenants where id=$1 for no key update`, tenantID).Scan(&id)
 	if ctx.Err() == nil && errors.Is(err, pgx.ErrNoRows) {
 		return ErrTenantNotFound
 	}
-	return identityWriteError(ctx, "read membership tenant", err)
+	if err != nil {
+		return identityWriteError(ctx, "read membership tenant", err)
+	}
+	err = tx.QueryRow(ctx, `select id from users where id=$1 for share`, userID).Scan(&id)
+	if ctx.Err() == nil && errors.Is(err, pgx.ErrNoRows) {
+		return ErrUserNotFound
+	}
+	return identityWriteError(ctx, "read membership user", err)
 }
 
 // writeInitializedIdentity 只用于身份维护，统一初始化前置条件和事务预算。

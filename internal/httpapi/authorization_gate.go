@@ -19,6 +19,7 @@ func NewAuthenticationHandler(
 	login loginService,
 	identity identityService,
 	persistence persistenceStore,
+	members teamMemberStore,
 	agentRunner *agent.Agent,
 	logger *slog.Logger,
 	config HandlerConfig,
@@ -32,6 +33,7 @@ func NewAuthenticationHandler(
 	}
 	h.login = login
 	h.identity = identity
+	h.members = members
 	return http.HandlerFunc(h.serveRestrictedHTTP), nil
 }
 
@@ -196,6 +198,19 @@ func businessRouteOperation(route routeKind, method string) (allow string, opera
 			return http.MethodGet, "", false
 		}
 		return http.MethodGet, auth.OperationReadRun, true
+	case routeTeamMembers:
+		switch method {
+		case http.MethodGet:
+			return "GET, POST", auth.OperationReadTeamMembers, true
+		case http.MethodPost:
+			return "GET, POST", auth.OperationManageTeamMembers, true
+		}
+		return "GET, POST", "", false
+	case routeTeamMemberSetRole, routeTeamMemberRemove:
+		if method != http.MethodPost {
+			return http.MethodPost, "", false
+		}
+		return http.MethodPost, auth.OperationManageTeamMembers, true
 	}
 	return "", "", false
 }

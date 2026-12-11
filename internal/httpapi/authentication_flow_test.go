@@ -88,7 +88,7 @@ func TestAuthenticationDebugFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	handler, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), nil, slog.New(slog.NewJSONHandler(&logs, nil)), handlerTestConfig(time.Minute))
+	handler, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), nil, nil, slog.New(slog.NewJSONHandler(&logs, nil)), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestAuthenticationHTTPFailures(t *testing.T) {
 					return auth.LoginResult{AccessToken: "private-token"}, tc.err
 				}),
 				identityServiceFunc(func(context.Context, string) (auth.CurrentIdentity, error) { return auth.CurrentIdentity{}, tc.err }),
-				newFakeConversationStore(), nil, slog.New(slog.NewJSONHandler(&logs, nil)), handlerTestConfig(time.Minute))
+				newFakeConversationStore(), nil, nil, slog.New(slog.NewJSONHandler(&logs, nil)), handlerTestConfig(time.Minute))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -300,7 +300,7 @@ func TestAuthenticationTransportValidation(t *testing.T) {
 		calls++
 		return auth.CurrentIdentity{}, nil
 	})
-	handler, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), handlerTestConfig(time.Minute))
+	handler, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), nil, nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,10 +348,10 @@ func TestAuthenticationTransportValidation(t *testing.T) {
 	if token, err := bearerToken(http.Header{"authorization": {"bEaReR a.b-c_d"}}); err != nil || token != "a.b-c_d" {
 		t.Fatal("合法 Authorization 被拒绝")
 	}
-	if _, err := NewAuthenticationHandler(nil, identity, newFakeConversationStore(), nil, nil, handlerTestConfig(time.Minute)); err == nil {
+	if _, err := NewAuthenticationHandler(nil, identity, newFakeConversationStore(), nil, nil, nil, handlerTestConfig(time.Minute)); err == nil {
 		t.Fatal("缺登录依赖被接受")
 	}
-	if _, err := NewAuthenticationHandler(login, nil, newFakeConversationStore(), nil, nil, handlerTestConfig(time.Minute)); err == nil {
+	if _, err := NewAuthenticationHandler(login, nil, newFakeConversationStore(), nil, nil, nil, handlerTestConfig(time.Minute)); err == nil {
 		t.Fatal("缺身份依赖被接受")
 	}
 }

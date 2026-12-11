@@ -28,6 +28,8 @@ const (
 	OperationPreviewRecentCommits Operation = "preview_recent_commits"
 	OperationSearchErrorLogs      Operation = "search_error_logs"
 	OperationSeedErrorLogs        Operation = "seed_error_logs"
+	OperationReadTeamMembers      Operation = "read_team_members"
+	OperationManageTeamMembers    Operation = "manage_team_members"
 )
 
 // Authorize 检查可信 Context 中的身份快照是否具有该操作所需的角色。
@@ -105,6 +107,12 @@ func roleAllows(role store.MembershipRole, operation Operation) bool {
 		}
 	case OperationSeedErrorLogs:
 		// 固定日志种子只允许当前团队 Admin，不是全平台初始化权限。
+		switch role {
+		case store.RoleAdmin:
+			return true
+		}
+	case OperationReadTeamMembers, OperationManageTeamMembers:
+		// 团队成员列表与成员管理都只允许当前团队 Admin；可信 Owner 命令不走这里。
 		switch role {
 		case store.RoleAdmin:
 			return true

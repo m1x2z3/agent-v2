@@ -153,7 +153,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	handler, err := httpapi.NewAuthenticationHandler(login, identity, storeDB, agentRunner, logger,
+	handler, err := httpapi.NewAuthenticationHandler(login, identity, storeDB, storeDB, agentRunner, logger,
 		httpapi.HandlerConfig{
 			AgentRequestTimeout: cfg.AgentRequestTimeout,
 			// 持久化请求复用文档检索预算作为上限，均远小于整请求预算。
@@ -167,7 +167,7 @@ func run(logger *slog.Logger) error {
 	server := &http.Server{
 		// 监听地址（HTTP_ADDR），默认 127.0.0.1:18080；配置加载时已限制为数字回环地址。
 		Addr: cfg.HTTPAddr,
-		// 当前开放 /health、/auth/login 和 /auth/me；已注册业务路径仍统一返回 503。
+		// /health 无需认证；登录、当前身份及已装配业务与团队成员路由由统一处理器分发。
 		Handler: handler,
 		// 只等待请求头读完（HTTP_READ_HEADER_TIMEOUT，默认 5s），
 		// 登录 body 另受固定 5 秒整请求预算保护；不读取 body 的路径按需关闭连接。

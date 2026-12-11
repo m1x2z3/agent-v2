@@ -159,7 +159,7 @@ func TestErrorLogsAgentDebugFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := httpapi.NewAuthenticationHandler(login, identity, st, runner, logger, httpapi.HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: 5 * time.Second, RunModel: cfg.LLM.Model})
+	handler, err := httpapi.NewAuthenticationHandler(login, identity, st, nil, runner, logger, httpapi.HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: 5 * time.Second, RunModel: cfg.LLM.Model})
 	if err != nil {
 		t.Fatal(err)
 	}

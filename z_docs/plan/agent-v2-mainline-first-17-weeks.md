@@ -202,7 +202,9 @@ agent-v2 改用以下顺序：
 
 第四阶段方案：[list_recent_commits 本地 Git 只读工具](week4-stage4-list-recent-commits.md)。同一服务支持多个团队，每个团队多个仓库，每个仓库只属于一个团队。仓库 ID、名称、归属、路径、目录身份和启用状态存入 `git_repositories` 表，由可信 Owner 本机命令登记/启停；运行参数继续走环境变量，提交外发白名单仍是独立环境安全策略。一次查询指定仓库 ID，按可信团队查库，固定读取 `main` 第一父链；本团队 Developer 及以上可查询、Admin 可预览，未知/停用/跨团队统一拒绝。登记和启停无需重启，批准策略变更仍需重启；外发按团队、仓库、提交三元组隔离，不增加仓库发现、管理 HTTP API 或跨仓库聚合。18 步实施与验证完成，首次审查的 5 项问题已修复，复审通过：带/不带隔离 PostgreSQL 的全量普通/race、真实进程、真实 Git、Fake 模型主流程及静态检查通过。详见[审查报告](../code_review/week4-stage4-list-recent-commits.md)；Owner 已确认并提交 `7f775b8`，开发库与真实模型未触碰。
 
-第五阶段方案：[search_error_logs 租户隔离只读工具](week4-stage5-search-error-logs.md)。Owner 已确认团队级日志范围、时间/服务/类别加字面关键词筛选、逐条内容哈希外发批准。由当前团队 Admin 显式导入本机 PostgreSQL 固定 500 条非敏感样例，Maintainer 及以上通过既有自动模式调用；不接入线上平台、不自动脱敏、不增加服务注册或日志 HTTP API。16/16 步实施与验证已完成，中期审查及正式测试发现的问题已修复；带/不带隔离 PostgreSQL 的全量普通/race、真实 HTTP/CLI/重启进程与 Fake 模型验收、vet、构建及格式检查通过。阶段八维度审查通过，详见[审查报告](../code_review/week4-stage5-search-error-logs.md)，等待 Owner 确认，尚未提交。开发库未迁移，真实模型未调用；线上日志来源未单独排期，整周收尾与验收不提前算作本阶段成果。
+第五阶段方案：[search_error_logs 租户隔离只读工具](week4-stage5-search-error-logs.md)。Owner 已确认团队级日志范围、时间/服务/类别加字面关键词筛选、逐条内容哈希外发批准。由当前团队 Admin 显式导入本机 PostgreSQL 固定 500 条非敏感样例，Maintainer 及以上通过既有自动模式调用；不接入线上平台、不自动脱敏、不增加服务注册或日志 HTTP API。16/16 步实施与验证已完成，中期审查及正式测试发现的问题已修复；带/不带隔离 PostgreSQL 的全量普通/race、真实 HTTP/CLI/重启进程与 Fake 模型验收、vet、构建及格式检查通过。阶段八维度审查通过，详见[审查报告](../code_review/week4-stage5-search-error-logs.md)，已提交 `3b02f04`。开发库未迁移，真实模型未调用；线上日志来源未单独排期。
+
+第六阶段方案：[团队成员管理授权](week4-stage6-team-membership-management.md)。8/8 步实现及总体审查整改已完成：成员列表、添加、角色调整、移除、事务锁顺序、Owner 命令锁协调和 HTTP 入口已交付；原并发用例连续 50 次、新增契约/锁用例连续 10 轮，以及带/不带隔离 PostgreSQL 的全量普通/race、真实进程和静态检查通过。详见[审查报告](../code_review/week4-stage6-team-membership-management.md)；当前等待 Owner 复审，第四周是否闭环不自动宣称。
 
 进入本周方案前确认：选择一种最小身份来源，明确认证、Token 签发者、受众、密钥与过期策略；若仅使用开发种子身份或预签 Token，必须标为开发认证演示，不能算真实登录完成。研发工具明确读取本地业务库、种子数据还是外部服务，优先贯通一个真实数据源，不同时建设多个供应商适配器。
 

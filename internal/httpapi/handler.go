@@ -34,6 +34,10 @@ const (
 	conversationsPath = "/conversations"
 	runsPath          = "/runs"
 
+	teamMembersPath       = "/team/members"
+	teamMemberSetRolePath = "/team/members/set-role"
+	teamMemberRemovePath  = "/team/members/remove"
+
 	// messagesSuffix 是追加消息路径的固定后缀。
 	messagesSuffix = "/messages"
 )
@@ -52,6 +56,9 @@ const (
 	routeMessages
 	routeRuns
 	routeRun
+	routeTeamMembers
+	routeTeamMemberSetRole
+	routeTeamMemberRemove
 )
 
 // 会话子资源名。只允许这两个固定值，避免把任意路径当成资源。
@@ -113,6 +120,8 @@ type Handler struct {
 	agent *agent.Agent
 	// store 是会话/消息/Run 的持久化入口，构造时保证非 nil。
 	store persistenceStore
+	// members 是团队成员管理入口；nil 时团队路由返回未就绪，其它业务不受影响。
+	members teamMemberStore
 	// login 仅供认证入口使用；原业务组件和独立门禁组件不装配它。
 	login loginService
 	// identity 完成验签和当前身份检查，不提供业务资源授权或缓存权限。
@@ -205,6 +214,12 @@ func routeForPath(path string) (routeKind, string) {
 		return routeAgent, ""
 	case conversationsPath:
 		return routeConversations, ""
+	case teamMembersPath:
+		return routeTeamMembers, ""
+	case teamMemberSetRolePath:
+		return routeTeamMemberSetRole, ""
+	case teamMemberRemovePath:
+		return routeTeamMemberRemove, ""
 	}
 	if id, resource, ok := conversationSubresourcePath(path); ok {
 		switch resource {

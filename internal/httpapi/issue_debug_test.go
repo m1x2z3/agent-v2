@@ -77,7 +77,7 @@ func TestIssueAgentDebugFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := NewAuthenticationHandler(login, identity, st, runner, discardLogger(), handlerTestConfig(time.Minute))
+	h, err := NewAuthenticationHandler(login, identity, st, nil, runner, discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
