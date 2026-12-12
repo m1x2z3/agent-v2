@@ -13,7 +13,7 @@ import (
 
 const codeAuthorizationNotReady = "AUTHORIZATION_NOT_READY"
 
-// NewAuthenticationHandler 装配生产入口：认证服务、业务 Store 与可选 Agent。
+// NewAuthenticationHandler 装配生产入口：认证服务、业务 Store、成员 Store 与可选 Agent。
 // agentRunner 为 nil 表示模型未配置，认证与查询能力仍可用。
 func NewAuthenticationHandler(
 	login loginService,
@@ -26,6 +26,9 @@ func NewAuthenticationHandler(
 ) (http.Handler, error) {
 	if login == nil || identity == nil {
 		return nil, errors.New("httpapi: authentication services must not be nil")
+	}
+	if members == nil {
+		return nil, errors.New("httpapi: team member store must not be nil")
 	}
 	h, err := newHandler(agentRunner, persistence, logger, config)
 	if err != nil {

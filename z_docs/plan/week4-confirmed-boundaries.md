@@ -12,7 +12,7 @@
 
 第六阶段方案日期：2026-12-11。
 
-状态：以下业务与验收边界已由 Owner 确认；第一阶段认证已提交 `fc477ba`。第二阶段业务授权、工具复查、私有归属、用户级幂等、CLI Token 和模型专用检索经审查修复及回归后，已按 Owner 指令提交 `3bada19`。第三阶段 Issue 工具已完成审查并提交 `d2c5ce0`。第四阶段 18 步实施与验证完成，首次审查的 5 项问题已按 Owner 指令修复，复审通过，Owner 已确认并提交 `7f775b8`；详见[审查报告](../code_review/week4-stage4-list-recent-commits.md)。第五阶段 16/16 步实施与验证完成，阶段代码审查通过，已提交 `3b02f04`；详见[审查报告](../code_review/week4-stage5-search-error-logs.md)。第六阶段 8/8 步实现及总体审查整改已完成，定向重复测试、隔离 PostgreSQL、真实进程和全量普通/race 回归通过，等待 Owner 复审，详见[审查报告](../code_review/week4-stage6-team-membership-management.md)；第四周是否闭环尚未宣布。本文件不是阶段实施方案，不单独授权编码；分步实施仍按 Owner 明确指令推进。
+状态：以下业务与验收边界已由 Owner 确认；第一阶段认证已提交 `fc477ba`。第二阶段业务授权、工具复查、私有归属、用户级幂等、CLI Token 和模型专用检索经审查修复及回归后，已按 Owner 指令提交 `3bada19`。第三阶段 Issue 工具已完成审查并提交 `d2c5ce0`。第四阶段 18 步实施与验证完成，首次审查的 5 项问题已按 Owner 指令修复，复审通过，Owner 已确认并提交 `7f775b8`；详见[审查报告](../code_review/week4-stage4-list-recent-commits.md)。第五阶段 16/16 步实施与验证完成，阶段代码审查通过，已提交 `3b02f04`；详见[审查报告](../code_review/week4-stage5-search-error-logs.md)。第六阶段 8/8 步已实现并提交 `c5b98a2`，定向重复测试、隔离 PostgreSQL、真实进程和全量普通/race 回归通过；2026-12-12 复审发现的必需装配检查缺失已修复并回归通过，Owner 已授权修复后提交，详见[审查报告](../code_review/week4-stage6-team-membership-management.md)第 10 节；第四周是否闭环尚未宣布。本文件不是阶段实施方案，不单独授权编码；分步实施仍按 Owner 明确指令推进。
 
 ## 1. 身份来源
 
@@ -157,7 +157,7 @@
 
 以下仍须在对应后续阶段明确：
 
-- 第六阶段整改后的复审与第四周整周闭环仍须 Owner 明确确认，不自动扩展范围。
+- 第六阶段复审问题已修复并验证，第四周整周闭环仍须 Owner 明确确认，不自动扩展范围。
 - 若需要真实线上日志来源，另行确认数据源、权限、内容边界与具体排期；当前不承诺已排入某周。
 
 第六阶段方案见[团队成员管理授权方案](week4-stage6-team-membership-management.md)。后续一次只拟一个阶段的完整方案；方案完成后等待 Owner 确认，不自动实现、提交或推送。

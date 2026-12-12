@@ -68,13 +68,6 @@ func (h *Handler) serveAuthenticatedBusiness(scope *requestScope, r *http.Reques
 		}
 		h.handleQueryRun(scope, r, id)
 	case routeTeamMembers:
-		if h.members == nil {
-			closeUnreadBody(scope.recorder, r)
-			scope.state.code = codeAuthorizationNotReady
-			writeError(scope.recorder, http.StatusServiceUnavailable, scope.requestID, "",
-				codeAuthorizationNotReady, "team member management is not ready")
-			return
-		}
 		if r.Method == http.MethodGet {
 			scope.state.msg = "team members query"
 			if !h.prepareAuthenticatedQuery(scope, r) {
@@ -89,13 +82,6 @@ func (h *Handler) serveAuthenticatedBusiness(scope *requestScope, r *http.Reques
 		}
 		h.handleAddTeamMember(scope, r)
 	case routeTeamMemberSetRole, routeTeamMemberRemove:
-		if h.members == nil {
-			closeUnreadBody(scope.recorder, r)
-			scope.state.code = codeAuthorizationNotReady
-			writeError(scope.recorder, http.StatusServiceUnavailable, scope.requestID, "",
-				codeAuthorizationNotReady, "team member management is not ready")
-			return
-		}
 		scope.state.msg = "team member change"
 		if !h.prepareAuthenticatedJSON(scope, r) {
 			return

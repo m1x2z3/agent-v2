@@ -120,7 +120,7 @@ type Handler struct {
 	agent *agent.Agent
 	// store 是会话/消息/Run 的持久化入口，构造时保证非 nil。
 	store persistenceStore
-	// members 是团队成员管理入口；nil 时团队路由返回未就绪，其它业务不受影响。
+	// members 是团队成员管理入口；生产构造器保证其非 nil。
 	members teamMemberStore
 	// login 仅供认证入口使用；原业务组件和独立门禁组件不装配它。
 	login loginService

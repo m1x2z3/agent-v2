@@ -294,7 +294,7 @@ func TestHTTPTeamMemberErrors(t *testing.T) {
 	}
 }
 
-func TestHTTPTeamMembersAuthorizationAndReadiness(t *testing.T) {
+func TestHTTPTeamMembersAuthorization(t *testing.T) {
 	fake := &fakeTeamMemberStore{}
 	h := newTeamMembersTestHandler(t, fake)
 	for _, methodPath := range [][2]string{{http.MethodGet, "/team/members"}, {http.MethodPost, "/team/members"}, {http.MethodPost, "/team/members/set-role"}, {http.MethodPost, "/team/members/remove"}} {
@@ -313,10 +313,27 @@ func TestHTTPTeamMembersAuthorizationAndReadiness(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
 		t.Fatalf("unauthenticated: %d", rec.Code)
 	}
+}
 
-	hNoMembers := newTeamMembersTestHandler(t, nil)
-	rec = teamRequest(t, hNoMembers, http.MethodGet, "/team/members", "admin", "", "")
-	if rec.Code != http.StatusServiceUnavailable || decodeTeamError(t, rec) != codeAuthorizationNotReady {
-		t.Fatalf("nil members: %d %s", rec.Code, rec.Body.String())
+func TestAuthenticationHandlerRequiresTeamMemberStore(t *testing.T) {
+	login := loginServiceFunc(func(context.Context, auth.LoginInput) (auth.LoginResult, error) {
+		t.Fatal("构造处理器不应调用登录服务")
+		return auth.LoginResult{}, nil
+	})
+	identity := identityServiceFunc(func(context.Context, string) (auth.CurrentIdentity, error) {
+		t.Fatal("构造处理器不应调用身份服务")
+		return auth.CurrentIdentity{}, nil
+	})
+	// 其余依赖和配置保持有效，确保失败只由缺少成员 Store 引起。
+	h, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), nil, nil, nil,
+		handlerTestConfig(time.Second))
+	if h != nil || err == nil || err.Error() != "httpapi: team member store must not be nil" {
+		t.Fatalf("缺少成员 Store：handler=%T err=%v", h, err)
+	}
+	// Agent 仍是可选依赖；补齐成员 Store 后，无模型也能正常装配。
+	h, err = NewAuthenticationHandler(login, identity, newFakeConversationStore(), &fakeTeamMemberStore{}, nil, nil,
+		handlerTestConfig(time.Second))
+	if h == nil || err != nil {
+		t.Fatalf("依赖齐全但未配置模型：handler=%T err=%v", h, err)
 	}
 }

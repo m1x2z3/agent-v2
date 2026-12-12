@@ -114,7 +114,7 @@ func TestAuthenticationJSONLimitsAndMediaType(t *testing.T) {
 		return auth.LoginResult{}, nil
 	}),
 		identityServiceFunc(func(context.Context, string) (auth.CurrentIdentity, error) { return auth.CurrentIdentity{}, nil }),
-		newFakeConversationStore(), nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		newFakeConversationStore(), &fakeTeamMemberStore{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)),
 		HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: authRequestTimeout, RunModel: "deepseek-chat"})
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +151,7 @@ func TestAuthenticationSlowBodyAndQueryBudget(t *testing.T) {
 			<-ctx.Done()
 			return auth.CurrentIdentity{UserID: "private-late-result"}, nil
 		}),
-		newFakeConversationStore(), nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		newFakeConversationStore(), &fakeTeamMemberStore{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)),
 		HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: authRequestTimeout, RunModel: "deepseek-chat"})
 	if err != nil {
 		t.Fatal(err)
