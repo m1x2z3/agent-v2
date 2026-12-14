@@ -182,6 +182,9 @@ func TestMCPResearchDebugFlow(t *testing.T) {
 	if err != nil || published.ChunkCount != 1 {
 		t.Fatal("合成文档导入失败")
 	}
+	// 空结果检索和导入各调用一次；单跑子用例时，只累计实际执行的检索。
+	wantEmbedding := documentAgentCounts{tags: 2, embeds: 2}
+	embed.assertCounts(t, wantEmbedding)
 	chunks, err := document.Split(source, document.FormatMarkdown)
 	if err != nil || len(chunks) != 1 {
 		t.Fatal("合成文档切分失败")
@@ -230,6 +233,8 @@ func TestMCPResearchDebugFlow(t *testing.T) {
 			if got.docs != want.docs || got.issues != want.issues || got.logs != 0 || got.git != 0 {
 				t.Fatalf("实际 MCP 调用次数错误: %+v", got)
 			}
+			wantEmbedding = wantEmbedding.plus(0, 1, 1)
+			embed.assertCounts(t, wantEmbedding)
 			replay := withoutRestartRequestID(run)
 			replay["created"] = false
 			saved = append(saved, snapshot{key, payload, replay})
@@ -269,7 +274,7 @@ func TestMCPResearchDebugFlow(t *testing.T) {
 	if counts().requests != previous.requests+2 {
 		t.Fatal("停服后调用旁路或重试")
 	}
-	embed.assertCounts(t, documentAgentCounts{tags: 4, embeds: 4})
+	embed.assertCounts(t, wantEmbedding)
 
 	// 单独的受控目录只公布文档。缺字段的证据必须在回答模型和成功快照之前被拒绝。
 	t.Run("invalid_evidence", func(t *testing.T) {

@@ -3,7 +3,7 @@
 - 审查日期：2026-12-14
 - 审查范围：`709608a..工作区` 的第三阶段改动
 - 审查方式：实际 diff、全量普通/race（带/不带隔离 PostgreSQL）、真实 API + MCP 双进程、真实文档/Issue 流程、vet、build、gofmt、`git diff --check`
-- 结论：**首次独立审查未通过，2 个 P1、5 个 P2 已整改，待复审。** 本记录中的自测结果不代表复审或第五周整体验收通过。第四阶段故障恢复和第五阶段整周验收均未实施。
+- 结论：**第五周第三阶段复审通过。** 首次审查的 2 个 P1、5 个 P2 已整改。`2c2b029` 提交时遗留的 2 个 P2 已修复并通过再次复审，见第 6 节。第四阶段故障恢复和第五阶段整周验收均未实施。
 
 ## 1. 交付范围
 
@@ -108,7 +108,7 @@ gofmt -l cmd internal / git diff --check            → 干净
 - Git 和日志由 Server 公布并完成适配/错误映射，但 Agent 本阶段仍走本地路径；四工具的 Agent 路由不是全量迁移。
 - 受控 Client 直调 Git/日志与 Agent 本地调用是两条路径。仅在本机临时仓库和合成日志上验证，不代表生产数据批准。
 - 未验证真实 Ollama、真实对话模型、其他 PostgreSQL 版本、多实例、网络分区或第四阶段的会话复用/重连。
-- 未提交、未迁移开发库、未创建真实账号。
+- 未迁移开发库、未创建真实账号。
 
 ## 5. 独立审查与整改（2026-12-14）
 
@@ -124,6 +124,13 @@ gofmt -l cmd internal / git diff --check            → 干净
 
 整改期间两次定向测试失败均已定位为新增测试夹具问题：误把团队当作日志内容哈希字段，以及未初始化响应记录器的正文缓冲区。前者改为验证真实跨团队批准拒绝，后者初始化记录器后再断言零交付；修正后定向重跑通过。
 
-`TestMCPResearchDebugFlow` 使用独立 API/MCP 二进制、回环代理、真实 Git 临时仓库、本机 PostgreSQL 17.12 和 pgvector 0.8.7 随机 schema。`auto`、`documents` 和 `invalid_evidence` 三个子用例单独执行 `-race -v` 均通过。对话模型与 Embedding 为 HTTP Fake，真实 Ollama、真实对话模型及人工质量评审未执行；未配置数据库时跳过的外部用例不计通过。
+`TestMCPResearchDebugFlow` 使用独立 API/MCP 二进制、回环代理、真实 Git 临时仓库、本机 PostgreSQL 17.12 和 pgvector 0.8.7 随机 schema。首次整改后整组通过，但原记录中「三个子用例单独执行均通过」不准确，复审结果见第 6 节。对话模型与 Embedding 为 HTTP Fake，真实 Ollama、真实对话模型及人工质量评审未执行；未配置数据库时跳过的外部用例不计通过。
 
-按[阶段计划第 11 节](../plan/week5-stage3-research-tools.md)重新执行：无数据库和隔离 PostgreSQL/pgvector 两种环境下的 `go test`、`go test -race` 四组全量回归均通过（`-mod=readonly -count=1`）。`go vet`、`go build`、`go mod verify` 通过，`gofmt -l cmd internal`、`git diff --check` 无输出。整改未提交，等待复审。
+首次整改后按[阶段计划第 11 节](../plan/week5-stage3-research-tools.md)重新执行：无数据库和隔离 PostgreSQL/pgvector 两种环境下的 `go test`、`go test -race` 四组全量回归均通过（`-mod=readonly -count=1`）。`go vet`、`go build`、`go mod verify` 通过，`gofmt -l cmd internal`、`git diff --check` 无输出。
+
+## 6. 复审发现与修复（2026-12-14）
+
+- **P2：身份复查自身超时误报 502。** 委派和工具执行前复查都曾丢失身份错误分类。现在父 Context 结束时保留父错误；仅查询自身超时时用 `identityOperationError` 保留内部故障分类及超时原因，拒绝迟到的成功结果。`TestMCPDelegationIdentityDeadline` 验证身份查询超时为 500、MCP 预算先耗尽仍为 502；`TestMCPExecutorIdentityDeadline` 验证执行前复查超时返回 `IDENTITY_CHECK_FAILED`，不查询工单。两项定向 `-race` 均通过。
+- **P2：双进程测试单跑失败。** 原父测试固定要求 4 次 Embedding 调用，单跑 `auto` 或 `documents` 时实际各为 3 次，单跑 `invalid_evidence` 时为 2 次且未进入目标用例。现分别断言公共步骤的 2 次、每个实际运行的检索模式新增的 1 次，以及重放和停服后无额外调用。使用本机隔离 PostgreSQL，三个子用例分别单跑及整组运行 `-race -count=1 -v` 均通过。
+
+再次复审使用原故障探针重现两处 5 秒超时：父请求仍有效，均分类为 500 `INTERNAL_ERROR`，工单查询次数均为零。无数据库和本机隔离 PostgreSQL 两种环境的全量普通测试、`-race` 均通过；`go vet`、`go build`、`go mod verify`、格式和差异检查通过。未调用真实 Embedding 或对话模型。

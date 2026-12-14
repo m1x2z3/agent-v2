@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -177,6 +178,33 @@ func TestMCPRequestCancellationAndDeadlineReachTool(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestMCPExecutorIdentityDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 入口认证正常，只让执行前复查超时；模拟依赖忽略取消并返回有效身份。
+		recheck := testIdentity(t, identityStoreFunc(func(ctx context.Context, user, tenant string) (store.UserIdentity, error) {
+			<-ctx.Done()
+			return fakeIdentityStore{}.GetUserIdentity(ctx, user, tenant)
+		}))
+		reader, err := issue.NewReader(issueStoreFunc(func(context.Context, string, string) (store.Issue, error) {
+			t.Error("身份复查超时后仍执行工单查询")
+			return store.Issue{}, store.ErrIssueNotFound
+		}), fakeAccess(true), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := NewHandler(testIdentity(t, fakeIdentityStore{}), tool.NewExecutor(nil, recheck, reader, nil, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		token := mustSign(t, testMCPManager(t))
+		h.ServeHTTP(rec, mcpToolRequest(t, t.Context(), "2026-07-28", token, "ISSUE-001"))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), codeIdentityCheckFailed) {
+			t.Fatalf("执行前复查超时未映射为 MCP 身份故障，HTTP 状态=%d", rec.Code)
+		}
+	})
 }
 
 func TestMCPBudgetIncludesAuthentication(t *testing.T) {

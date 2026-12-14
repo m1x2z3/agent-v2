@@ -115,13 +115,18 @@ func (s *IdentityService) readCurrentIdentity(ctx context.Context, userID, tenan
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, identityQueryTimeout)
 	defer cancel()
-	if err := queryCtx.Err(); err != nil {
-		return CurrentIdentity{}, err
+	var current store.UserIdentity
+	err := queryCtx.Err()
+	if err == nil {
+		current, err = s.store.GetUserIdentity(queryCtx, userID, tenantID)
 	}
-	current, err := s.store.GetUserIdentity(queryCtx, userID, tenantID)
-	if queryCtx.Err() != nil {
-		// 即便依赖在取消或超时后返回成功，也不能交付过期的身份查询结果。
-		return CurrentIdentity{}, queryCtx.Err()
+	if queryErr := queryCtx.Err(); queryErr != nil {
+		// 父请求取消、调用预算耗尽或凭证到期由上层分类，不能误报为查库故障。
+		if parentErr := ctx.Err(); parentErr != nil {
+			return CurrentIdentity{}, parentErr
+		}
+		// 仅身份查询自身超时属于内部故障。即使依赖迟到后返回成功，也不交付身份。
+		return CurrentIdentity{}, &identityOperationError{op: "read identity", cause: queryErr}
 	}
 	if errors.Is(err, store.ErrUserNotFound) {
 		return CurrentIdentity{}, ErrUnauthenticated

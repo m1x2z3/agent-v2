@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -176,6 +177,60 @@ func TestMCPAgentDebugFlow(t *testing.T) {
 					t.Fatal("日志泄露敏感内容")
 				}
 			}
+		})
+	}
+}
+
+func TestMCPDelegationIdentityDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		budget time.Duration
+		status int
+		code   string
+	}{
+		{"identity", time.Minute, http.StatusInternalServerError, codeInternalError},
+		{"mcp_budget", time.Second, http.StatusBadGateway, codeAgentFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				manager, err := auth.NewMCPTokenManager(auth.MCPJWTConfig{
+					Secret: base64.StdEncoding.EncodeToString([]byte(strings.Repeat("m", 32))), Issuer: "mcp", Audience: "mcp",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				reads := 0
+				identity, err := auth.NewIdentityService(businessIdentityStoreFunc(func(ctx context.Context, _, _ string) (store.UserIdentity, error) {
+					reads++
+					<-ctx.Done()
+					return store.UserIdentity{}, ctx.Err()
+				}), manager)
+				if err != nil {
+					t.Fatal(err)
+				}
+				delegation, err := auth.NewMCPDelegation(identity, manager)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, err := auth.WithIdentity(t.Context(), auth.CurrentIdentity{
+					UserID: "user", Membership: store.Membership{TenantID: "team", Role: store.RoleDeveloper},
+					ExpiresAt: time.Now().Add(time.Hour),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// 两种超时均发生在签发前，无需启动 MCP 服务。
+				client, err := mcpclient.NewClient("http://127.0.0.1:18081/mcp", tc.budget)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = client.InvokeGetIssue(ctx, delegation, []byte(`{"issue_id":"ISSUE-001"}`))
+				got := classifyAgentFailure(ctx, err)
+				if reads != 1 || ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) ||
+					errors.Is(err, auth.ErrIdentityOperation) != (tc.code == codeInternalError) || got.Status != tc.status || got.Code != tc.code {
+					t.Fatalf("委派超时分类错误：读取=%d 状态=%d 错误码=%s", reads, got.Status, got.Code)
+				}
+			})
 		})
 	}
 }
