@@ -130,6 +130,11 @@ func ValidateSearchErrorLogsParams(params SearchErrorLogsParams) error {
 	if params.TenantID == "" || !validText(params.TenantID) {
 		return invalidInput("tenant_id")
 	}
+	return ValidateErrorLogFilters(params)
+}
+
+// ValidateErrorLogFilters 在委派前即可校验模型提供的筛选项。查库仍须校验可信团队。
+func ValidateErrorLogFilters(params SearchErrorLogsParams) error {
 	if err := validateErrorLogTime(params.StartTime); err != nil {
 		return err
 	}

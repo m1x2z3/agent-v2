@@ -20,6 +20,15 @@ const (
 // ErrCommitLookupFailed 表示查库/目录/Git 读取失败；HTTP 层映射为内部错误。
 var ErrCommitLookupFailed = errors.New("tool: commit lookup failed")
 
+// ListRecentCommitsDefinition 返回本地 Prompt 目录和 MCP 适配共用的 Git 工具定义。
+func ListRecentCommitsDefinition() Definition {
+	return Definition{
+		Name:            NameListRecentCommits,
+		Description:     "查询当前团队已登记的本地 Git 仓库 main 第一父链提交摘要。repository_id 必填；目标不明确时应请用户补充，不要猜测或默认选择。limit 可选，默认 5，最多 20。",
+		ArgumentsSchema: `{"repository_id":"app-api","limit":5}`,
+	}
+}
+
 // commitArguments 严格区分“省略 limit”和显式 null；仓库 ID 不接受空值。
 type commitArguments struct {
 	RepositoryID string          `json:"repository_id"`
@@ -41,24 +50,33 @@ type commitToolOutput struct {
 	Commits       []commitOutput `json:"commits"`
 }
 
-func (e *Executor) listRecentCommits(ctx context.Context, raw json.RawMessage, tenantID string) (json.RawMessage, error) {
+// ParseListRecentCommitsArguments 复用 Git 工具的严格参数规则；只校验，不访问 Reader。
+func ParseListRecentCommitsArguments(raw json.RawMessage) (string, int, error) {
 	var args commitArguments
 	if len(raw) > maxArgumentBytes || !utf8.Valid(raw) || decodeArguments(raw, &args) != nil {
-		return nil, fmt.Errorf("%w: commit parameters are invalid", ErrInvalidArguments)
+		return "", 0, fmt.Errorf("%w: commit parameters are invalid", ErrInvalidArguments)
 	}
 	if !validGitRepositoryToolID(args.RepositoryID) {
-		return nil, fmt.Errorf("%w: commit parameters are invalid", ErrInvalidArguments)
+		return "", 0, fmt.Errorf("%w: commit parameters are invalid", ErrInvalidArguments)
 	}
 	limit := defaultCommitLimit
 	if len(args.Limit) != 0 {
 		// 显式 null、浮点、字符串和越界值均拒绝，不进行隐式默认。
 		if string(args.Limit) == "null" || json.Unmarshal(args.Limit, &limit) != nil ||
 			limit < 1 || limit > maxCommitLimit {
-			return nil, fmt.Errorf("%w: commit parameters are invalid", ErrInvalidArguments)
+			return "", 0, fmt.Errorf("%w: commit parameters are invalid", ErrInvalidArguments)
 		}
 	}
+	return args.RepositoryID, limit, nil
+}
 
-	result, err := e.commits.ListRecentCommits(ctx, tenantID, args.RepositoryID, limit)
+func (e *Executor) listRecentCommits(ctx context.Context, raw json.RawMessage, tenantID string) (json.RawMessage, error) {
+	repositoryID, limit, err := ParseListRecentCommitsArguments(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := e.commits.ListRecentCommits(ctx, tenantID, repositoryID, limit)
 	if err != nil {
 		// 不可用/未批准保留原分类；其他失败统一为内部查询失败。
 		return nil, &commitToolError{cause: err}

@@ -133,13 +133,16 @@ func TestRealDocumentAnswerQuality(t *testing.T) {
 	gateway := httptest.NewServer(relay)
 	t.Cleanup(gateway.Close)
 	binary := buildRestartServer(t)
-	process := startRestartServer(t, &children, binary, isolatedDSN, gateway.URL, cfg.LLM.APIKey, cfg.LLM.Model,
+	// MCP 仅接收检索配置，不传递对话模型密钥；真实模型开关沿用原入口。
+	mcp := startMCPTestProcess(t, buildMCPRestartServer(t), isolatedDSN, "",
 		qualityModelAccess(t, data),
-		"LLM_TIMEOUT="+cfg.LLM.Timeout.String(), "AGENT_REQUEST_TIMEOUT="+cfg.AgentRequestTimeout.String(),
 		"EMBEDDING_BASE_URL="+cfg.Embedding.BaseURL, "EMBEDDING_MODEL="+cfg.Embedding.Model,
 		"EMBEDDING_MODEL_DIGEST="+cfg.Embedding.Digest, "EMBEDDING_DIMENSIONS=1024",
 		"EMBEDDING_TIMEOUT="+cfg.Embedding.Timeout.String(), "DOCUMENT_SEARCH_TIMEOUT="+cfg.DocumentSearchTimeout.String(),
 		"DATABASE_TIMEOUT="+cfg.Database.Timeout.String())
+	process := startRestartServer(t, &children, binary, isolatedDSN, gateway.URL, cfg.LLM.APIKey, cfg.LLM.Model,
+		"MCP_ADDR="+mcp.addr, "MCP_CALL_TIMEOUT=5m", "DATABASE_TIMEOUT="+cfg.Database.Timeout.String(),
+		"LLM_TIMEOUT="+cfg.LLM.Timeout.String(), "AGENT_REQUEST_TIMEOUT="+cfg.AgentRequestTimeout.String())
 	importer, err := document.NewImporter(fixtures, cfg.Embedding, cfg.DocumentImportTimeout)
 	if err != nil {
 		t.Fatal("construct real quality importer failed")

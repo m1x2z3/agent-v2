@@ -97,3 +97,24 @@ func truncateField(name string) string {
 	}
 	return string(runes[:maxArgumentFieldRunes]) + "..."
 }
+
+// ValidateToolArguments 复用各工具的真实参数解析规则，只校验，不访问 Store、Reader 或网络。
+// 需要绑定返回结果的调用方直接使用对应 Parse 函数，避免重复解码。
+func ValidateToolArguments(name string, raw json.RawMessage) error {
+	switch name {
+	case NameSearchProjectDocs:
+		_, err := ParseSearchProjectDocsArguments(raw)
+		return err
+	case NameGetIssue:
+		_, err := ParseIssueArguments(raw)
+		return err
+	case NameListRecentCommits:
+		_, _, err := ParseListRecentCommitsArguments(raw)
+		return err
+	case NameSearchErrorLogs:
+		_, err := ParseSearchErrorLogsArguments(raw)
+		return err
+	default:
+		return ErrUnknownTool
+	}
+}

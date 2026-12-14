@@ -57,7 +57,7 @@ func parseDocumentAnalysis(raw string) (structuredoutput.DocumentAnalysis, error
 }
 
 // decodeDocumentEvidence 只读取 Executor 实际返回的 JSON 快照，不能传入裁剪前 Store 的候选。
-// 这里不是模型输出解码器：来源是本进程工具；损坏或缺失结果仍必须失败，不能伪装成无候选。
+// 生产链由 MCP Client 先校验远端证据；损坏或缺失结果仍必须失败，不能伪装成无候选。
 func decodeDocumentEvidence(raw json.RawMessage) (tool.SearchOutput, error) {
 	var evidence tool.SearchOutput
 	if err := json.Unmarshal(raw, &evidence); err != nil || evidence.Documents == nil {

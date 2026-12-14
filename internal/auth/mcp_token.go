@@ -141,7 +141,11 @@ func (m *MCPTokenManager) Verify(encoded string) (TokenIdentity, error) {
 	if err != nil || !token.Valid {
 		return TokenIdentity{}, ErrInvalidToken
 	}
-	return TokenIdentity{UserID: claims.Subject, TenantID: claims.TenantID}, nil
+	// Claims 已通过签名、时间和范围校验；只复制已验证的 exp，供入口收紧期限。
+	return TokenIdentity{
+		UserID: claims.Subject, TenantID: claims.TenantID,
+		ExpiresAt: time.Unix(*claims.ExpiresAt, 0).UTC(),
+	}, nil
 }
 
 func (m *MCPTokenManager) ready() bool {

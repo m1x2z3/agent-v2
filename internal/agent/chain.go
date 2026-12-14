@@ -165,14 +165,14 @@ func New(ctx context.Context, client *llm.Client, executor *tool.Executor) (*Age
 	return newAgent(ctx, client, executor, executor)
 }
 
-// NewWithMCP 只把自动链的 get_issue 路由到 MCP；文档链继续使用本地 Executor。
-// 本地 Executor 必须不暴露 get_issue，避免生产环境保留旁路。
+// NewWithMCP 把自动链和固定文档链都接到同一 MCP 分发器。
+// 本地 Executor 必须不暴露文档或 Issue，避免生产环境保留旁路。
 func NewWithMCP(ctx context.Context, client *llm.Client, local *tool.Executor, mcp *mcpclient.Client, delegation *auth.MCPDelegation) (*Agent, error) {
-	dispatcher, err := newMCPIssueDispatcher(local, mcp, delegation)
+	dispatcher, err := newMCPToolDispatcher(local, mcp, delegation)
 	if err != nil {
 		return nil, err
 	}
-	return newAgent(ctx, client, dispatcher, local)
+	return newAgent(ctx, client, dispatcher, dispatcher)
 }
 
 func newAgent(ctx context.Context, client *llm.Client, automatic, documents toolInvoker) (*Agent, error) {

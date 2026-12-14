@@ -30,7 +30,8 @@ func TestMCPTokenLifecycleAndBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := m.Verify(token)
-	if err != nil || got != (TokenIdentity{UserID: "user-a", TenantID: "team-a"}) {
+	if err != nil || got.UserID != "user-a" || got.TenantID != "team-a" ||
+		!got.ExpiresAt.Equal(now.Add(5*time.Minute)) {
 		t.Fatalf("verify = %+v, %v", got, err)
 	}
 	// 5 分钟边界允许；超过上限、短于 1 秒拒绝。

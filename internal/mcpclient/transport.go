@@ -48,6 +48,7 @@ type Transport struct {
 	endpointPort   string
 	endpointPath   string
 	accessToken    string
+	expectedTool   string
 	base           *http.Transport
 	operation      context.Context
 
@@ -243,6 +244,15 @@ func (t *Transport) beforeSend(rpc *jsonrpc.Request) error {
 		if t.callSent {
 			return ErrCallAlreadySent
 		}
+		// Transport 与 SDK 使用同一工具选择，防止目录/调用被替换。
+		if t.expectedTool != "" {
+			var params struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(rpc.Params, &params) != nil || params.Name != t.expectedTool {
+				return ErrToolCatalog
+			}
+		}
 		t.callSent = true
 	}
 	return nil
@@ -321,7 +331,7 @@ func (t *Transport) checkResponse(req *jsonrpc.Request, status int, data []byte)
 		if json.Unmarshal(resp.Result, &page) != nil {
 			return ErrInvalidRemoteResult
 		}
-		return validateCatalog(&page)
+		return validateCatalogFor(&page, t.expectedTool)
 	}
 	return nil
 }

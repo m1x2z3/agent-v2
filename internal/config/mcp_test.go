@@ -24,13 +24,18 @@ func TestLoadMCPClient(t *testing.T) {
 	}
 	t.Setenv(envMCPJWTSecret, validMCPSecret())
 	cfg, err := LoadMCPClient()
-	if err != nil || cfg.CallTimeout != 30*time.Second || cfg.Addr != defaultMCPAddr {
+	if err != nil || cfg.CallTimeout != 120*time.Second || cfg.Addr != defaultMCPAddr {
 		t.Fatal("默认目标或超时不正确")
 	}
 	writeDotenv(t, dir, "MCP_CALL_TIMEOUT=2s\nMCP_ADDR=[::1]:18082\n")
 	cfg, err = LoadMCPClient()
 	if err != nil || cfg.CallTimeout != 2*time.Second || cfg.Addr != "[::1]:18082" {
 		t.Fatal("未读取 .env 的客户端配置")
+	}
+	t.Setenv(envMCPCallTimeout, "30s")
+	cfg, err = LoadMCPClient()
+	if err != nil || cfg.CallTimeout != 30*time.Second {
+		t.Fatal("旧的显式预算被默认值覆盖")
 	}
 	t.Setenv(envMCPCallTimeout, "5m")
 	cfg, err = LoadMCPClient()

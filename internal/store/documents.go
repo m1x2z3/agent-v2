@@ -164,6 +164,11 @@ func validateDocumentIdentity(tenantID, documentID, versionID string) error {
 	if strings.TrimSpace(tenantID) == "" || !validText(tenantID) {
 		return invalidInput("tenant_id")
 	}
+	return ValidateDocumentVersionIDs(documentID, versionID)
+}
+
+// ValidateDocumentVersionIDs 供写入和远端证据校验共用，不判断版本归属或外发许可。
+func ValidateDocumentVersionIDs(documentID, versionID string) error {
 	if len(documentID) == 0 || len(documentID) > 128 {
 		return invalidInput("document_id")
 	}

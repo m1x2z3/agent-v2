@@ -95,12 +95,12 @@ func TestRealAgentDocumentSearchAcceptance(t *testing.T) {
 	upstream := &documentAgentFake{query: query, forbiddenSystem: []string{source, oldSource}}
 	dialogue := httptest.NewServer(upstream)
 	t.Cleanup(dialogue.Close)
-	environment := []string{
+	mcp := startMCPTestProcess(t, buildMCPRestartServer(t), isolatedDSN, "",
 		fixtureModelAccess(t, cfg, map[string]string{"real-agent-doc": source}),
-		"EMBEDDING_BASE_URL=" + relay.URL, "EMBEDDING_MODEL=" + cfg.Model,
-		"EMBEDDING_MODEL_DIGEST=" + cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
-		"EMBEDDING_TIMEOUT=90s", "DOCUMENT_SEARCH_TIMEOUT=120s", "AGENT_REQUEST_TIMEOUT=150s",
-	}
+		"EMBEDDING_BASE_URL="+relay.URL, "EMBEDDING_MODEL="+cfg.Model,
+		"EMBEDDING_MODEL_DIGEST="+cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
+		"EMBEDDING_TIMEOUT=90s", "DOCUMENT_SEARCH_TIMEOUT=120s")
+	environment := []string{"MCP_ADDR=" + mcp.addr, "MCP_CALL_TIMEOUT=150s", "AGENT_REQUEST_TIMEOUT=150s"}
 	first := startRestartServer(t, &children, binary, isolatedDSN, dialogue.URL, restartKey, restartModel, environment...)
 	gateway.assertCounts(t, agentOllamaCounts{version: 1, tags: 1})
 	importer, err := document.NewImporter(fixtures, cfg, 2*time.Minute)

@@ -470,7 +470,7 @@ func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, 
 		"AUTH_JWT_SECRET=" + authenticationTestSecret, "AUTH_JWT_ISSUER=test", "AUTH_JWT_AUDIENCE=test",
 	}
 	if key != "" {
-		// 无模型时不注入 MCP 配置；有模型但不使用 Issue 时不启动 MCP。
+		// 无模型时不注入 MCP 配置；需要文档或 Issue 的测试显式覆盖不可达地址。
 		p.cmd.Env = append(p.cmd.Env, "MCP_ADDR=127.0.0.1:1", "MCP_CALL_TIMEOUT=5s",
 			"MCP_JWT_SECRET="+restartMCPSecret, "MCP_JWT_ISSUER="+restartMCPIssuer, "MCP_JWT_AUDIENCE="+restartMCPAud)
 	}

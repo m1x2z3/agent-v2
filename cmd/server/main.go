@@ -18,7 +18,6 @@ import (
 	"agent-v2/internal/agent"
 	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
-	"agent-v2/internal/document"
 	"agent-v2/internal/errorlog"
 	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/httpapi"
@@ -38,8 +37,8 @@ func main() {
 	}
 }
 
-// buildAgentWithMCP 装配生产自动 Agent：get_issue 通过独立 MCP，其他工具保留本地。
-// 调用方必须在模型配置存在时先校验 MCP 客户端配置；本函数不自动回退本地 Issue。
+// buildAgentWithMCP 装配生产 Agent：文档和 get_issue 通过独立 MCP，其他工具保留本地。
+// 调用方必须在模型配置存在时先校验 MCP 客户端配置；本函数不自动回退本地文档或 Issue。
 func buildAgentWithMCP(ctx context.Context, cfg config.Config, st *store.Store, identity *auth.IdentityService, mcpConfig config.MCPClientConfig, logger *slog.Logger) (*agent.Agent, error) {
 	if strings.TrimSpace(cfg.LLM.APIKey) == "" {
 		logger.Info("model is not configured",
@@ -51,12 +50,7 @@ func buildAgentWithMCP(ctx context.Context, cfg config.Config, st *store.Store, 
 	if err != nil {
 		return nil, fmt.Errorf("build llm client: %w", err)
 	}
-	// 只校验检索配置，不探测 Ollama；模型外发检索只能命中当前团队批准的版本。
-	searcher, err := document.NewSearcherWithModelAccess(
-		st, cfg.Embedding, cfg.DocumentSearchTimeout, cfg.DocumentModelAccessAllowlist)
-	if err != nil {
-		return nil, fmt.Errorf("build document searcher: %w", err)
-	}
+	// Git 可执行文件和 Reader 是本地工具依赖；文档检索改由 MCP 进程负责。
 	gitClient, err := gitrepo.NewClient("")
 	if err != nil {
 		return nil, fmt.Errorf("build git client: %w", err)
@@ -69,8 +63,9 @@ func buildAgentWithMCP(ctx context.Context, cfg config.Config, st *store.Store, 
 	if err != nil {
 		return nil, fmt.Errorf("build error log reader: %w", err)
 	}
-	// API 的本地 Executor 不再装配 Issue Reader；get_issue 只能通过 MCP。
-	local := tool.NewExecutor(searcher, identity, nil, commitsReader, errorLogReader)
+	// API 的本地 Executor 不再装配文档 Searcher 或 Issue Reader；
+	// 文档和 Issue 均只能通过 MCP，时间/Git/日志仍本地。
+	local := tool.NewExecutor(nil, identity, nil, commitsReader, errorLogReader)
 	mcpTokenManager, err := auth.NewMCPTokenManager(mcpConfig.JWT)
 	if err != nil {
 		return nil, fmt.Errorf("build MCP token manager: %w", err)

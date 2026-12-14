@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"agent-v2/internal/config"
 	"agent-v2/internal/store"
 	"agent-v2/internal/testutil"
+	"agent-v2/internal/tool"
 )
 
 const mcpTestSecret = "bWNwLXRlc3Qtc2VjcmV0LW11c3QtYmUtMzItYnl0ZXM="
@@ -91,6 +93,7 @@ func mcpProcessAddress(t *testing.T) string {
 func mcpProcessEnv(addr, dsn, secret, approval string) []string {
 	// 不继承开发 .env、PG 参数、真实模型凭证或 API JWT；子进程仅有专用测试配置。
 	return []string{
+		"PATH=/usr/bin:/bin",
 		"MCP_ADDR=" + addr, "DATABASE_URL=" + dsn, "MCP_JWT_SECRET=" + secret,
 		"MCP_JWT_ISSUER=test-mcp", "MCP_JWT_AUDIENCE=test-mcp-audience",
 		"DATABASE_TIMEOUT=1s", "DATABASE_MAX_CONNS=2",
@@ -227,8 +230,19 @@ func TestMCPProcessLifecycle(t *testing.T) {
 		t.Fatal("真实 MCP SDK 连接失败")
 	}
 	catalog, err := session.ListTools(t.Context(), nil)
-	if err != nil || len(catalog.Tools) != 1 || catalog.Tools[0].Name != "get_issue" {
+	if err != nil || len(catalog.Tools) != 4 {
 		t.Fatal("工具目录错误")
+	}
+	schemas := map[string]json.RawMessage{
+		tool.NameGetIssue: tool.GetIssueInputSchema(), tool.NameSearchProjectDocs: tool.SearchProjectDocsInputSchema(),
+		tool.NameListRecentCommits: tool.ListRecentCommitsInputSchema(), tool.NameSearchErrorLogs: tool.SearchErrorLogsInputSchema(),
+	}
+	for _, item := range catalog.Tools {
+		var expected any
+		if item == nil || item.Description == "" || json.Unmarshal(schemas[item.Name], &expected) != nil || !reflect.DeepEqual(expected, item.InputSchema) {
+			t.Fatal("工具目录重复、名称或输入 Schema 不一致")
+		}
+		delete(schemas, item.Name)
 	}
 	call := func(session *mcp.ClientSession, code string, found bool) {
 		t.Helper()
@@ -307,6 +321,22 @@ func TestMCPProcessLifecycle(t *testing.T) {
 		}
 	}
 	t.Log("真实 MCP 子进程/SDK/PostgreSQL 隔离 schema 验证通过；未调用模型")
+	// 两种故障都发生在迁移之后，复用本次隔离库，避免把连库失败误当作配置校验生效。
+	for _, tc := range []struct{ env, want string }{
+		{"EMBEDDING_MODEL=invalid-fixture", "build document searcher"},
+		{"PATH=" + t.TempDir(), "build git client"},
+	} {
+		env := mcpProcessEnv(mcpProcessAddress(t), os.Getenv("DATABASE_URL"), mcpTestSecret, "")
+		failed := startMCPProcess(t, binary, append(env, tc.env))
+		select {
+		case <-failed.done:
+			if failed.err == nil || !strings.Contains(failed.logs.String(), tc.want) || strings.Contains(failed.logs.String(), "mcp server starting") {
+				t.Fatalf("启动未按预期拒绝: %s", tc.want)
+			}
+		case <-time.After(8 * time.Second):
+			t.Fatal("错误配置未阻止监听")
+		}
+	}
 }
 
 func TestMCPProcessMigrationFailure(t *testing.T) {

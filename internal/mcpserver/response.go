@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -46,6 +47,10 @@ func withSafeProtocolResponse(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		response := &protocolResponse{header: make(http.Header)}
 		next.ServeHTTP(response, r)
+		// 到期或取消后不交付成功业务结果；连接写期限可能已过，不强行再写错误。
+		if err := r.Context().Err(); err != nil {
+			return
+		}
 		if response.overflow {
 			writeAuthError(w, http.StatusInternalServerError, codeInternalError, "protocol response too large")
 			return
@@ -75,6 +80,11 @@ func withSafeProtocolResponse(next http.Handler) http.Handler {
 		}
 		if len(body) > maxMCPResponseBodyBytes {
 			writeAuthError(w, http.StatusInternalServerError, codeInternalError, "protocol response too large")
+			return
+		}
+		// 缓冲结果的校验和脱敏也消耗预算。定时器可能尚未调度，写出前再核对绝对期限。
+		deadline, bounded := r.Context().Deadline()
+		if r.Context().Err() != nil || bounded && !time.Now().Before(deadline) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

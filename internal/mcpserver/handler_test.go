@@ -168,13 +168,13 @@ func (w *deadlineWriter) SetWriteDeadline(deadline time.Time) error {
 func TestTimeoutMiddlewareSetsSocketAndContextDeadlines(t *testing.T) {
 	writer := &deadlineWriter{}
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := r.Context().Deadline(); !ok {
+		if deadline, ok := r.Context().Deadline(); !ok || !deadline.Equal(writer.writeDeadline) {
 			t.Error("request context lacks deadline")
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	withTimeout(next, time.Second).ServeHTTP(writer, httptest.NewRequest(http.MethodPost, "/mcp", nil))
-	if writer.readDeadline.IsZero() || writer.writeDeadline.IsZero() {
+	withLifecycle(next, time.Second, time.Minute).ServeHTTP(writer, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	if writer.readDeadline.IsZero() || writer.writeDeadline.Sub(writer.readDeadline) < 58*time.Second {
 		t.Fatalf("socket deadlines = read %v write %v", writer.readDeadline, writer.writeDeadline)
 	}
 	if writer.Code != http.StatusNoContent {

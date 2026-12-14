@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"agent-v2/internal/auth"
 )
@@ -53,7 +54,14 @@ func (a *BearerAuth) Middleware(next http.Handler) http.Handler {
 			a.writeFailure(w, r, err)
 			return
 		}
-		ctx, err := auth.WithIdentity(r.Context(), identity)
+		// 身份查询可能耗时；查询结束后凭证可能已经到期，不能继续进入 SDK。
+		if identity.ExpiresAt.IsZero() || !identity.ExpiresAt.After(time.Now()) {
+			a.writeFailure(w, r, auth.ErrUnauthenticated)
+			return
+		}
+		ctx, cancel := tightenRequestLifetime(r.Context(), w, identity.ExpiresAt)
+		defer cancel()
+		ctx, err = auth.WithIdentity(ctx, identity)
 		if err != nil {
 			a.writeFailure(w, r, err)
 			return
@@ -63,11 +71,11 @@ func (a *BearerAuth) Middleware(next http.Handler) http.Handler {
 }
 
 func (a *BearerAuth) writeFailure(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+	if errors.Is(r.Context().Err(), context.Canceled) {
 		// 客户端取消沿用不写响应的行为，结束日志由上层决定。
 		return
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+	if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 		writeAuthError(w, http.StatusGatewayTimeout, codeRequestTimeout, "request timed out")
 		return
 	}

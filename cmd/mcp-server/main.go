@@ -1,8 +1,8 @@
 // Command mcp-server 启动独立的 MCP Server。
 //
 // 启动顺序：MCP/API 配置校验 -> MCP 专用验签器 -> PostgreSQL 连接与迁移 ->
-// get_issue 工具装配 -> HTTP 监听。数据库是必需依赖；失败时在监听前退出。
-// 本进程不读取 API JWT，也不接入现有 Agent。
+// 文档/Issue/Git/日志四工具装配 -> HTTP 监听。数据库、Embedding 配置和 Git
+// 可执行文件是装配依赖；失败时在监听前退出。本进程不读取 API JWT，也不接入 Agent。
 package main
 
 import (
@@ -17,6 +17,9 @@ import (
 
 	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
+	"agent-v2/internal/document"
+	"agent-v2/internal/errorlog"
+	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/issue"
 	"agent-v2/internal/mcpserver"
 	"agent-v2/internal/store"
@@ -35,7 +38,7 @@ func main() {
 
 // run 启动独立 MCP HTTP 服务，直到收到 SIGINT/SIGTERM 或监听失败。
 func run(logger *slog.Logger) error {
-	// 通用配置只提供数据库、Issue 外发白名单和关闭超时；不加载 API JWT。
+	// 通用配置提供数据库、四项工具的读取与批准配置和关闭超时；不加载 API JWT。
 	appConfig, err := config.Load()
 	if err != nil {
 		return err
@@ -69,12 +72,30 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	// 只装配 Issue Reader 和 get_issue；不公布文档、Git 或错误日志工具。
+	// 四个 MCP 工具都只通过 Executor 访问既有业务边界；不在此复制权限或查询逻辑。
+	searcher, err := document.NewSearcherWithModelAccess(
+		storeDB, appConfig.Embedding, appConfig.DocumentSearchTimeout, appConfig.DocumentModelAccessAllowlist)
+	if err != nil {
+		return fmt.Errorf("build document searcher: %w", err)
+	}
 	issueReader, err := issue.NewReader(storeDB, appConfig.IssueModelAccessAllowlist, appConfig.Database.Timeout)
 	if err != nil {
 		return err
 	}
-	executor := tool.NewExecutor(nil, identity, issueReader, nil, nil)
+	// Git 可执行文件缺失时启动失败，避免公布无法执行的工具；启动不扫描仓库。
+	gitClient, err := gitrepo.NewClient("")
+	if err != nil {
+		return fmt.Errorf("build git client: %w", err)
+	}
+	commitsReader, err := gitrepo.NewReader(storeDB, gitClient, appConfig.GitModelAccessAllowlist, appConfig.GitReadTimeout)
+	if err != nil {
+		return fmt.Errorf("build commit reader: %w", err)
+	}
+	errorLogReader, err := errorlog.NewReader(storeDB, appConfig.ErrorLogModelAccessAllowlist, appConfig.ErrorLogSearchTimeout)
+	if err != nil {
+		return fmt.Errorf("build error log reader: %w", err)
+	}
+	executor := tool.NewExecutor(searcher, identity, issueReader, commitsReader, errorLogReader)
 	handler, err := mcpserver.NewHandler(identity, executor)
 	if err != nil {
 		return err

@@ -121,28 +121,16 @@ func (e *Executor) Definitions() []Definition {
 		},
 	}
 	if e.searcher != nil {
-		definitions = append(definitions, Definition{
-			Name:            NameSearchProjectDocs,
-			Description:     "检索当前生效的项目文档，返回最多 3 个完整原文片段及来源。query 必填，最多 200 字符；结果不保证足以回答问题。",
-			ArgumentsSchema: `{"query":"Eino"}`,
-		})
+		definitions = append(definitions, SearchProjectDocsDefinition())
 	}
 	if e.issues != nil {
 		definitions = append(definitions, GetIssueDefinition())
 	}
 	if e.commits != nil {
-		definitions = append(definitions, Definition{
-			Name:            NameListRecentCommits,
-			Description:     "查询当前团队已登记的本地 Git 仓库 main 第一父链提交摘要。repository_id 必填；目标不明确时应请用户补充，不要猜测或默认选择。limit 可选，默认 5，最多 20。",
-			ArgumentsSchema: `{"repository_id":"app-api","limit":5}`,
-		})
+		definitions = append(definitions, ListRecentCommitsDefinition())
 	}
 	if e.errorLogs != nil {
-		definitions = append(definitions, Definition{
-			Name:            NameSearchErrorLogs,
-			Description:     "查询当前团队固定种子错误日志。start_time 和 end_time 必填（RFC3339，最多 6 位小数秒，半开区间）；service/error_type 可选精确匹配，keyword 可选区分大小写字面包含；limit 可选默认 10、最多 20。结果仅为人工确认的非敏感样例。",
-			ArgumentsSchema: `{"start_time":"2026-12-01T00:00:00Z","end_time":"2026-12-02T00:00:00Z","service":"auth-api","error_type":"timeout","keyword":"timed out","limit":10}`,
-		})
+		definitions = append(definitions, SearchErrorLogsDefinition())
 	}
 	return definitions
 }

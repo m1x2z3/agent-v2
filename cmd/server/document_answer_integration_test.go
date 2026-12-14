@@ -73,12 +73,12 @@ func runDocumentAnswerAcceptance(t *testing.T, realEmbedding bool) {
 			return reflect.DeepEqual(actual, upstream.expected) || validRealAgentEvidence(actual, upstream.expected)
 		}
 	}
-	environment := []string{
+	mcp := startMCPTestProcess(t, buildMCPRestartServer(t), isolatedDSN, "",
 		fixtureModelAccess(t, cfg, map[string]string{"answer-doc": source}),
-		"EMBEDDING_BASE_URL=" + cfg.BaseURL, "EMBEDDING_MODEL=" + cfg.Model,
-		"EMBEDDING_MODEL_DIGEST=" + cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
-		"EMBEDDING_TIMEOUT=90s", "DOCUMENT_SEARCH_TIMEOUT=120s", "AGENT_REQUEST_TIMEOUT=150s",
-	}
+		"EMBEDDING_BASE_URL="+cfg.BaseURL, "EMBEDDING_MODEL="+cfg.Model,
+		"EMBEDDING_MODEL_DIGEST="+cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
+		"EMBEDDING_TIMEOUT=90s", "DOCUMENT_SEARCH_TIMEOUT=120s")
+	environment := []string{"MCP_ADDR=" + mcp.addr, "MCP_CALL_TIMEOUT=150s", "AGENT_REQUEST_TIMEOUT=150s"}
 	binary := buildRestartServer(t)
 	first := startRestartServer(t, &children, binary, isolatedDSN, dialogue.URL, restartKey, restartModel, environment...)
 	api := newAuthorizedRestartAPI(t, first.url, fixtures)

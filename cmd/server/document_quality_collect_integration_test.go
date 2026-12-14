@@ -104,11 +104,16 @@ func runQualityCollectionRegression(t *testing.T, data qualityDataset, dsn, bina
 	t.Cleanup(fake.Close)
 	cfg := agentBuildConfig(fake.URL).Embedding
 	cfg.Timeout = 5 * time.Second
-	process := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, restartKey, restartModel,
+	environment := []string{
 		qualityModelAccess(t, data),
-		"EMBEDDING_BASE_URL="+fake.URL, "EMBEDDING_MODEL="+cfg.Model,
-		"EMBEDDING_MODEL_DIGEST="+cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
-		"EMBEDDING_TIMEOUT=5s", "DOCUMENT_SEARCH_TIMEOUT=5s")
+		"EMBEDDING_BASE_URL=" + fake.URL, "EMBEDDING_MODEL=" + cfg.Model,
+		"EMBEDDING_MODEL_DIGEST=" + cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
+		"EMBEDDING_TIMEOUT=5s", "DOCUMENT_SEARCH_TIMEOUT=5s",
+	}
+	mcpBinary := buildMCPRestartServer(t)
+	mcp := startMCPTestProcess(t, mcpBinary, isolatedDSN, "", environment...)
+	process := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, restartKey, restartModel,
+		append(environment, "MCP_ADDR="+mcp.addr)...)
 	api := newAuthorizedRestartAPI(t, process.url, fixtures)
 	// 新连接避免客户端因失效的复用连接进行透明重试；采集不重试付费执行。
 	api.client.Transport.(*http.Transport).DisableKeepAlives = true

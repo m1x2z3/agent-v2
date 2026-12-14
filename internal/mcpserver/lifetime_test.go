@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"agent-v2/internal/issue"
@@ -18,6 +20,84 @@ type identityStoreFunc func(context.Context, string, string) (store.UserIdentity
 
 func (f identityStoreFunc) GetUserIdentity(ctx context.Context, user, tenant string) (store.UserIdentity, error) {
 	return f(ctx, user, tenant)
+}
+
+func TestMCPCredentialLifetime(t *testing.T) {
+	// 使用虚拟时间，避免依赖机器负载或 JWT 秒级时间戳的取整位置。
+	for _, version := range []string{"2025-11-25", "2026-07-28"} {
+		t.Run(version, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				manager := testMCPManager(t)
+				token, err := manager.Sign("user", "team", 2*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				claims, err := manager.Verify(token)
+				if err != nil {
+					t.Fatal(err)
+				}
+				observed := make(chan time.Time, 1)
+				reader, err := issue.NewReader(issueStoreFunc(func(ctx context.Context, _, _ string) (store.Issue, error) {
+					deadline, _ := ctx.Deadline()
+					observed <- deadline
+					<-ctx.Done()
+					return *validTestIssue(), nil
+				}), fakeAccess(true), time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				identity := testIdentity(t, fakeIdentityStore{})
+				h, err := newHandlerWithLimits(identity, tool.NewExecutor(nil, identity, reader, nil, nil), 20*time.Millisecond, 5*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := &deadlineWriter{ResponseRecorder: *httptest.NewRecorder()}
+				h.ServeHTTP(rec, mcpToolRequest(t, t.Context(), version, token, "ISSUE-001"))
+				synctest.Wait()
+				if len(observed) != 1 || !(<-observed).Equal(claims.ExpiresAt) || !rec.writeDeadline.Equal(claims.ExpiresAt) ||
+					!rec.readDeadline.Before(rec.writeDeadline) || rec.Body.Len() != 0 || time.Now().Before(claims.ExpiresAt) {
+					t.Fatal("工具或连接未按凭证期限停止，或交付了过期结果")
+				}
+			})
+		})
+	}
+	t.Run("authentication", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			token, err := testMCPManager(t).Sign("user", "team", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered := false
+			identity := testIdentity(t, identityStoreFunc(func(ctx context.Context, user, tenant string) (store.UserIdentity, error) {
+				entered = true
+				time.Sleep(2 * time.Second)
+				return fakeIdentityStore{}.GetUserIdentity(ctx, user, tenant)
+			}))
+			rec := httptest.NewRecorder()
+			authenticator, err := NewBearerAuth(identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			authenticator.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("凭证过期后进入 SDK") })).ServeHTTP(rec, mcpToolRequest(t, t.Context(), "2026-07-28", token, "ISSUE-001"))
+			if !entered || rec.Code != 401 {
+				t.Fatal("查库期间凭证到期未拒绝")
+			}
+		})
+	})
+	t.Run("buffered", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			ctx, cancel := tightenRequestLifetime(t.Context(), rec, time.Now().Add(time.Second))
+			defer cancel()
+			withSafeProtocolResponse(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+				<-r.Context().Done()
+			})).ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "POST", "/mcp", nil))
+			if rec.Body.Len() != 0 {
+				t.Fatal("交付了缓冲区内的过期结果")
+			}
+		})
+	})
 }
 
 type issueStoreFunc func(context.Context, string, string) (store.Issue, error)

@@ -426,7 +426,7 @@ func buildMCPRestartServer(t *testing.T) string {
 	return binary
 }
 
-func startMCPTestProcess(t *testing.T, binary, dsn, allowlist string) *mcpTestProcess {
+func startMCPTestProcess(t *testing.T, binary, dsn, allowlist string, extra ...string) *mcpTestProcess {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -444,8 +444,11 @@ func startMCPTestProcess(t *testing.T, binary, dsn, allowlist string) *mcpTestPr
 		"PATH=/usr/bin:/bin", "TZ=UTC", "GORACE=halt_on_error=1",
 		"DATABASE_URL=" + dsn, "MCP_ADDR=" + addr,
 		"MCP_JWT_SECRET=" + restartMCPSecret, "MCP_JWT_ISSUER=" + restartMCPIssuer, "MCP_JWT_AUDIENCE=" + restartMCPAud,
-		allowlist,
 	}
+	if allowlist != "" {
+		p.cmd.Env = append(p.cmd.Env, allowlist)
+	}
+	p.cmd.Env = append(p.cmd.Env, extra...)
 	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal("start MCP child failed")

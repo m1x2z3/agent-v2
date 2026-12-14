@@ -22,6 +22,15 @@ const (
 // ErrErrorLogSearchFailed 表示查库、行校验或哈希失败；HTTP 层映射为内部错误。
 var ErrErrorLogSearchFailed = errors.New("tool: error log search failed")
 
+// SearchErrorLogsDefinition 返回本地 Prompt 目录和 MCP 适配共用的日志工具定义。
+func SearchErrorLogsDefinition() Definition {
+	return Definition{
+		Name:            NameSearchErrorLogs,
+		Description:     "查询当前团队固定种子错误日志。start_time 和 end_time 必填（RFC3339，最多 6 位小数秒，半开区间）；service/error_type 可选精确匹配，keyword 可选区分大小写字面包含；limit 可选默认 10、最多 20。结果仅为人工确认的非敏感样例。",
+		ArgumentsSchema: `{"start_time":"2026-12-01T00:00:00Z","end_time":"2026-12-02T00:00:00Z","service":"auth-api","error_type":"timeout","keyword":"timed out","limit":10}`,
+	}
+}
+
 // errorLogArguments 保留可选字段的原始 JSON，以区分省略与显式 null。
 type errorLogArguments struct {
 	StartTime string          `json:"start_time"`
@@ -47,43 +56,56 @@ type errorLogToolOutput struct {
 	Logs          []errorLogOutput `json:"logs"`
 }
 
-func (e *Executor) searchErrorLogs(ctx context.Context, raw json.RawMessage, tenantID string) (json.RawMessage, error) {
+// ParseSearchErrorLogsArguments 复用日志工具的严格参数规则；只校验，不访问 Reader。
+func ParseSearchErrorLogsArguments(raw json.RawMessage) (store.SearchErrorLogsParams, error) {
 	var args errorLogArguments
 	if len(raw) > maxArgumentBytes || !utf8.Valid(raw) || decodeArguments(raw, &args) != nil {
-		return nil, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
+		return store.SearchErrorLogsParams{}, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
 	}
 	start, err := store.ParseErrorLogTime(args.StartTime)
 	if err != nil {
-		return nil, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
+		return store.SearchErrorLogsParams{}, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
 	}
 	end, err := store.ParseErrorLogTime(args.EndTime)
 	if err != nil {
-		return nil, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
+		return store.SearchErrorLogsParams{}, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
 	}
 	service, err := decodeOptionalErrorLogString(args.Service)
 	if err != nil {
-		return nil, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
+		return store.SearchErrorLogsParams{}, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
 	}
 	errorType, err := decodeOptionalErrorLogString(args.ErrorType)
 	if err != nil {
-		return nil, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
+		return store.SearchErrorLogsParams{}, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
 	}
 	keyword, err := decodeOptionalErrorLogString(args.Keyword)
 	if err != nil {
-		return nil, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
+		return store.SearchErrorLogsParams{}, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
 	}
 	limit := defaultErrorLogLimit
 	if len(args.Limit) != 0 {
 		if string(args.Limit) == "null" || json.Unmarshal(args.Limit, &limit) != nil ||
 			limit < 1 || limit > maxErrorLogToolLimit {
-			return nil, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
+			return store.SearchErrorLogsParams{}, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
 		}
 	}
-
-	entries, err := e.errorLogs.Search(ctx, tenantID, store.SearchErrorLogsParams{
+	params := store.SearchErrorLogsParams{
 		StartTime: start, EndTime: end, Service: service, ErrorType: errorType,
 		Keyword: keyword, Limit: limit,
-	})
+	}
+	if err := store.ValidateErrorLogFilters(params); err != nil {
+		return store.SearchErrorLogsParams{}, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)
+	}
+	return params, nil
+}
+
+func (e *Executor) searchErrorLogs(ctx context.Context, raw json.RawMessage, tenantID string) (json.RawMessage, error) {
+	params, err := ParseSearchErrorLogsArguments(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	entries, err := e.errorLogs.Search(ctx, tenantID, params)
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidInput) || errors.Is(err, store.ErrInvalidErrorLogQuery) {
 			return nil, fmt.Errorf("%w: error log parameters are invalid", ErrInvalidArguments)

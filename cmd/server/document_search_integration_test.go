@@ -48,7 +48,9 @@ func TestIntegrationAgentDocumentSearch(t *testing.T) {
 		"EMBEDDING_MODEL_DIGEST=" + cfg.Digest, "EMBEDDING_DIMENSIONS=1024",
 		"EMBEDDING_TIMEOUT=5s", "DOCUMENT_SEARCH_TIMEOUT=5s",
 	}
-	first := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, restartKey, restartModel, environment...)
+	mcpBinary := buildMCPRestartServer(t)
+	mcp := startMCPTestProcess(t, mcpBinary, isolatedDSN, "", environment...)
+	first := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, restartKey, restartModel, append(environment, "MCP_ADDR="+mcp.addr)...)
 	api := newAuthorizedRestartAPI(t, first.url, fixtures)
 	upstream.assertCounts(t, documentAgentCounts{})
 	payload := map[string]any{"question": restartQuery}
@@ -157,8 +159,10 @@ func TestIntegrationAgentDocumentSearch(t *testing.T) {
 	} {
 		if len(tc.overrides) > 0 {
 			children[len(children)-1].stop(t)
+			mcp.stop(t)
 			env := append(append([]string(nil), environment...), tc.overrides...)
-			process := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, restartKey, restartModel, env...)
+			mcp = startMCPTestProcess(t, mcpBinary, isolatedDSN, "", env...)
+			process := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, restartKey, restartModel, append(env, "MCP_ADDR="+mcp.addr)...)
 			api = newAuthorizedRestartAPI(t, process.url, fixtures)
 		}
 		before := restartDBSnapshot(t, observer)
@@ -232,7 +236,7 @@ func TestIntegrationAgentDocumentSearch(t *testing.T) {
 	upstream.assertCounts(t, counts)
 	children[len(children)-1].stop(t)
 	for generation, key := range []string{restartKey, ""} {
-		process := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, key, restartModel+"-changed", environment...)
+		process := startRestartServer(t, &children, binary, isolatedDSN, fake.URL, key, restartModel+"-changed", append(environment, "MCP_ADDR="+mcp.addr)...)
 		api = newAuthorizedRestartAPI(t, process.url, fixtures)
 		var queryRequestID string
 		for index, path := range paths {

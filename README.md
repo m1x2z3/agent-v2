@@ -8,7 +8,7 @@
 
 第六阶段当前验证：总体审查发现的写接口查询串未拒绝、并发测试随机失败、关键测试缺口和文档状态矛盾已整改。原并发用例连续 50 次、新增契约/锁用例连续 10 轮通过；带/不带隔离 PostgreSQL 的全量普通与 race、vet、构建及格式检查通过。真实进程验收使用 PostgreSQL 17.12 和 Fake 模型，覆盖重启持久化、权限变化及私有资源隔离。开发库未迁移，未创建真实账号，未调用真实模型；第四周整体验收仍待 Owner 确认。
 
-第五周第一阶段已提交 `4f3663b`。第二阶段已实现并针对审查意见修复，待复审。自动模式的 `get_issue` 通过独立 MCP Server 执行，其他工具和文档问答链仍走本地。API 内部委派短期 MCP Token，不提供公开签发接口。运行与调试见[独立 MCP Server 与 Agent 接入](#独立-mcp-server-与-agent-接入)。
+第五周第一阶段 `4f3663b` 和第二阶段 `709608a` 已提交。第三阶段已整改，待复审。独立 MCP Server 暴露文档、Issue、Git 提交和错误日志四个只读工具；Agent 通过 MCP 检索文档、查询 Issue，时间、Git 和日志仍在本地执行。见[第三阶段审查记录](z_docs/code_review/week5-stage3-research-tools.md)和[独立 MCP Server 与 Agent 接入](#独立-mcp-server-与-agent-接入)。
 
 本机导入、检索和 smoke CLI 从进程环境读取 `AGENT_ACCESS_TOKEN`，验签并检查当前团队及角色，仍只面向可信本机操作者。原七项业务进程验收已恢复条件执行：普通进程用例需要 `DATABASE_TEST_URL`，真实模型用例还需对应显式开关；未启用的 Skip 不计通过。
 
@@ -184,7 +184,7 @@ MCP Server 与 API 的 MCP Client 分别显式读取以下配置；不会把 API
 | 变量 | 默认值 | 使用方 | 说明 |
 | --- | --- | --- | --- |
 | `MCP_ADDR` | `127.0.0.1:18081` | Server / Client | Server 监听可为端口 `0`；Client 目标必须是端口 `1～65535`。不使用 `HTTP_ADDR` 回退。 |
-| `MCP_CALL_TIMEOUT` | `30s` | Client | 整次远端 `get_issue` 操作预算，必须大于 0 且不超过 `5m`；Server 不读取。 |
+| `MCP_CALL_TIMEOUT` | `120s` | Client | 整次远端工具调用预算，必须大于 0 且不超过 `5m`；Server 不读取。 |
 | `MCP_JWT_SECRET` | 无 | Server / Client | 32 字节标准 Base64；空值启动失败，不能用空密钥关闭鉴权。 |
 | `MCP_JWT_ISSUER` | `agent-v2-mcp` | Server / Client | MCP 专用 Issuer。 |
 | `MCP_JWT_AUDIENCE` | `agent-v2-mcp` | Server / Client | MCP 专用 Audience。 |
@@ -319,7 +319,7 @@ Store 已提供 `GetDocumentImportState` 与 `PublishDocumentVersion`：单次�
 
 `document.NewSearcher(st, embeddingConfig, timeout)` 构造内部检索器，`Search(ctx, tenantID, query, limit)` 串联单条问题向量化与 Store 查询。问题必须为有效 UTF-8、无 NUL，原始输入最多 8 KiB，修剪首尾空白后为 1～200 个字符；Limit 为 1～20，非法输入在联网前拒绝。租户按原值匹配，问题不拼接提示词、不拆批或截断。导入器和检索器共用固定模型身份及批次校验；模型故障不会变成成功空结果，不重试、不在推理期间持有数据库事务。
 
-`DOCUMENT_SEARCH_TIMEOUT` 默认 `90s`，覆盖整次问题向量化与数据库查询；`docs-search` 从配置加载后、打开数据库前开始计时，并覆盖结果管道写入。模型和数据库的单次超时仍独立生效，进入数据库阶段不重置总预算。生产启动在有 Key 时调用 `buildAgent` 构造 Searcher、Issue Reader、Git Reader、ErrorLog Reader 与 Agent；模型选择 `search_project_docs`、`get_issue`、`list_recent_commits` 或 `search_error_logs` 后才真正检索/查询。无 Key 时返回 nil Agent，认证与查询不受影响，执行请求返回 `503 MODEL_NOT_CONFIGURED`。客户端配置校验与组件测试保留，共用配置加载的基本校验仍执行。确定性检索测试使用真实客户端 + HTTP Fake + PostgreSQL/pgvector 隔离 schema；真实 Ollama CLI 验收仍需另行显式开启，不能等同于已暂停的 Agent 进程验收。
+`DOCUMENT_SEARCH_TIMEOUT` 默认 `90s`，覆盖整次问题向量化与数据库查询；`docs-search` 从配置加载后、打开数据库前开始计时，并覆盖结果管道写入。模型和数据库的单次超时仍独立生效，进入数据库阶段不重置总预算。生产启动在有 Key 时调用 `buildAgentWithMCP`；API 本地只构造 Git Reader、ErrorLog Reader 和时间工具，文档与 Issue 通过 MCP。模型选择 `search_project_docs` 或 `get_issue` 时调用 MCP，选择 `list_recent_commits` 或 `search_error_logs` 时仍走本地。无 Key 时返回 nil Agent，认证与查询不受影响，执行请求返回 `503 MODEL_NOT_CONFIGURED`。客户端配置校验与组件测试保留，共用配置加载的基本校验仍执行。确定性检索测试使用真实客户端 + HTTP Fake + PostgreSQL/pgvector 隔离 schema；真实 Ollama CLI 验收仍需另行显式开启，不能等同于已暂停的 Agent 进程验收。
 
 本地检索已导入的当前文档：
 
@@ -847,11 +847,11 @@ HTTP/1.1 200 OK
 
 ## 独立 MCP Server 与 Agent 接入
 
-独立进程提供 MCP 协议入口；第二阶段已让自动模式的 `get_issue` 通过它执行。文档问答链和其他研发工具仍使用本地实现，尚未迁移到 MCP。
+独立进程提供 MCP 协议入口，固定暴露四个只读研发工具：文档检索、Issue 查询、Git 提交和错误日志。Agent 的自动链和文档问答链把文档与 Issue 交给 MCP；Git 和日志虽在 MCP Server 上可用，Agent 本阶段仍走本地。
 
 ### 启动
 
-两个进程必须连接同一业务数据库，并使用相同的 `MCP_ADDR` 和 `MCP_JWT_*`。按上方配置生成一次独立 MCP 密钥，在两个终端分别通过受保护的环境变量注入同一份值。不要在每次启动时重新生成。`AUTH_JWT_*` 和模型凭证仅供 API 使用，`ISSUE_MODEL_ACCESS_ALLOWLIST` 由 MCP Server 加载。
+两个进程必须连接同一业务数据库，并使用相同的 `MCP_ADDR` 和 `MCP_JWT_*`。按上方配置生成一次独立 MCP 密钥，在两个终端分别通过受保护的环境变量注入同一份值。不要在每次启动时重新生成。`AUTH_JWT_*` 和模型凭证仅供 API 使用。文档与 Issue 的外发批准由 MCP Server 配置决定；Git/日志的本地 Agent 路径仍由 API 自身配置检查，MCP 路径由 MCP Server 配置检查。MCP Server 还需要可访问同一批已登记仓库的 Git 可执行文件和 Embedding 配置。
 
 终端一（已配置 `DATABASE_URL`、`MCP_JWT_SECRET` 和 Issue 批准列表）：
 
@@ -865,7 +865,7 @@ env -u GOROOT GOTOOLCHAIN=local \
 
 ```bash
 MCP_ADDR=127.0.0.1:18081 \
-MCP_CALL_TIMEOUT=30s \
+MCP_CALL_TIMEOUT=120s \
 env -u GOROOT GOTOOLCHAIN=local \
 /Users/mengxiangzhi/sdk/go1.25.1/bin/go run -mod=readonly ./cmd/server
 ```
@@ -879,7 +879,9 @@ MCP 配置校验
 → MCP 专用验签器
 → PostgreSQL 连接
 → 0001～0009 迁移
-→ IdentityService / Issue Reader / get_issue
+→ IdentityService
+→ 文档 Searcher / Issue Reader / Git Reader / ErrorLog Reader
+→ 四工具 Executor
 → 监听 MCP_ADDR
 ```
 
@@ -889,13 +891,13 @@ MCP 配置校验
 
 - 端点只有 `POST /mcp`；其它路径返回 404。
 - Streamable HTTP，无状态、JSON 响应；不建立 SSE 会话。
-- 服务端请求体上限 256 KiB；单个请求的认证、协议处理和工具执行共享 30 秒预算。`get_issue` 参数上限 8 KiB，业务结果上限 32 KiB。
+- 服务端请求体上限 256 KiB；读取请求体最多 30 秒，认证、协议处理、工具执行和写出响应最多 5 分钟，认证后按 Token 到期继续收紧。参数上限 8 KiB，文档/Issue 结果上限 32 KiB，Git/日志结果上限 64 KiB。
 - 客户端限制响应头 32 KiB、响应体 256 KiB，拒绝流式、压缩和重复字段响应。发现响应非法或超限时停止调用；只有明确不支持发现方法或合法的版本协商才允许旧协议初始化。
 - SDK 响应经过 512 KiB 有界缓冲：成功结果不变，协议错误仅返回关联 ID、错误码与固定安全文案，不回显参数或原始诊断。
 - 已接受的新旧协议均将 HTTP 取消及期限传到工具依赖；断连后不继续无期限执行查询。
-- `tools/list` 只返回 `get_issue`。
-- `get_issue` 参数只有 `{"issue_id":"ISSUE-001"}`，不接受用户、团队、数据源或 URL。
-- 未找到返回 `found=false`；未批准、角色不足和查询故障分别返回稳定错误，不返回正文。
+- `tools/list` 固定返回 `search_project_docs`、`get_issue`、`list_recent_commits`、`search_error_logs` 四项，参数 Schema 拒绝额外字段。
+- 文档只接受 `query`；Issue 只接受 `issue_id`；Git 接受 `repository_id` 和可选 `limit`；日志接受必填时间范围和既有可选筛选。
+- Issue 未找到返回 `found=false`；文档/Issue/Git/日志的外发未批准、角色不足和查询故障分别返回稳定错误，不返回正文。
 
 ### 鉴权
 
@@ -905,47 +907,49 @@ MCP 配置校验
 Authorization: Bearer <MCP JWT>
 ```
 
-服务端会重新验签并查询当前用户、团队和成员关系；角色不使用登录时快照。API JWT、过期 Token、禁用账号和已移除成员均被拒绝。有效的其他团队 Token 只查询其所属团队，不能读取当前团队 Issue。
+服务端会重新验签并查询当前用户、团队和成员关系；角色不使用登录时快照。API JWT、过期 Token、禁用账号和已移除成员均被拒绝。有效的其他团队 Token 只查询其所属团队，不能读取当前团队资源。
 
 当前阶段**没有**公开 Token 签发接口或 CLI；测试 Token 只能由阶段测试使用 `auth.NewMCPTokenManager(...).Sign(...)` 生成，不能把 MCP 密钥提交到仓库。
 
-`get_issue` 仍要求：
+四个工具仍要求：
 
-1. 当前团队存在已导入的 Issue；
-2. 当前用户为 Developer、Maintainer 或 Admin；
-3. `ISSUE_MODEL_ACCESS_ALLOWLIST` 已按团队、编号和实际内容哈希批准；
-4. Issue 查询、内容哈希和外发检查均成功。
+1. 当前团队内资源存在且属于当前团队；Git 仓库还必须已登记、启用并通过目录身份检查；
+2. 角色满足：文档/Issue/Git 为 Developer、Maintainer 或 Admin，日志为 Maintainer 或 Admin；
+3. 文档、Issue、Git 提交和日志内容已按各自配置批准外发；
+4. 查询、内容哈希和外发检查成功；任一 Git 提交或日志行未批准时整批拒绝。
 
-未配置批准列表时 `tools/list` 仍公布静态工具，实际调用未批准内容会失败。
+未配置批准列表时 `tools/list` 仍公布静态工具，实际调用未批准内容会失败。MCP 进程不要求 API 登录密钥或对话模型密钥。
 
-### Agent 接入（第二阶段）
+### Agent 接入
 
 自动模式工具路由：
 
 | 工具 | 路径 |
 | --- | --- |
 | `get_current_time` | 本地 |
-| `search_project_docs` | 本地 |
+| `search_project_docs` | MCP Server |
 | `get_issue` | MCP Server |
 | `list_recent_commits` | 本地 |
 | `search_error_logs` | 本地 |
 
-`POST /agent` 和创建 Run 的自动链只在模型选择 `get_issue` 时连接 MCP；文档问答链继续使用本地 Executor。API 内部签发的 MCP Token 最长有效 5 分钟，且不晚于登录凭证到期。Token 不写入 Run、数据库或日志。
+`POST /agent` 和创建 Run 的自动链在模型选择文档或 Issue 时连接 MCP；文档问答链的固定检索节点也使用同一 MCP 分发器。API 本地 Executor 不再装配文档 Searcher 或 Issue Reader。API 内部签发的 MCP Token 最长有效 5 分钟，且不晚于登录凭证到期。Token 不写入 Run、数据库或日志。
 
-参数校验、身份复查、签发、发现、列目录、工具调用和结果校验共用 `MCP_CALL_TIMEOUT`。父请求仍有效时，凭证到期返回 401，局部调用超时返回 502；父请求超时返回 504。目录只接受必填字符串 `issue_id`，禁止参数头映射。同一次工具决策不刷新目录、不重发工具请求。
+参数校验、身份复查、签发、发现、列目录、工具调用和结果校验共用 `MCP_CALL_TIMEOUT`，默认 `120s`。已有环境或 `.env` 显式设置的 `30s` 不会自动延长，启用文档检索前请检查。父请求仍有效时，凭证到期返回 401，MCP 调用预算耗尽返回 502；父请求超时返回 504。Reader 局部超时按工具分类，不等于父请求超时。
 
-MCP 失败不会回退本地 Issue，也不会把远端错误正文作为成功工具结果。新建 Run 走原有 `FinishRun`/`FailRun`，已保存 Run 的 GET 和重放仍只读快照，不调用 MCP。当前没有公开 MCP Token 兑换接口或 Agent MCP Client 配置面板。
+原始目录和 SDK 返回的目录都必须包含唯一且符合本地 Schema 的所选工具，禁止参数头映射。同一次工具决策不刷新目录、不重发工具请求。
+
+MCP 失败不会回退本地文档或 Issue，也不会把远端错误正文作为成功工具结果。新建 Run 走原有 `FinishRun`/`FailRun`，已保存 Run 的 GET 和重放仍只读快照，不调用 MCP。当前没有公开 MCP Token 兑换接口或 Agent MCP Client 配置面板。
 
 ### 未实现
 
-- 文档、Git 提交、错误日志迁移到 MCP（第三阶段）
+- Agent 的 Git 提交、错误日志路径迁移到 MCP（仍为本地）
 - 公开 Token 签发 API、MCP 会话复用、断开重连和事件恢复
 - `stdio`、旧版 HTTP+SSE 或任意出站地址
 - OAuth、Token 撤销、完整 SSRF 攻防
 
 ### 当前验证状态
 
-在 IDE 中直接运行 `internal/httpapi/mcp_debug_test.go` 的 `TestMCPAgentDebugFlow`：真实登录和 JWT、Agent、回环 MCP SDK、工具查询、Run 快照和重放。身份、工单、持久化和对话模型使用 Fake，无需数据库或手动启动服务。
+可从 `cmd/server/mcp_research_integration_test.go` 的 `TestMCPResearchDebugFlow` 调试双进程链路。`auto` 依次检索文档、查询 Issue；`documents` 校验引用坐标。测试还覆盖受控 Client 直调 Git 和日志，以及 MCP 停服后的本地工具、历史读取和幂等重放。数据库、临时 Git 仓库、API 和 MCP 进程是真实的，对话与 Embedding 使用 HTTP Fake。无需数据库的 Issue 流程见 `internal/httpapi` 的 `TestMCPAgentDebugFlow`。
 
 正式进程回归使用临时回环端口、合成 Issue 和随机隔离 schema，覆盖缺密钥/数据库不可达/迁移失败、工具发现与查询、团队隔离、角色降级、批准失效、成员移除、API JWT 拒绝及 SIGTERM 退出。可重跑：
 
@@ -957,7 +961,7 @@ env -u GOROOT GOTOOLCHAIN=local \
   -run 'TestMCP|TestIntegrationIssueLifecycle' -count=1 -v -timeout=3m
 ```
 
-第二阶段 `TestIntegrationIssueLifecycle` 使用真实 API 与 MCP 子进程、本机隔离 PostgreSQL 和 Fake 对话模型，覆盖仅重启 API 不改变批准、MCP 停止时的新请求失败、历史查询与重放、本地工具以及重新批准。未配置 `DATABASE_TEST_URL` 时外部数据库用例 Skip，不计通过。实际结果见[阶段记录](z_docs/plan/week5-stage2-agent-mcp-integration.md)，不代表真实模型或整周验收。
+第三阶段还使用真实 API + MCP 子进程、隔离 PostgreSQL 和 Fake 对话/Embedding，验证 Issue 生命周期、文档答案、文档搜索和文档质量采集；文档检索已不再使用 API 本地 Searcher。未配置 `DATABASE_TEST_URL` 时外部数据库用例 Skip，不计通过。实际结果见[第二阶段记录](z_docs/plan/week5-stage2-agent-mcp-integration.md)和[第三阶段记录](z_docs/plan/week5-stage3-research-tools.md)，不代表真实模型或整周验收。
 
 ## 退出
 

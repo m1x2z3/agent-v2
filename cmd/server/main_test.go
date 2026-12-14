@@ -17,8 +17,8 @@ import (
 	"agent-v2/internal/config"
 	"agent-v2/internal/embedding"
 	"agent-v2/internal/llm"
+	"agent-v2/internal/mcpclient"
 	"agent-v2/internal/store"
-	"agent-v2/internal/tool"
 )
 
 func agentBuildConfig(url string) config.Config {
@@ -111,38 +111,29 @@ func TestBuildAgentDoesNotProbeDependencies(t *testing.T) {
 	}
 }
 
-func TestBuildAgentRejectsInvalidSearchConfiguration(t *testing.T) {
+func TestBuildAgentDoesNotDependOnLocalSearchConfiguration(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	for _, field := range []string{"store", "model", "digest", "dimensions", "url", "timeout", "embedding timeout"} {
-		t.Run(field, func(t *testing.T) {
-			cfg := agentBuildConfig("http://127.0.0.1:1")
-			st := &store.Store{}
-			switch field {
-			case "store":
-				st = nil
-			case "model":
-				cfg.Embedding.Model = "private-model"
-			case "digest":
-				cfg.Embedding.Digest = strings.Repeat("b", 64)
-			case "dimensions":
-				cfg.Embedding.Dimensions = 768
-			case "url":
-				cfg.Embedding.BaseURL = "https://private-host"
-			case "timeout":
-				cfg.DocumentSearchTimeout = 0
-			case "embedding timeout":
-				cfg.Embedding.Timeout = 0
-			}
-			runner, err := buildAgentWithMCP(t.Context(), cfg, st, testBuildIdentity(t), testMCPConfig("127.0.0.1:1"), logger)
-			if runner != nil || err == nil || strings.Contains(err.Error(), "private-") {
-				t.Fatal("invalid search configuration accepted or leaked")
-			}
-		})
+	cfg := agentBuildConfig("http://127.0.0.1:1")
+	cfg.Embedding.Model = "private-invalid"
+	cfg.Embedding.BaseURL = "https://private-host"
+	cfg.DocumentSearchTimeout = 0
+	runner, err := buildAgentWithMCP(t.Context(), cfg, &store.Store{}, testBuildIdentity(t), testMCPConfig("127.0.0.1:1"), logger)
+	if err != nil || runner == nil {
+		t.Fatalf("API should not construct or validate a local document searcher: %v", err)
 	}
 }
 
-func TestBuildAgentWiresSearchDependency(t *testing.T) {
-	var modelCalls, searchCalls atomic.Int32
+func TestBuildAgentRoutesDocumentSearchToMCP(t *testing.T) {
+	var remoteCalls atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" || r.Header.Get("Authorization") == "" {
+			t.Error("未收到带委派凭证的 MCP 请求")
+		}
+		remoteCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer remote.Close()
+	var modelCalls, localSearchCalls atomic.Int32
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/chat/completions":
@@ -152,7 +143,7 @@ func TestBuildAgentWiresSearchDependency(t *testing.T) {
 			case 2:
 				content = `{"action":"call_tool","tool_name":"search_project_docs","arguments":{"query":"private-query"}}`
 			default:
-				t.Error("model continued after search failure")
+				t.Error("model continued after MCP tool failure")
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
@@ -160,7 +151,7 @@ func TestBuildAgentWiresSearchDependency(t *testing.T) {
 				"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": content}}},
 			})
 		case "/api/tags":
-			searchCalls.Add(1)
+			localSearchCalls.Add(1)
 			w.WriteHeader(http.StatusTooManyRequests)
 		default:
 			t.Error("unexpected upstream request")
@@ -170,25 +161,21 @@ func TestBuildAgentWiresSearchDependency(t *testing.T) {
 	defer fake.Close()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := agentBuildConfig(fake.URL)
-	cfg.DocumentModelAccessAllowlist = testModelAccessAllowlist(t)
-	runner, err := buildAgentWithMCP(t.Context(), cfg, &store.Store{}, testBuildIdentity(t), testMCPConfig(fake.Listener.Addr().String()), logger)
+	runner, err := buildAgentWithMCP(t.Context(), cfg, &store.Store{}, testBuildIdentity(t), testMCPConfig(remote.Listener.Addr().String()), logger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 供应商身份查询在访问 Store 前失败，能以零数据库依赖证明 server 的真实接线。
 	ctx, err := auth.WithIdentity(context.Background(), auth.CurrentIdentity{
-		UserID: "user-1", Username: "tester",
+		UserID: "user-1", Username: "tester", ExpiresAt: time.Now().Add(time.Minute),
 		Membership: store.Membership{TenantID: "local", TenantName: "team", Role: store.RoleDeveloper},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	result, err := runner.Run(ctx, "请检索文档")
-	var modelErr *embedding.Error
-	if !errors.Is(err, tool.ErrToolFailed) || !errors.As(err, &modelErr) ||
-		modelErr.Code != embedding.CodeRateLimited || modelCalls.Load() != 2 || searchCalls.Load() != 1 ||
+	if !errors.Is(err, mcpclient.ErrRemoteCall) || remoteCalls.Load() != 1 || modelCalls.Load() != 2 || localSearchCalls.Load() != 0 ||
 		result.Answer.Answer != "" || result.ToolCalls != nil {
-		t.Fatal("server did not wire the configured searcher or failed to stop after tool failure")
+		t.Fatalf("document search did not route exclusively to MCP: %v", err)
 	}
 }
 

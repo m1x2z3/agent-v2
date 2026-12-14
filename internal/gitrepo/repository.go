@@ -331,7 +331,7 @@ func parseCommitRecords(out []byte, limit int) ([]Commit, error) {
 	commits := make([]Commit, 0, count)
 	for i := 0; i < len(fields); i += 3 {
 		id, subject, rawTime := fields[i], fields[i+1], fields[i+2]
-		if !validCommitID(id) || !validCommitSubject(subject) {
+		if !ValidCommitSummary(id, subject) {
 			return nil, ErrInvalidCommitData
 		}
 		committedAt, err := time.Parse(time.RFC3339, rawTime)
@@ -350,8 +350,9 @@ func validCommitID(value string) bool {
 	return len(value) == 40 && strings.Trim(value, "0123456789abcdef") == ""
 }
 
-func validCommitSubject(value string) bool {
-	if len(value) > maxCommitSubjectBytes || !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
+// ValidCommitSummary 让本地 Git 解析与 MCP 返回的提交摘要遵守同一字段限制。
+func ValidCommitSummary(id, value string) bool {
+	if !validCommitID(id) || len(value) > maxCommitSubjectBytes || !utf8.ValidString(value) {
 		return false
 	}
 	for _, r := range value {

@@ -58,14 +58,17 @@ func TestMCPWireContract(t *testing.T) {
 		{"expires", discover, ErrExpiredCredential},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			property := map[string]any{"type": "string"}
+			var schema map[string]any
+			if err := json.Unmarshal(tool.GetIssueInputSchema(), &schema); err != nil {
+				t.Fatal(err)
+			}
+			property := schema["properties"].(map[string]any)["issue_id"].(map[string]any)
 			switch tc.name {
 			case "wrong-type":
 				property["type"] = "integer"
 			case "param-header":
 				property["x-mcp-header"] = "Fixture"
 			}
-			schema := map[string]any{"type": "object", "properties": map[string]any{"issue_id": property}, "required": []string{"issue_id"}, "additionalProperties": false}
 			srv := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
 			srv.AddTool(&mcp.Tool{Name: tool.NameGetIssue, InputSchema: schema}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: notFound}}}, nil
@@ -195,17 +198,21 @@ func TestIssueCatalogAndResult(t *testing.T) {
 		nil, {}, {Tools: []*mcp.Tool{nil}}, {Tools: make([]*mcp.Tool, 33)},
 		{NextCursor: "next"}, {Tools: []*mcp.Tool{{Name: "other"}}},
 	} {
-		if !errors.Is(validateCatalog(page), ErrToolCatalog) {
+		if !errors.Is(validateCatalogFor(page, tool.NameGetIssue), ErrToolCatalog) {
 			t.Fatal("非法目录被接受")
 		}
 	}
 	text := &mcp.TextContent{Text: notFound}
+	validate, err := bindResultValidator(tool.NameGetIssue, "team", []byte(issueArgs))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, bad := range []*mcp.CallToolResult{
 		nil, {}, {Content: []mcp.Content{text, text}}, {Content: []mcp.Content{&mcp.ImageContent{}}},
 		{Content: []mcp.Content{text}, StructuredContent: map[string]any{"found": true}},
 		{Content: []mcp.Content{&mcp.TextContent{Text: `{"error":{"code":"UNKNOWN","code":"UNAUTHENTICATED","message":"fixture"}}`}}, IsError: true},
 	} {
-		if _, err := convertCallResult(bad, "team", "ISSUE-001"); !errors.Is(err, ErrInvalidRemoteResult) {
+		if _, err := convertSelectedResult(bad, tool.NameGetIssue, validate); !errors.Is(err, ErrInvalidRemoteResult) {
 			t.Fatal("非法结果被接受")
 		}
 	}
@@ -218,7 +225,7 @@ func TestIssueCatalogAndResult(t *testing.T) {
 	} {
 		raw := fmt.Sprintf(`{"error":{"code":%q,"message":"private-fixture"}}`, code)
 		result := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: raw}}, IsError: true}
-		if out, err := convertCallResult(result, "team", "ISSUE-001"); !errors.Is(err, want) || len(out) != 0 || strings.Contains(err.Error(), "private-fixture") {
+		if out, err := convertSelectedResult(result, tool.NameGetIssue, validate); !errors.Is(err, want) || len(out) != 0 || strings.Contains(err.Error(), "private-fixture") {
 			t.Fatalf("错误分类 %s: %v", code, err)
 		}
 	}

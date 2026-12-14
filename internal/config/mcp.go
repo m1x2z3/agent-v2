@@ -17,7 +17,7 @@ const (
 	defaultMCPAddr        = "127.0.0.1:18081"
 	defaultMCPJWTIssuer   = "agent-v2-mcp"
 	defaultMCPJWTAudience = "agent-v2-mcp"
-	defaultMCPCallTimeout = 30 * time.Second
+	defaultMCPCallTimeout = 120 * time.Second
 	maxMCPCallTimeout     = 5 * time.Minute
 )
 

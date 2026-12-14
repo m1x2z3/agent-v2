@@ -32,11 +32,15 @@ func NewMCPDelegation(identity *IdentityService, tokenManager *MCPTokenManager) 
 	return &MCPDelegation{identity: identity, tokenManager: tokenManager}, nil
 }
 
-// DelegateGetIssue 为一次 get_issue 远端调用签发专用凭证。
+// DelegateTool 为一次固定 MCP 工具调用签发专用凭证。
+// operation 必须是本阶段四个只读操作之一；它不是模型参数，也不改变 Token 声明。
 // 流程：检查登录期限 -> 查库复查当前身份 -> 再次校验剩余期限 -> 重新授权 ->
 // 用同一 now 按 min(now+5m, 原登录 exp) 签发。任何失败都不返回部分凭证。
-func (d *MCPDelegation) DelegateGetIssue(ctx context.Context) (MCPDelegatedToken, error) {
+func (d *MCPDelegation) DelegateTool(ctx context.Context, operation Operation) (MCPDelegatedToken, error) {
 	if d == nil || d.identity == nil || !d.tokenManager.ready() {
+		return MCPDelegatedToken{}, ErrMCPDelegation
+	}
+	if !delegatableMCPOperation(operation) {
 		return MCPDelegatedToken{}, ErrMCPDelegation
 	}
 	if ctx == nil {
@@ -71,7 +75,7 @@ func (d *MCPDelegation) DelegateGetIssue(ctx context.Context) (MCPDelegatedToken
 	if err != nil {
 		return MCPDelegatedToken{}, err
 	}
-	if _, err := Authorize(rechecked, OperationGetIssue); err != nil {
+	if _, err := Authorize(rechecked, operation); err != nil {
 		return MCPDelegatedToken{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -87,4 +91,20 @@ func (d *MCPDelegation) DelegateGetIssue(ctx context.Context) (MCPDelegatedToken
 		return MCPDelegatedToken{}, err
 	}
 	return MCPDelegatedToken{AccessToken: token, ExpiresAt: expiresAt}, nil
+}
+
+// DelegateGetIssue 保留第二阶段调用入口；新 Client 按工具选择 DelegateTool。
+func (d *MCPDelegation) DelegateGetIssue(ctx context.Context) (MCPDelegatedToken, error) {
+	return d.DelegateTool(ctx, OperationGetIssue)
+}
+
+// delegatableMCPOperation 只接受本阶段四个固定只读工具操作；
+// 其他 Operation（包括运行 Agent、导入、种子、团队管理）一律拒绝。
+func delegatableMCPOperation(operation Operation) bool {
+	switch operation {
+	case OperationSearchDocuments, OperationGetIssue, OperationListRecentCommits, OperationSearchErrorLogs:
+		return true
+	default:
+		return false
+	}
 }
