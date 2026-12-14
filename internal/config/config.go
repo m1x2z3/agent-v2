@@ -294,14 +294,19 @@ func stringValue(key string, dotenvValues map[string]string, fallback string) st
 
 // httpAddrValue 在任何外部连接前限制服务只能监听本机回环地址。
 func httpAddrValue(dotenvValues map[string]string) (string, error) {
-	raw := stringValue(envHTTPAddr, dotenvValues, defaultHTTPAddr)
+	return loopbackAddrValue(envHTTPAddr, dotenvValues, defaultHTTPAddr)
+}
+
+// loopbackAddrValue 供 API 与 MCP 监听地址共用，错误只引用配置项名。
+func loopbackAddrValue(key string, dotenvValues map[string]string, fallback string) (string, error) {
+	raw := stringValue(key, dotenvValues, fallback)
 
 	// 直接解析数字 IP 与端口，不执行 DNS 或服务名解析，避免主机名解析结果
 	// 改变监听范围。回环地址不需要 zone；端口 0 保留系统分配临时端口的语义。
 	addr, err := netip.ParseAddrPort(raw)
 	if err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" {
 		// 标准库解析错误会包含原配置值，只返回字段与约束，不回显误填的敏感内容。
-		return "", fmt.Errorf("config: %s must be a loopback IP address and numeric port (0-65535), without a zone", envHTTPAddr)
+		return "", fmt.Errorf("config: %s must be a loopback IP address and numeric port (0-65535), without a zone", key)
 	}
 	return raw, nil
 }

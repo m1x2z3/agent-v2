@@ -8,6 +8,8 @@
 
 第六阶段当前验证：总体审查发现的写接口查询串未拒绝、并发测试随机失败、关键测试缺口和文档状态矛盾已整改。原并发用例连续 50 次、新增契约/锁用例连续 10 轮通过；带/不带隔离 PostgreSQL 的全量普通与 race、vet、构建及格式检查通过。真实进程验收使用 PostgreSQL 17.12 和 Fake 模型，覆盖重启持久化、权限变化及私有资源隔离。开发库未迁移，未创建真实账号，未调用真实模型；第四周整体验收仍待 Owner 确认。
 
+第五周第一阶段“最小 MCP Server”第 1～9 步已实现。独立审查发现的协议错误回显、请求取消传播和验收测试缺口已修复，自检通过，待复审与 Owner 确认。正式回归包含真实 MCP 子进程、SDK 客户端和隔离 PostgreSQL。当前 Server **尚未接入 Agent**，也没有 Token 签发 CLI/HTTP 接口；第五周整体尚未闭环。
+
 本机导入、检索和 smoke CLI 从进程环境读取 `AGENT_ACCESS_TOKEN`，验签并检查当前团队及角色，仍只面向可信本机操作者。原七项业务进程验收已恢复条件执行：普通进程用例需要 `DATABASE_TEST_URL`，真实模型用例还需对应显式开关；未启用的 Skip 不计通过。
 
 日志完整流程可在 IDE 中 Debug `cmd/server/error_logs_integration_test.go` 的 `TestErrorLogsAgentDebugFlow`。先将 `DATABASE_TEST_URL` 设置为专用测试 PostgreSQL 地址（需要 public.vector 0.8.7，不使用开发库）；测试创建并清理隔离 schema，串联真实登录、种子、批准配置、工具、Fake 模型、Run 保存与快照回放。未设置该变量时明确 Skip。
@@ -173,6 +175,24 @@ Duration 解析失败或不大于 0 时，进程输出错误并以非零状态�
 `internal/auth/login.go` 通过 HTTP 串联输入校验、共享登录保护、Store 账号读取、真实密码验证、团队选择和 Token 签发。账号不存在时执行占位哈希；账号不存在、禁用或密码错误统一拒绝。密码通过后才读取本人团队，单团队自动选择，多团队未选择时返回选项且不签发，选择未加入的团队则拒绝。每次业务入口和工具执行前重新查验身份，不把登录时快照当成持续有效的权限。
 
 `internal/auth/identity.go` 的 `IdentityService.Authenticate` 先验签，再用签名中的用户/团队 ID 查询当前身份。账号不存在或禁用时拒绝认证，成员关系缺失时拒绝团队访问；成功返回数据库当前用户名、团队及角色，不缓存、不刷新 Token。恢复账号或成员关系后，未过期旧凭证可按当前状态恢复使用。该服务已接入 `/auth/me`，仅返回本次查询快照，不中断在途业务；生命周期单测、race 和真实进程验收已通过。
+
+
+### MCP 配置
+
+独立 MCP Server 只显式读取以下配置；不会把 API JWT 配置当作 MCP 凭证，也不要求 MCP 进程持有 `AUTH_JWT_SECRET`。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MCP_ADDR` | `127.0.0.1:18081` | 仅数字回环 IP 与端口；不使用 `HTTP_ADDR` 回退。 |
+| `MCP_JWT_SECRET` | 无 | 32 字节标准 Base64；空值启动失败，不能用空密钥关闭鉴权。 |
+| `MCP_JWT_ISSUER` | `agent-v2-mcp` | MCP 专用 Issuer。 |
+| `MCP_JWT_AUDIENCE` | `agent-v2-mcp` | MCP 专用 Audience。 |
+
+同一配置来源中的 MCP/API 密钥、Issuer、Audience 必须分别不同。MCP Token 最大有效期 5 分钟；API JWT 与 MCP JWT 不能互相接受。生成密钥示例：
+
+```bash
+openssl rand -base64 32   # 只写入本机环境或 .env，不提交
+```
 
 ### 登录接口
 
@@ -822,6 +842,89 @@ HTTP/1.1 200 OK
 生产业务请求在认证前建立整请求预算，认证、body 读取和业务共享剩余时间；请求头另受 `HTTP_READ_HEADER_TIMEOUT` 约束。
 
 `AGENT_REQUEST_TIMEOUT` 是单个 `POST /agent` 或创建 Run 的整请求上限，默认 `15m`：覆盖默认配置下 10 次模型调用 × 30s 加 6 次检索 × 90s，并留出余量。所有轮次共享预算，不在每轮重置；显式环境配置和本地 `.env` 的原值仍优先生效。超过后返回 504 并取消在途的模型/工具工作。该上限同时约束**请求体读取**（连接级读超时），慢速上传的 body 不会无限期占住请求。单次模型调用仍受 `LLM_TIMEOUT` 独立约束。Run 收尾使用脱离请求取消、受 `DATABASE_TIMEOUT` 约束的数据库操作。四个 GET 使用独立的 `DATABASE_TIMEOUT`，不执行 Agent。搜索自身超时或 Embedding 429 属于工具失败，返回 `502 AGENT_FAILED`，不是对话模型限流。
+
+
+## 独立 MCP Server（第一阶段）
+
+独立进程只提供 MCP 协议入口，不接入现有 `/agent`。它用于让后续 Agent 通过 MCP 使用研发工具；当前阶段只暴露 `get_issue`。
+
+### 启动
+
+```bash
+MCP_JWT_SECRET="$(openssl rand -base64 32)" \
+MCP_ADDR=127.0.0.1:18081 \
+DATABASE_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
+env -u GOROOT GOTOOLCHAIN=local \
+/Users/mengxiangzhi/sdk/go1.25.1/bin/go run -mod=readonly ./cmd/mcp-server
+```
+
+启动顺序：
+
+```text
+MCP 配置校验
+→ MCP 专用验签器
+→ PostgreSQL 连接
+→ 0001～0009 迁移
+→ IdentityService / Issue Reader / get_issue
+→ 监听 MCP_ADDR
+```
+
+数据库连接或迁移失败时不会开始监听；SIGINT/SIGTERM 会优雅退出并释放连接池。日志不输出 DSN、密钥或 Token。
+
+### 协议边界
+
+- 端点只有 `POST /mcp`；其它路径返回 404。
+- Streamable HTTP，无状态、JSON 响应；不建立 SSE 会话。
+- 请求体上限 256 KiB；认证、协议处理和工具执行共享 30 秒预算，连接读写也有期限；工具输出沿用既有 64 KiB 上限。
+- SDK 响应经过 512 KiB 有界缓冲：成功结果不变，协议错误仅返回关联 ID、错误码与固定安全文案，不回显参数或原始诊断。
+- 已接受的新旧协议均将 HTTP 取消及期限传到工具依赖；断连后不继续无期限执行查询。
+- `tools/list` 只返回 `get_issue`。
+- `get_issue` 参数只有 `{"issue_id":"ISSUE-001"}`，不接受用户、团队、数据源或 URL。
+- 未找到返回 `found=false`；未批准、角色不足和查询故障分别返回稳定错误，不返回正文。
+
+### 鉴权
+
+每个 `/mcp` 请求都必须带：
+
+```http
+Authorization: Bearer <MCP JWT>
+```
+
+服务端会重新验签并查询当前用户、团队和成员关系；角色不使用登录时快照。API JWT、过期 Token、禁用账号和已移除成员均被拒绝。有效的其他团队 Token 只查询其所属团队，不能读取当前团队 Issue。
+
+当前阶段**没有**公开 Token 签发接口或 CLI；测试 Token 只能由阶段测试使用 `auth.NewMCPTokenManager(...).Sign(...)` 生成，不能把 MCP 密钥提交到仓库。
+
+`get_issue` 仍要求：
+
+1. 当前团队存在已导入的 Issue；
+2. 当前用户为 Developer、Maintainer 或 Admin；
+3. `ISSUE_MODEL_ACCESS_ALLOWLIST` 已按团队、编号和实际内容哈希批准；
+4. Issue 查询、内容哈希和外发检查均成功。
+
+未配置批准列表时 `tools/list` 仍公布静态工具，实际调用未批准内容会失败。
+
+### 未实现
+
+- Agent 通过 MCP 调用工具（第二阶段）
+- 文档、Git 提交、错误日志 MCP 工具
+- MCP Client、Token 签发 API、断开重连和事件恢复
+- `stdio`、旧版 HTTP+SSE 或任意出站地址
+- OAuth、Token 撤销、完整 SSRF 攻防
+
+### 当前验证状态
+
+2026-12-14 修复自检通过：带隔离 PostgreSQL 的全量普通测试、无数据库全量 race、带数据库 MCP 专项 race、MCP 连续 20 轮、vet、build 和格式检查。数据库验证仅覆盖本机 PostgreSQL 17.12 / pgvector 0.8.7；未调用模型，未迁移开发库，待独立复审。
+
+正式进程回归使用临时回环端口、合成 Issue 和随机隔离 schema，覆盖缺密钥/数据库不可达/迁移失败、工具发现与查询、团队隔离、角色降级、批准失效、成员移除、API JWT 拒绝及 SIGTERM 退出。可重跑：
+
+```bash
+DATABASE_TEST_URL='postgres://127.0.0.1:5432/agent_v2_test?sslmode=disable' \
+env -u GOROOT GOTOOLCHAIN=local \
+/Users/mengxiangzhi/sdk/go1.25.1/bin/go test -mod=readonly -race \
+  ./cmd/mcp-server ./internal/mcpserver -count=1 -v -timeout=90s
+```
+
+未配置 `DATABASE_TEST_URL` 时，真实数据库生命周期及迁移失败测试明确 Skip；启动配置失败测试仍运行。Skip 不计通过，以上结果不代表 Agent 已接入或整周验收。
 
 ## 退出
 
