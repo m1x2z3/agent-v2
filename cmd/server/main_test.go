@@ -30,11 +30,42 @@ func agentBuildConfig(url string) config.Config {
 			Dimensions: 1024, Timeout: time.Second,
 		},
 		DocumentSearchTimeout: time.Minute,
-		// Issue Reader 使用数据库单次预算；Git Reader 使用 Git 预算。
 		// 测试夹具给出正超时，不连接数据库、不读取仓库。
 		Database:              store.Config{Timeout: time.Second},
 		GitReadTimeout:        time.Second,
 		ErrorLogSearchTimeout: time.Second,
+	}
+}
+
+func testMCPConfig(addr string) config.MCPClientConfig {
+	return config.MCPClientConfig{
+		Addr: addr, CallTimeout: time.Second,
+		JWT: auth.MCPJWTConfig{Secret: restartMCPSecret, Issuer: restartMCPIssuer, Audience: restartMCPAud},
+	}
+}
+
+func testBuildIdentity(t *testing.T) *auth.IdentityService {
+	t.Helper()
+	tokens, err := auth.NewTokenManager(auth.JWTConfig{Secret: authenticationTestSecret, Issuer: "test", Audience: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := auth.NewIdentityService(testIdentityStore{}, tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return identity
+}
+
+func TestRunRejectsMissingMCPBeforeDatabase(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("AUTH_JWT_SECRET", authenticationTestSecret)
+	t.Setenv("LLM_API_KEY", "synthetic")
+	t.Setenv("MCP_JWT_SECRET", "")
+	t.Setenv("DATABASE_URL", "invalid-database")
+	err := run(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil || !strings.Contains(err.Error(), "MCP_JWT_SECRET") {
+		t.Fatalf("未在连接数据库前拒绝缺失的 MCP 配置: %v", err)
 	}
 }
 
@@ -67,14 +98,14 @@ func TestBuildAgentDoesNotProbeDependencies(t *testing.T) {
 	defer fake.Close()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := agentBuildConfig(fake.URL)
-	runner, err := buildAgent(context.Background(), cfg, &store.Store{}, nil, logger)
+	runner, err := buildAgentWithMCP(t.Context(), cfg, &store.Store{}, testBuildIdentity(t), testMCPConfig(fake.Listener.Addr().String()), logger)
 	if err != nil || runner == nil || calls.Load() != 0 {
 		t.Fatal("construction probed external dependencies")
 	}
 	// 无 Key 时甚至不校验 Searcher 的模型身份或 Store，健康与查询不依赖它。
 	cfg.LLM.APIKey = " \t "
 	cfg.Embedding.Model = "private-invalid"
-	runner, err = buildAgent(context.Background(), cfg, nil, nil, logger)
+	runner, err = buildAgentWithMCP(t.Context(), cfg, nil, nil, config.MCPClientConfig{}, logger)
 	if err != nil || runner != nil || calls.Load() != 0 {
 		t.Fatal("unconfigured agent constructed a searcher")
 	}
@@ -102,7 +133,7 @@ func TestBuildAgentRejectsInvalidSearchConfiguration(t *testing.T) {
 			case "embedding timeout":
 				cfg.Embedding.Timeout = 0
 			}
-			runner, err := buildAgent(context.Background(), cfg, st, nil, logger)
+			runner, err := buildAgentWithMCP(t.Context(), cfg, st, testBuildIdentity(t), testMCPConfig("127.0.0.1:1"), logger)
 			if runner != nil || err == nil || strings.Contains(err.Error(), "private-") {
 				t.Fatal("invalid search configuration accepted or leaked")
 			}
@@ -140,7 +171,7 @@ func TestBuildAgentWiresSearchDependency(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := agentBuildConfig(fake.URL)
 	cfg.DocumentModelAccessAllowlist = testModelAccessAllowlist(t)
-	runner, err := buildAgent(context.Background(), cfg, &store.Store{}, testRechecker{}, logger)
+	runner, err := buildAgentWithMCP(t.Context(), cfg, &store.Store{}, testBuildIdentity(t), testMCPConfig(fake.Listener.Addr().String()), logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,12 +192,12 @@ func TestBuildAgentWiresSearchDependency(t *testing.T) {
 	}
 }
 
-type testRechecker struct{}
+type testIdentityStore struct{}
 
-func (testRechecker) Recheck(context.Context) (auth.CurrentIdentity, error) {
-	return auth.CurrentIdentity{
+func (testIdentityStore) GetUserIdentity(context.Context, string, string) (store.UserIdentity, error) {
+	return store.UserIdentity{
 		UserID: "user-1", Username: "tester",
-		Membership: store.Membership{TenantID: "local", TenantName: "team", Role: store.RoleDeveloper},
+		Membership: &store.Membership{TenantID: "local", TenantName: "team", Role: store.RoleDeveloper},
 	}, nil
 }
 

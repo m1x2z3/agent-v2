@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,7 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"agent-v2/internal/config"
 	"agent-v2/internal/issue"
@@ -47,6 +52,9 @@ func (m *issueProcessModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.requests = append(m.requests, string(body))
 	m.calls++
 	decision, _ := json.Marshal(map[string]any{"action": "call_tool", "tool_name": "get_issue", "arguments": map[string]string{"issue_id": m.id}})
+	if m.id == "" {
+		decision = []byte(`{"action":"call_tool","tool_name":"get_current_time","arguments":{}}`)
+	}
 	replies := []string{`{"summary":"合成工单查询"}`, string(decision), `{"action":"answer"}`, `{"answer":"已完成合成工单查询。"}`}
 	if m.step >= len(replies) {
 		http.Error(w, "unexpected model call", 500)
@@ -124,7 +132,9 @@ func TestIntegrationIssueLifecycle(t *testing.T) {
 	t.Cleanup(upstream.Close)
 	item := issue.DemoIssues("local")[0]
 	serverBinary := buildRestartServer(t)
-	process := startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, issueProcessApproval(t, item))
+	mcpBinary := buildMCPRestartServer(t)
+	mcp := startMCPTestProcess(t, mcpBinary, isolated, issueProcessApproval(t, item))
+	process := startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, "MCP_ADDR="+mcp.addr)
 	owner := newAuthorizedRestartAPI(t, process.url, fixtures)
 	seedBinary := filepath.Join(t.TempDir(), "issues-seed")
 	build := exec.CommandContext(t.Context(), restartGo, "build", "-race", "-o", seedBinary, "../issues-seed")
@@ -214,7 +224,7 @@ func TestIntegrationIssueLifecycle(t *testing.T) {
 	}
 
 	process.stop(t)
-	process = startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, issueProcessApproval(t, item))
+	process = startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, "MCP_ADDR="+mcp.addr)
 	owner.url = process.url
 	owner.request(t, "GET", "/runs/"+runID, "", nil, 200)
 	owner.request(t, "POST", path, "issue-success-key", payload, 200)
@@ -264,9 +274,48 @@ func TestIntegrationIssueLifecycle(t *testing.T) {
 		t.Fatal("failed replay executed Agent")
 	}
 
-	// 新批准必须经重启加载；旧白名单不会随数据库修改而自动更新。
+	// 仅 API 持有新批准时仍应拒绝，不能绕过正在运行的 MCP 进程。
 	process.stop(t)
-	process = startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, issueProcessApproval(t, current))
+	process = startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, issueProcessApproval(t, current), "MCP_ADDR="+mcp.addr)
+	owner.url = process.url
+	model.selectIssue("ISSUE-001")
+	owner.request(t, "POST", "/agent", "", payload, 403)
+	if _, requests := model.snapshot(); strings.Contains(requests, changed) {
+		t.Fatal("仅重启 API 不能改变外发批准")
+	}
+
+	// 此时 API 有新批准且数据存在，停掉 MCP 后仍须失败，不能本地回退。
+	mcp.stop(t)
+	count, _ = model.snapshot()
+	owner.request(t, "GET", "/runs/"+runID, "", nil, 200)
+	replayed := owner.request(t, "POST", path, "issue-success-key", payload, 200)
+	if now, _ := model.snapshot(); now != count || replayed["run_id"] != runID || replayed["created"] != false {
+		t.Fatal("MCP 停止后历史查询或重放触发了新执行")
+	}
+	model.selectIssue("ISSUE-001")
+	owner.request(t, "POST", "/agent", "", payload, 502)
+	model.selectIssue("ISSUE-001")
+	offline := owner.request(t, "POST", path, "issue-offline-key", payload, 502)
+	offlineRun, err := fixtures.GetRunResult(t.Context(), "local", "user-1", restartString(t, offline, "run_id"))
+	if err != nil || offlineRun.Run.Status != store.RunStatusFailed || offlineRun.Run.ErrorCode != "AGENT_FAILED" ||
+		len(offlineRun.ToolCalls) != 0 || offlineRun.Answer != "" {
+		t.Fatal("MCP 停止时 Run 未正确失败")
+	}
+	if now, requests := model.snapshot(); now != count+4 || strings.Contains(requests, changed) {
+		t.Fatal("MCP 失败后仍调用回答模型或泄露内容")
+	}
+	owner.request(t, "GET", "/auth/me", "", nil, 200)
+	model.selectIssue("")
+	localRun := owner.request(t, "POST", path, "offline-local-key", payload, 201)
+	local, err := fixtures.GetRunResult(t.Context(), "local", "user-1", restartString(t, localRun, "run_id"))
+	if err != nil || len(local.ToolCalls) != 1 || local.ToolCalls[0].ToolName != "get_current_time" {
+		t.Fatal("MCP 停止时本地工具不可用")
+	}
+
+	// 仅在 MCP 加载新批准后放行，API 不再提供任何 Issue 白名单。
+	process.stop(t)
+	mcp = startMCPTestProcess(t, mcpBinary, isolated, issueProcessApproval(t, current))
+	process = startRestartServer(t, &children, serverBinary, isolated, upstream.URL, restartKey, restartModel, "MCP_ADDR="+mcp.addr)
 	owner.url = process.url
 	model.selectIssue("ISSUE-001")
 	owner.request(t, "POST", "/agent", "", payload, 200)
@@ -347,5 +396,98 @@ func TestIntegrationIssueLifecycle(t *testing.T) {
 		if overflow || restartLogSafety(logs, []string{owner.token, foreign.token, authenticationTestPassword, isolated, item.Description, item.Title, changed, "查询合成工单", "issue-success-key", "issue-denied-key"}) != nil {
 			t.Fatal("Issue logs leaked sensitive data")
 		}
+	}
+}
+
+const (
+	restartMCPSecret = "bWNwLXRlc3Qtc2VjcmV0LW11c3QtYmUtMzItYnl0ZXM="
+	restartMCPIssuer = "restart-mcp"
+	restartMCPAud    = "restart-mcp"
+)
+
+type mcpTestProcess struct {
+	cmd  *exec.Cmd
+	addr string
+	logs bytes.Buffer
+	done chan struct{}
+	err  error
+}
+
+func buildMCPRestartServer(t *testing.T) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "mcp-server")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	build := exec.CommandContext(ctx, restartGo, "build", "-race", "-o", binary, "../mcp-server")
+	build.Env = append(os.Environ(), "GOROOT="+filepath.Dir(filepath.Dir(restartGo)))
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build MCP server: %v\n%s", err, output)
+	}
+	return binary
+}
+
+func startMCPTestProcess(t *testing.T, binary, dsn, allowlist string) *mcpTestProcess {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("reserve MCP port failed")
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal("release MCP port failed")
+	}
+	p := &mcpTestProcess{addr: addr, done: make(chan struct{})}
+	p.cmd = exec.Command(binary)
+	p.cmd.Dir = t.TempDir()
+	p.cmd.WaitDelay = 2 * time.Second
+	p.cmd.Env = []string{
+		"PATH=/usr/bin:/bin", "TZ=UTC", "GORACE=halt_on_error=1",
+		"DATABASE_URL=" + dsn, "MCP_ADDR=" + addr,
+		"MCP_JWT_SECRET=" + restartMCPSecret, "MCP_JWT_ISSUER=" + restartMCPIssuer, "MCP_JWT_AUDIENCE=" + restartMCPAud,
+		allowlist,
+	}
+	p.cmd.Stdout, p.cmd.Stderr = &p.logs, &p.logs
+	if err := p.cmd.Start(); err != nil {
+		t.Fatal("start MCP child failed")
+	}
+	t.Cleanup(func() { p.stop(t) })
+	go func() { p.err = p.cmd.Wait(); close(p.done) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return p
+		}
+		select {
+		case <-p.done:
+			t.Fatal("MCP child exited before readiness")
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("MCP readiness timed out")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (p *mcpTestProcess) stop(t *testing.T) {
+	t.Helper()
+	select {
+	case <-p.done:
+		return
+	default:
+	}
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		t.Error("send MCP SIGTERM failed")
+	}
+	select {
+	case <-p.done:
+	case <-time.After(8 * time.Second):
+		_ = p.cmd.Process.Kill()
+		<-p.done
+	}
+	if p.err != nil {
+		t.Errorf("MCP child exit: %v", p.err)
 	}
 }

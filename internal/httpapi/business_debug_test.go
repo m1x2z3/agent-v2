@@ -51,6 +51,11 @@ func (s *businessDebugStore) FinishRun(ctx context.Context, p store.FinishRunPar
 	if err == nil {
 		run.ConversationID = s.conversation.ID
 		s.saved = store.RunResult{Run: run, Answer: p.Answer}
+		for index, call := range p.ToolCalls {
+			s.saved.ToolCalls = append(s.saved.ToolCalls, store.ToolCall{
+				Sequence: index + 1, ToolName: call.ToolName, Arguments: call.Arguments, Output: call.Output,
+			})
+		}
 	}
 	return run, err
 }

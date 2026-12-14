@@ -469,6 +469,11 @@ func startRestartServer(t *testing.T, children *[]*restartProcess, binary, dsn, 
 		"TZ=UTC", "GORACE=halt_on_error=1",
 		"AUTH_JWT_SECRET=" + authenticationTestSecret, "AUTH_JWT_ISSUER=test", "AUTH_JWT_AUDIENCE=test",
 	}
+	if key != "" {
+		// 无模型时不注入 MCP 配置；有模型但不使用 Issue 时不启动 MCP。
+		p.cmd.Env = append(p.cmd.Env, "MCP_ADDR=127.0.0.1:1", "MCP_CALL_TIMEOUT=5s",
+			"MCP_JWT_SECRET="+restartMCPSecret, "MCP_JWT_ISSUER="+restartMCPIssuer, "MCP_JWT_AUDIENCE="+restartMCPAud)
+	}
 	// 只显式传入测试需要的配置，不继承本地 .env、代理或真实供应商凭据。
 	// exec.Cmd 对重复环境键使用最后一个值，允许超时夹具覆盖上面的默认预算。
 	p.cmd.Env = append(p.cmd.Env, overrides...)

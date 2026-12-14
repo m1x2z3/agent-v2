@@ -28,7 +28,8 @@ func TestTokenClaimsAndTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := m.Verify(token)
-	if err != nil || got != (TokenIdentity{"user-a", "team-a"}) {
+	if err != nil || got.UserID != "user-a" || got.TenantID != "team-a" ||
+		!got.ExpiresAt.Equal(time.Unix(now.Unix()+3600, 0).UTC()) {
 		t.Fatal("签发后验签失败")
 	}
 	// 用真实签名构造各种不合法 Claims，确保拒绝来自语义校验而非签名错误。
@@ -126,7 +127,7 @@ func TestTokenRestartEncodingAndRedaction(t *testing.T) {
 	if _, err := empty.Verify(token); !errors.Is(err, ErrTokenManager) {
 		t.Fatal(err)
 	}
-	for _, value := range []any{m, cfg, TokenIdentity{"private-user", "private-team"}, LoginInput{Username: "private-user", Password: testPassword}, LoginResult{AccessToken: token}, CurrentIdentity{UserID: "private-user"}} {
+	for _, value := range []any{m, cfg, TokenIdentity{UserID: "private-user", TenantID: "private-team"}, LoginInput{Username: "private-user", Password: testPassword}, LoginResult{AccessToken: token}, CurrentIdentity{UserID: "private-user"}} {
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)

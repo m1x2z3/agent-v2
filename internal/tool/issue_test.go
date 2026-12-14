@@ -30,6 +30,40 @@ type toolIssueApproval bool
 
 func (a toolIssueApproval) IsApproved(string, string, string) bool { return bool(a) }
 
+func TestValidateIssueToolOutput(t *testing.T) {
+	const missing = `{"schema_version":1,"data_source":"seed","found":false,"issue":null}`
+	item := issue.DemoIssues("local")[0]
+	item.Assignee = ""
+	raw, err := issueExecutor(t, &toolIssueStore{item: item}, true, nil).getIssue(t.Context(), []byte(`{"issue_id":"ISSUE-001"}`), "local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hit := string(raw)
+	for _, valid := range []string{missing, hit, missing + strings.Repeat(" ", maxIssueToolOutputBytes-len(missing))} {
+		if _, err := ValidateIssueToolOutput([]byte(valid), "local", item.IssueID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range []string{
+		strings.Replace(missing, `"found":false,`, "", 1),
+		strings.Replace(missing, `false`, `null`, 1),
+		strings.Replace(missing, `false`, `false,"found":false`, 1),
+		strings.Replace(missing, `"issue":null`, `"other":null`, 1),
+		missing + strings.Repeat(" ", maxIssueToolOutputBytes-len(missing)+1),
+		strings.Replace(hit, `"assignee":"",`, "", 1),
+		strings.Replace(hit, `"assignee":""`, `"assignee":null`, 1),
+		strings.Replace(hit, `"assignee"`, `"Assignee"`, 1),
+		strings.Replace(hit, `"content_hash":"`, `"content_hash":"x`, 1),
+	} {
+		if _, err := ValidateIssueToolOutput([]byte(bad), "local", item.IssueID); !errors.Is(err, ErrInvalidIssueOutput) {
+			t.Fatal("接受了非法业务结果")
+		}
+	}
+	if _, err := ValidateIssueToolOutput(raw, "local", "ISSUE-002"); !errors.Is(err, ErrInvalidIssueOutput) {
+		t.Fatal("返回了其他编号")
+	}
+}
+
 func issueExecutor(t *testing.T, db *toolIssueStore, approved bool, identity IdentityRechecker) *Executor {
 	t.Helper()
 	reader, err := issue.NewReader(db, toolIssueApproval(approved), time.Second)

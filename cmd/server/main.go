@@ -22,8 +22,8 @@ import (
 	"agent-v2/internal/errorlog"
 	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/httpapi"
-	"agent-v2/internal/issue"
 	"agent-v2/internal/llm"
+	"agent-v2/internal/mcpclient"
 	"agent-v2/internal/store"
 	"agent-v2/internal/tool"
 )
@@ -38,59 +38,56 @@ func main() {
 	}
 }
 
-// buildAgent 装配生产 Agent；模型未配置时返回 nil，认证与查询能力不受影响。
-//
-// 未配置模型时返回 nil（不构造模型客户端或检索器、不发起网络请求），
-// 执行接口返回 MODEL_NOT_CONFIGURED；认证与授权查询继续使用正式业务链路。
-func buildAgent(ctx context.Context, cfg config.Config, st *store.Store, identity tool.IdentityRechecker, logger *slog.Logger) (*agent.Agent, error) {
+// buildAgentWithMCP 装配生产自动 Agent：get_issue 通过独立 MCP，其他工具保留本地。
+// 调用方必须在模型配置存在时先校验 MCP 客户端配置；本函数不自动回退本地 Issue。
+func buildAgentWithMCP(ctx context.Context, cfg config.Config, st *store.Store, identity *auth.IdentityService, mcpConfig config.MCPClientConfig, logger *slog.Logger) (*agent.Agent, error) {
 	if strings.TrimSpace(cfg.LLM.APIKey) == "" {
 		logger.Info("model is not configured",
 			"effect", "POST /agent and POST /conversations/{id}/runs return 503 MODEL_NOT_CONFIGURED",
 			"health", "GET /health still returns 200")
 		return nil, nil
 	}
-
 	client, err := llm.NewClient(cfg.LLM)
 	if err != nil {
 		return nil, fmt.Errorf("build llm client: %w", err)
 	}
-
-	// 只校验检索配置，不探测 Ollama；离线只在模型实际选择搜索时影响请求。
-	// 模型外发检索只能命中当前团队的批准版本，未批准时按许可不足拒绝。
+	// 只校验检索配置，不探测 Ollama；模型外发检索只能命中当前团队批准的版本。
 	searcher, err := document.NewSearcherWithModelAccess(
 		st, cfg.Embedding, cfg.DocumentSearchTimeout, cfg.DocumentModelAccessAllowlist)
 	if err != nil {
 		return nil, fmt.Errorf("build document searcher: %w", err)
 	}
-	// Issue 工具同样只读取当前团队；Reader 的查询与校验共享数据库单次预算。
-	issueReader, err := issue.NewReader(st, cfg.IssueModelAccessAllowlist, cfg.Database.Timeout)
-	if err != nil {
-		return nil, fmt.Errorf("build issue reader: %w", err)
-	}
-	// Git 工具不按启动时仓库数量决定是否公布；空表仍暴露静态定义，调用时查库。
-	// Git 可执行文件是装配依赖，缺失时启动失败，避免公布一个无法执行的工具。
 	gitClient, err := gitrepo.NewClient("")
 	if err != nil {
 		return nil, fmt.Errorf("build git client: %w", err)
 	}
-	commitsReader, err := gitrepo.NewReader(
-		st, gitClient, cfg.GitModelAccessAllowlist, cfg.GitReadTimeout)
+	commitsReader, err := gitrepo.NewReader(st, gitClient, cfg.GitModelAccessAllowlist, cfg.GitReadTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("build commit reader: %w", err)
 	}
-	// 日志 Reader 只持有查库依赖、总预算和只读白名单；不按启动时日志数量公布工具。
-	errorLogReader, err := errorlog.NewReader(
-		st, cfg.ErrorLogModelAccessAllowlist, cfg.ErrorLogSearchTimeout)
+	errorLogReader, err := errorlog.NewReader(st, cfg.ErrorLogModelAccessAllowlist, cfg.ErrorLogSearchTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("build error log reader: %w", err)
 	}
-	// 工具执行前会用同一身份服务重新查询当前账号、成员和角色。
-	runner, err := agent.New(ctx, client, tool.NewExecutor(
-		searcher, identity, issueReader, commitsReader, errorLogReader))
+	// API 的本地 Executor 不再装配 Issue Reader；get_issue 只能通过 MCP。
+	local := tool.NewExecutor(searcher, identity, nil, commitsReader, errorLogReader)
+	mcpTokenManager, err := auth.NewMCPTokenManager(mcpConfig.JWT)
 	if err != nil {
-		return nil, fmt.Errorf("build agent: %w", err)
+		return nil, fmt.Errorf("build MCP token manager: %w", err)
 	}
-
+	delegation, err := auth.NewMCPDelegation(identity, mcpTokenManager)
+	if err != nil {
+		return nil, fmt.Errorf("build MCP delegation: %w", err)
+	}
+	mcpClient, err := mcpclient.NewClient("http://"+mcpConfig.Addr+"/mcp", mcpConfig.CallTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("build MCP client: %w", err)
+	}
+	runner, err := agent.NewWithMCP(ctx, client, local, mcpClient, delegation)
+	if err != nil {
+		return nil, fmt.Errorf("build agent with MCP: %w", err)
+	}
+	// Agent 内部持有 MCP Client；每次调用自行创建并关闭 Transport，没有需要外部管理的连接池。
 	return runner, nil
 }
 
@@ -114,6 +111,14 @@ func run(logger *slog.Logger) error {
 	tokenManager, err := auth.NewTokenManager(jwtConfig)
 	if err != nil {
 		return err
+	}
+	// 配了模型才要求 MCP Client 配置；未配模型时保持认证/查询模式，不探测 MCP。
+	var mcpConfig config.MCPClientConfig
+	if strings.TrimSpace(cfg.LLM.APIKey) != "" {
+		mcpConfig, err = config.LoadMCPClient()
+		if err != nil {
+			return err
+		}
 	}
 
 	// 信号上下文：SIGINT/SIGTERM 会取消后续启动步骤（连库、迁移），
@@ -149,7 +154,7 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	// 模型未配置时 agentRunner 为 nil：认证与查询仍可用，执行请求返回 MODEL_NOT_CONFIGURED。
-	agentRunner, err := buildAgent(ctx, cfg, storeDB, identity, logger)
+	agentRunner, err := buildAgentWithMCP(ctx, cfg, storeDB, identity, mcpConfig, logger)
 	if err != nil {
 		return err
 	}

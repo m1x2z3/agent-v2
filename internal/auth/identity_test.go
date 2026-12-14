@@ -155,7 +155,9 @@ func TestIdentityFailuresAndCopies(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := &identityStoreStub{value: tc.value, err: tc.storeErr}
-			s, err := NewIdentityService(st, verifierFunc(func(string) (TokenIdentity, error) { return TokenIdentity{"user", "team"}, tc.verifyErr }))
+			s, err := NewIdentityService(st, verifierFunc(func(string) (TokenIdentity, error) {
+				return TokenIdentity{UserID: "user", TenantID: "team"}, tc.verifyErr
+			}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -208,7 +210,7 @@ func TestIdentityCancellationDuringDependencies(t *testing.T) {
 				if stage == "verify" {
 					cancel()
 				}
-				return TokenIdentity{"user", "team"}, nil
+				return TokenIdentity{UserID: "user", TenantID: "team"}, nil
 			}))
 			if err != nil {
 				t.Fatal(err)

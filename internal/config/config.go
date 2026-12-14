@@ -299,14 +299,29 @@ func httpAddrValue(dotenvValues map[string]string) (string, error) {
 
 // loopbackAddrValue 供 API 与 MCP 监听地址共用，错误只引用配置项名。
 func loopbackAddrValue(key string, dotenvValues map[string]string, fallback string) (string, error) {
+	return loopbackAddrValueWithPort(key, dotenvValues, fallback, true)
+}
+
+// loopbackClientAddrValue 用于出站客户端：不允许端口 0，避免把系统临时端口
+// 误当成可连接的固定目标。监听地址仍由 loopbackAddrValue 保留端口 0。
+func loopbackClientAddrValue(key string, dotenvValues map[string]string, fallback string) (string, error) {
+	return loopbackAddrValueWithPort(key, dotenvValues, fallback, false)
+}
+
+func loopbackAddrValueWithPort(key string, dotenvValues map[string]string, fallback string, allowZeroPort bool) (string, error) {
 	raw := stringValue(key, dotenvValues, fallback)
 
 	// 直接解析数字 IP 与端口，不执行 DNS 或服务名解析，避免主机名解析结果
-	// 改变监听范围。回环地址不需要 zone；端口 0 保留系统分配临时端口的语义。
+	// 改变监听范围。回环地址不需要 zone；端口 0 只对监听入口保留。
 	addr, err := netip.ParseAddrPort(raw)
-	if err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" {
+	if err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" ||
+		(!allowZeroPort && addr.Port() == 0) {
 		// 标准库解析错误会包含原配置值，只返回字段与约束，不回显误填的敏感内容。
-		return "", fmt.Errorf("config: %s must be a loopback IP address and numeric port (0-65535), without a zone", key)
+		ports := "0-65535"
+		if !allowZeroPort {
+			ports = "1-65535"
+		}
+		return "", fmt.Errorf("config: %s must be a loopback IP address and numeric port (%s), without a zone", key, ports)
 	}
 	return raw, nil
 }

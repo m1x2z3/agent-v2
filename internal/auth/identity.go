@@ -33,6 +33,9 @@ type CurrentIdentity struct {
 	UserID     string           `json:"-"`
 	Username   string           `json:"-"`
 	Membership store.Membership `json:"-"`
+	// ExpiresAt 是入口凭证已验证的绝对到期时间；零值只允许本地测试身份，
+	// 不能用来签发 MCP 委派凭证。
+	ExpiresAt time.Time `json:"-"`
 }
 
 func (CurrentIdentity) String() string   { return "auth.CurrentIdentity{redacted}" }
@@ -79,7 +82,7 @@ func (s *IdentityService) Authenticate(ctx context.Context, token string) (Curre
 	}
 
 	// 入口认证与执行中复查共用查库规则，但只有入口认证负责检查原始凭证。
-	return s.readCurrentIdentity(ctx, signed.UserID, signed.TenantID)
+	return s.readCurrentIdentity(ctx, signed.UserID, signed.TenantID, signed.ExpiresAt)
 }
 
 // Recheck 仅复查可信 Context 绑定的用户和团队，不接受客户端或模型提供的身份参数。
@@ -100,10 +103,11 @@ func (s *IdentityService) Recheck(ctx context.Context) (CurrentIdentity, error) 
 	}
 	// 只使用旧快照的身份键，不检查旧角色后提前放行或拒绝；升降级均在本次查询生效。
 	// 返回值不修改原 Context，调用方必须使用新身份做后续角色判断，不能继续使用旧快照。
-	return s.readCurrentIdentity(ctx, trusted.UserID, trusted.Membership.TenantID)
+	// 只沿用原 Context 中已验证的到期时间；复查角色不能续期或补默认 1 小时。
+	return s.readCurrentIdentity(ctx, trusted.UserID, trusted.Membership.TenantID, trusted.ExpiresAt)
 }
 
-func (s *IdentityService) readCurrentIdentity(ctx context.Context, userID, tenantID string) (CurrentIdentity, error) {
+func (s *IdentityService) readCurrentIdentity(ctx context.Context, userID, tenantID string, expiresAt time.Time) (CurrentIdentity, error) {
 	// 两条路径均只接受格式有效的身份键；验签依赖返回坏数据时按内部故障拒绝。
 	// 不修剪 ID、不切换团队，也不使用 local 或其他成员关系兜底。
 	if !validTokenID(userID) || !validTokenID(tenantID) {
@@ -148,6 +152,7 @@ func (s *IdentityService) readCurrentIdentity(ctx context.Context, userID, tenan
 	// 复制成员值，不向外暴露 Store/Fake 的共享指针；不保留或回传原始凭证。
 	return CurrentIdentity{
 		UserID: current.UserID, Username: current.Username, Membership: *current.Membership,
+		ExpiresAt: expiresAt,
 	}, nil
 }
 

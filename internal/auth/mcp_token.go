@@ -62,21 +62,51 @@ func (m *MCPTokenManager) Sign(userID, tenantID string, lifetime time.Duration) 
 	if seconds < 1 {
 		return "", ErrMCPTokenLifetime
 	}
-	issued := m.now().Unix()
-	if issued < 0 || issued > maxTokenUnix-seconds {
+	now := m.now()
+	if now.Unix() < 0 || now.Unix() > maxTokenUnix-seconds {
 		return "", ErrTokenSigning
 	}
-	expires := issued + seconds
+	encoded, _, err := m.signAt(userID, tenantID, now, now.Add(time.Duration(seconds)*time.Second))
+	return encoded, err
+}
+
+// signUntil 用调用方已取得的同一 now 和原登录绝对到期时间签发。
+// 到期时间取 now+5m 与原期限的较早值；不足完整 1 秒时拒绝。
+func (m *MCPTokenManager) signUntil(userID, tenantID string, now, limit time.Time) (string, time.Time, error) {
+	if !m.ready() {
+		return "", time.Time{}, ErrTokenManager
+	}
+	if !validTokenID(userID) || !validTokenID(tenantID) {
+		return "", time.Time{}, ErrInvalidTokenIdentity
+	}
+	if now.IsZero() || limit.IsZero() {
+		return "", time.Time{}, ErrMCPTokenLifetime
+	}
+	expires := now.Add(MCPTokenLifetime)
+	if limit.Before(expires) {
+		expires = limit
+	}
+	return m.signAt(userID, tenantID, now, expires)
+}
+
+// signAt 是 MCP Claims 构造和签名的唯一位置；只接受已经过校验的时间。
+func (m *MCPTokenManager) signAt(userID, tenantID string, now, expires time.Time) (string, time.Time, error) {
+	issued := now.Unix()
+	expiresUnix := expires.Unix()
+	if issued < 0 || issued > maxTokenUnix || expiresUnix <= issued || expiresUnix > maxTokenUnix ||
+		expiresUnix-issued > int64(MCPTokenLifetime/time.Second) {
+		return "", time.Time{}, ErrMCPTokenLifetime
+	}
 	claims := mcpTokenClaims{
 		Issuer: m.issuer, Audience: jwt.ClaimStrings{m.audience},
 		Subject: userID, TenantID: tenantID,
-		IssuedAt: &issued, NotBefore: &issued, ExpiresAt: &expires,
+		IssuedAt: &issued, NotBefore: &issued, ExpiresAt: &expiresUnix,
 	}
 	encoded, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(m.key)
 	if err != nil || len(encoded) > MaxTokenBytes {
-		return "", ErrTokenSigning
+		return "", time.Time{}, ErrTokenSigning
 	}
-	return encoded, nil
+	return encoded, time.Unix(expiresUnix, 0).UTC(), nil
 }
 
 // Verify 只接受独立 MCP Issuer/Audience/密钥签发的 Token；失败返回零值。

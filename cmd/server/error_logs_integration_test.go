@@ -155,7 +155,7 @@ func TestErrorLogsAgentDebugFlow(t *testing.T) {
 	cfg := agentBuildConfig(upstream.URL)
 	cfg.ErrorLogModelAccessAllowlist = loaded.ErrorLogModelAccessAllowlist
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	runner, err := buildAgent(t.Context(), cfg, st, identity, logger)
+	runner, err := buildAgentWithMCP(t.Context(), cfg, st, identity, testMCPConfig("127.0.0.1:1"), logger)
 	if err != nil {
 		t.Fatal(err)
 	}

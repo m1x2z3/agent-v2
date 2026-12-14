@@ -128,11 +128,7 @@ func (e *Executor) Definitions() []Definition {
 		})
 	}
 	if e.issues != nil {
-		definitions = append(definitions, Definition{
-			Name:            NameGetIssue,
-			Description:     "按编号查询当前团队已批准外发的 Issue。issue_id 必填，例如 ISSUE-001；未找到返回 found=false，未批准或查询故障返回错误。",
-			ArgumentsSchema: `{"issue_id":"ISSUE-001"}`,
-		})
+		definitions = append(definitions, GetIssueDefinition())
 	}
 	if e.commits != nil {
 		definitions = append(definitions, Definition{

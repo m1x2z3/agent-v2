@@ -13,12 +13,13 @@ import (
 )
 
 const (
-	codeInvalidArguments   = "INVALID_ARGUMENTS"
-	codePermissionDenied   = "PERMISSION_DENIED"
-	codeTenantAccessDenied = "TENANT_ACCESS_DENIED"
-	codeModelNotApproved   = "MODEL_ACCESS_NOT_APPROVED"
-	codeIssueLookupFailed  = "ISSUE_LOOKUP_FAILED"
-	codeToolFailed         = "TOOL_FAILED"
+	codeInvalidArguments    = "INVALID_ARGUMENTS"
+	codePermissionDenied    = "PERMISSION_DENIED"
+	codeTenantAccessDenied  = "TENANT_ACCESS_DENIED"
+	codeModelNotApproved    = "MODEL_ACCESS_NOT_APPROVED"
+	codeIssueLookupFailed   = "ISSUE_LOOKUP_FAILED"
+	codeIdentityCheckFailed = "IDENTITY_CHECK_FAILED"
+	codeToolFailed          = "TOOL_FAILED"
 )
 
 var getIssueInputSchema = json.RawMessage(`{
@@ -102,6 +103,9 @@ func getIssueFailure(ctx context.Context, err error) (*mcp.CallToolResult, error
 		return getIssueError(codeModelNotApproved, "issue model access not approved"), nil
 	case errors.Is(err, tool.ErrIssueLookupFailed):
 		return getIssueError(codeIssueLookupFailed, "issue lookup failed"), nil
+	case errors.Is(err, auth.ErrIdentityOperation), errors.Is(err, auth.ErrIdentityService),
+		errors.Is(err, auth.ErrIdentityContext):
+		return getIssueError(codeIdentityCheckFailed, "identity check failed"), nil
 	default:
 		// 未知工具、输出超限或底层故障都只返回固定分类，不回显原始错误。
 		return getIssueError(codeToolFailed, "issue tool failed"), nil

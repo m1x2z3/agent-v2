@@ -15,6 +15,7 @@ import (
 	"agent-v2/internal/gitrepo"
 	"agent-v2/internal/issue"
 	"agent-v2/internal/llm"
+	"agent-v2/internal/mcpclient"
 	"agent-v2/internal/store"
 	"agent-v2/internal/tool"
 )
@@ -307,6 +308,27 @@ func classifyAgentFailure(ctx context.Context, err error) agentFailure {
 		}
 	}
 	if errors.Is(err, tool.ErrIssueLookupFailed) {
+		return agentFailure{
+			Status: http.StatusInternalServerError, Code: codeInternalError,
+			Message: "could not complete the request", Stage: failure.Stage, Op: failure.Op,
+		}
+	}
+
+	// MCP 委派/客户端错误必须先于通用分支分类，避免局部取消被误报为客户端取消，
+	// 也避免远端内部故障被伪装成协议错误。
+	switch {
+	case errors.Is(err, mcpclient.ErrExpiredCredential):
+		return agentFailure{
+			Status: http.StatusUnauthorized, Code: codeUnauthenticated, Message: "authentication required",
+			Stage: failure.Stage, Op: failure.Op,
+		}
+	case errors.Is(err, mcpclient.ErrRemoteInternal),
+		errors.Is(err, mcpclient.ErrInvalidClientConfig),
+		errors.Is(err, auth.ErrMCPDelegation),
+		errors.Is(err, auth.ErrMCPTokenLifetime),
+		errors.Is(err, auth.ErrTokenManager),
+		errors.Is(err, auth.ErrTokenSigning),
+		errors.Is(err, auth.ErrInvalidTokenIdentity):
 		return agentFailure{
 			Status: http.StatusInternalServerError, Code: codeInternalError,
 			Message: "could not complete the request", Stage: failure.Stage, Op: failure.Op,

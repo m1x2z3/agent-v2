@@ -5,12 +5,56 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func clearMCPEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{envMCPAddr, envMCPJWTSecret, envMCPJWTIssuer, envMCPJWTAudience, envJWTSecret, envJWTIssuer, envJWTAudience} {
 		unsetEnv(t, key)
+	}
+}
+
+func TestLoadMCPClient(t *testing.T) {
+	dir := useTempWorkdir(t)
+	clearMCPEnv(t)
+	unsetEnv(t, envMCPCallTimeout)
+	if _, err := LoadMCPClient(); err == nil {
+		t.Fatal("缺少 MCP 密钥")
+	}
+	t.Setenv(envMCPJWTSecret, validMCPSecret())
+	cfg, err := LoadMCPClient()
+	if err != nil || cfg.CallTimeout != 30*time.Second || cfg.Addr != defaultMCPAddr {
+		t.Fatal("默认目标或超时不正确")
+	}
+	writeDotenv(t, dir, "MCP_CALL_TIMEOUT=2s\nMCP_ADDR=[::1]:18082\n")
+	cfg, err = LoadMCPClient()
+	if err != nil || cfg.CallTimeout != 2*time.Second || cfg.Addr != "[::1]:18082" {
+		t.Fatal("未读取 .env 的客户端配置")
+	}
+	t.Setenv(envMCPCallTimeout, "5m")
+	cfg, err = LoadMCPClient()
+	if err != nil || cfg.CallTimeout != 5*time.Minute {
+		t.Fatal("环境变量未覆盖文件或错误拒绝上限")
+	}
+	for _, timeout := range []string{"-1s", "0s", "5m1ns", "invalid"} {
+		t.Setenv(envMCPCallTimeout, timeout)
+		if _, err := LoadMCPClient(); err == nil {
+			t.Fatalf("非法超时被接受: %s", timeout)
+		}
+	}
+	t.Setenv(envMCPAddr, "127.0.0.1:0")
+	if _, err := LoadMCP(); err != nil {
+		t.Fatal("服务端不应读取客户端预算或拒绝动态端口")
+	}
+	t.Setenv(envMCPCallTimeout, "1s")
+	if _, err := LoadMCPClient(); err == nil {
+		t.Fatal("客户端接受了端口 0")
+	}
+	t.Setenv(envMCPAddr, defaultMCPAddr)
+	t.Setenv(envJWTSecret, validMCPSecret())
+	if _, err := LoadMCPClient(); err == nil {
+		t.Fatal("客户端复用了登录密钥")
 	}
 }
 

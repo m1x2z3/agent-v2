@@ -24,10 +24,12 @@ var (
 	ErrTokenSigning         = errors.New("auth: token signing failed")
 )
 
-// TokenIdentity 仅说明签名身份，不包含当前角色，也不表示账号或成员关系仍有效。
+// TokenIdentity 仅说明签名身份和凭证到期时间，不包含当前角色，
+// 也不表示账号或成员关系仍有效。ExpiresAt 只在完整验签成功后填充。
 type TokenIdentity struct {
-	UserID   string `json:"-"`
-	TenantID string `json:"-"`
+	UserID    string    `json:"-"`
+	TenantID  string    `json:"-"`
+	ExpiresAt time.Time `json:"-"`
 }
 
 func (TokenIdentity) String() string   { return "auth.TokenIdentity{redacted}" }
@@ -126,7 +128,11 @@ func (m *TokenManager) Verify(encoded string) (TokenIdentity, error) {
 	if err != nil || !token.Valid {
 		return TokenIdentity{}, ErrInvalidToken
 	}
-	return TokenIdentity{UserID: claims.Subject, TenantID: claims.TenantID}, nil
+	// Claims 已通过签名、时间和范围校验；这里只复制已验证的 exp，不再重新解析原始 Token。
+	return TokenIdentity{
+		UserID: claims.Subject, TenantID: claims.TenantID,
+		ExpiresAt: time.Unix(*claims.ExpiresAt, 0).UTC(),
+	}, nil
 }
 
 func (m *TokenManager) ready() bool {

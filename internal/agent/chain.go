@@ -16,6 +16,7 @@ import (
 
 	"agent-v2/internal/auth"
 	"agent-v2/internal/llm"
+	"agent-v2/internal/mcpclient"
 	"agent-v2/internal/structuredoutput"
 	"agent-v2/internal/tool"
 )
@@ -157,19 +158,34 @@ func finalUsage(state runState) *llm.Usage {
 // New 用调用方提供的客户端与执行器编译调用链，不隐式创建工具依赖，也不发起网络请求。
 // 任一依赖为 nil 时直接返回错误，不编译链路。
 func New(ctx context.Context, client *llm.Client, executor *tool.Executor) (*Agent, error) {
-	if client == nil {
-		return nil, errors.New("agent: client must not be nil")
-	}
-	// 先检查具体指针，避免带类型的 nil 转成运行时接口后绕过 nil 校验。
+	// 先检查具体指针，避免 typed nil 转成 toolInvoker 接口后绕过 nil 校验。
 	if executor == nil {
 		return nil, errors.New("agent: executor must not be nil")
 	}
+	return newAgent(ctx, client, executor, executor)
+}
 
-	runtime, err := newToolLoopRuntime(client, executor)
+// NewWithMCP 只把自动链的 get_issue 路由到 MCP；文档链继续使用本地 Executor。
+// 本地 Executor 必须不暴露 get_issue，避免生产环境保留旁路。
+func NewWithMCP(ctx context.Context, client *llm.Client, local *tool.Executor, mcp *mcpclient.Client, delegation *auth.MCPDelegation) (*Agent, error) {
+	dispatcher, err := newMCPIssueDispatcher(local, mcp, delegation)
 	if err != nil {
 		return nil, err
 	}
+	return newAgent(ctx, client, dispatcher, local)
+}
 
+func newAgent(ctx context.Context, client *llm.Client, automatic, documents toolInvoker) (*Agent, error) {
+	if client == nil {
+		return nil, errors.New("agent: client must not be nil")
+	}
+	if automatic == nil || documents == nil {
+		return nil, errors.New("agent: tool executor must not be nil")
+	}
+	runtime, err := newToolLoopRuntime(client, automatic)
+	if err != nil {
+		return nil, err
+	}
 	run, err := compose.NewChain[string, Result]().
 		AppendLambda(compose.InvokableLambda(prepareAnalysis)).
 		AppendLambda(compose.InvokableLambda(callModel(client))).
@@ -182,12 +198,11 @@ func New(ctx context.Context, client *llm.Client, executor *tool.Executor) (*Age
 	if err != nil {
 		return nil, fmt.Errorf("agent: compile chain: %w", err)
 	}
-
-	documents, err := compileDocumentChain(ctx, client, executor)
+	documentChain, err := compileDocumentChain(ctx, client, documents)
 	if err != nil {
 		return nil, fmt.Errorf("agent: compile document chain: %w", err)
 	}
-	return &Agent{run: run, documents: documents}, nil
+	return &Agent{run: run, documents: documentChain}, nil
 }
 
 // Run 执行一次「分析 + 决策 + 回答」。
