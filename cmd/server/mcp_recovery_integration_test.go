@@ -74,6 +74,7 @@ func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bo
 	t.Helper()
 	var children []*restartProcess
 	st, _, isolated := restartDatabase(t, dsn, &children)
+	checkResearchAPILogsOnExit(t, &children, isolated)
 	embed := &documentAgentFake{}
 	var block atomic.Bool
 	entered := make(chan struct{})
@@ -93,19 +94,19 @@ func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bo
 	}))
 	t.Cleanup(embedding.Close)
 	cfg := agentBuildConfig(embedding.URL).Embedding
-	dialogue, prepare, modelCalls := researchDialogue(t)
+	model := researchDialogue(t)
 	const source = "# Example\nMCP recovery fixture"
 	issues := issue.DemoIssues("local")
 	approval := issueProcessApproval(t, issues[0])
 	extra := []string{"EMBEDDING_BASE_URL=" + embedding.URL, fixtureModelAccess(t, cfg, map[string]string{"guide": source})}
 	first := startMCPTestProcess(t, mcpBinary, isolated, approval, extra...)
 	addr := first.addr
-	var counts func() researchCounts
+	var counts func() researchTrace
 	if interrupt {
 		// 此分支用代理观测实际方法次数；连接拒绝在 restart 分支由 API 直连验证。
 		addr, counts = observeResearchMCP(t, first)
 	}
-	p := startRestartServer(t, &children, apiBinary, isolated, dialogue, restartKey, restartModel, "MCP_ADDR="+addr)
+	p := startRestartServer(t, &children, apiBinary, isolated, model.url, restartKey, restartModel, "MCP_ADDR="+addr)
 	api := newAuthorizedRestartAPI(t, p.url, st)
 	checkRecoveryReady(t, first)
 	if _, err := st.SeedIssues(t.Context(), "local", issues); err != nil {
@@ -145,16 +146,17 @@ func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bo
 		} else if success {
 			script = append(script, `{"action":"answer"}`, `{"answer":"已查询。"}`)
 		}
-		prepare(script...)
-		before := modelCalls()
+		model.prepare(t, script...)
+		before := model.count()
+		var prior researchTrace
+		if counts != nil {
+			prior = counts()
+		}
 		status := 502
 		if success {
 			status = 201
 		}
 		response := api.request(t, "POST", path, key, payload, status)
-		if modelCalls() != before+len(script) {
-			t.Fatal("模型调用次数不符")
-		}
 		id := restartString(t, response, "run_id")
 		saved, err := st.GetRunResult(t.Context(), "local", "user-1", id)
 		if err != nil {
@@ -179,14 +181,21 @@ func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bo
 			response = api.request(t, "GET", "/runs/"+id, "", nil, 200)
 			restartEqual(t, "失败终态", response["status"], "failed")
 		}
+		if counts != nil {
+			// 就绪探测直连，不进入代理。每次操作连同失败收尾只能有一组发现、目录和工具调用。
+			counts().requireTools(t, prior, expected)
+		}
+		if model.count() != before+len(script) {
+			t.Fatal("模型调用次数不符")
+		}
 		snap := withoutRestartRequestID(response)
 		snap["created"] = false
 		history = append(history, snapshot{key, payload, snap})
 	}
 	replay := func() {
 		t.Helper()
-		n, v := modelCalls(), embed.counts(t)
-		var previous researchCounts
+		n, v := model.count(), embed.counts(t)
+		var previous researchTrace
 		if counts != nil {
 			previous = counts()
 		}
@@ -197,7 +206,7 @@ func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bo
 			restartEqual(t, "原终态重放", withoutRestartRequestID(again), s.saved)
 		}
 		embed.assertCounts(t, v)
-		if modelCalls() != n || counts != nil && counts() != previous {
+		if model.count() != n || counts != nil && counts() != previous {
 			t.Fatal("快照读取触发额外模型或 MCP 请求")
 		}
 	}
@@ -206,7 +215,6 @@ func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bo
 	want := documentAgentCounts{tags: 2, embeds: 2}
 	embed.assertCounts(t, want)
 	if interrupt {
-		before := counts()
 		block.Store(true)
 		killed := make(chan error, 1)
 		go func() {
@@ -224,13 +232,6 @@ func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bo
 			t.Fatal("未在检索中断开子进程")
 		}
 		assertInterruptedMCP(t, first)
-		before.requests += 3
-		before.discover++
-		before.list++
-		before.docs++
-		if counts() != before {
-			t.Fatal("在途调用重复发现、列目录或重放")
-		}
 		want = want.plus(0, 1, 1)
 	} else {
 		first.stop(t)
@@ -257,7 +258,8 @@ func assertInterruptedMCP(t *testing.T, p *mcpTestProcess) {
 		t.Fatal("中断子进程未退出")
 	}
 	var exit *exec.ExitError
-	if !errors.As(p.err, &exit) || strings.Contains(p.logs.String(), "DATA RACE") {
+	logs, overflow := p.logs.snapshot()
+	if !errors.As(p.err, &exit) || overflow || strings.Contains(string(logs), "DATA RACE") {
 		t.Fatal("子进程非预期退出或发生数据竞争")
 	}
 	status, ok := exit.Sys().(syscall.WaitStatus)

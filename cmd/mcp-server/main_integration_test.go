@@ -30,10 +30,31 @@ const mcpTestSecret = "bWNwLXRlc3Qtc2VjcmV0LW11c3QtYmUtMzItYnl0ZXM="
 const mcpTestGo = "/Users/mengxiangzhi/sdk/go1.25.1/bin/go"
 
 type mcpProcess struct {
-	command *exec.Cmd
-	done    chan struct{}
-	err     error
-	logs    bytes.Buffer
+	command  *exec.Cmd
+	done     chan struct{}
+	err      error
+	logs     bytes.Buffer
+	overflow bool
+}
+
+// stdout 和 stderr 共用同一个 Writer，os/exec 串行写入。超限仍排空管道，退出后统一报错。
+func (p *mcpProcess) Write(data []byte) (int, error) {
+	if p.overflow || p.logs.Len()+len(data) > 1<<20 {
+		p.overflow = true
+		return len(data), nil
+	}
+	return p.logs.Write(data)
+}
+
+func TestMCPProcessLogLimit(t *testing.T) {
+	var p mcpProcess
+	const limit = 1 << 20
+	if n, err := p.Write(make([]byte, limit)); err != nil || n != limit || p.overflow {
+		t.Fatal("上限内的日志未完整采集")
+	}
+	if n, err := p.Write([]byte("x")); err != nil || n != 1 || !p.overflow || p.logs.Len() != limit {
+		t.Fatal("日志超限后未标记或未继续排空")
+	}
 }
 
 // 真实子进程退出后才能读取日志与清理 schema；不并发读取 bytes.Buffer。
@@ -44,7 +65,7 @@ func startMCPProcess(t *testing.T, binary string, env []string) *mcpProcess {
 	process := &mcpProcess{command: exec.CommandContext(ctx, binary), done: make(chan struct{})}
 	process.command.Dir = t.TempDir()
 	process.command.Env = env
-	process.command.Stdout, process.command.Stderr = &process.logs, &process.logs
+	process.command.Stdout, process.command.Stderr = process, process
 	if err := process.command.Start(); err != nil {
 		t.Fatal("启动 MCP 子进程失败")
 	}
@@ -55,10 +76,12 @@ func startMCPProcess(t *testing.T, binary string, env []string) *mcpProcess {
 	t.Cleanup(func() {
 		select {
 		case <-process.done:
-			return
 		default:
 			_ = process.command.Process.Kill()
 			<-process.done
+		}
+		if process.overflow {
+			t.Error("MCP 子进程日志超限，无法验证完整诊断")
 		}
 	})
 	return process

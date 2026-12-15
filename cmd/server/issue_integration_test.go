@@ -408,7 +408,7 @@ const (
 type mcpTestProcess struct {
 	cmd  *exec.Cmd
 	addr string
-	logs bytes.Buffer
+	logs restartLog
 	done chan struct{}
 	err  error
 }
@@ -459,7 +459,11 @@ func startMCPTestProcessAt(t *testing.T, binary, dsn, addr, allowlist string, ex
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal("start MCP child failed")
 	}
-	t.Cleanup(func() { p.stop(t) })
+	t.Cleanup(func() {
+		// 正常停服和受控中断都等到日志管道关闭，再检查上限、JSON 和敏感标记。
+		p.stop(t)
+		checkMCPProcessLog(t, &p.logs, dsn)
+	})
 	go func() { p.err = p.cmd.Wait(); close(p.done) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for {

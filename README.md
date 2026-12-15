@@ -8,7 +8,7 @@
 
 第六阶段当前验证：总体审查发现的写接口查询串未拒绝、并发测试随机失败、关键测试缺口和文档状态矛盾已整改。原并发用例连续 50 次、新增契约/锁用例连续 10 轮通过；带/不带隔离 PostgreSQL 的全量普通与 race、vet、构建及格式检查通过。真实进程验收使用 PostgreSQL 17.12 和 Fake 模型，覆盖重启持久化、权限变化及私有资源隔离。开发库未迁移，未创建真实账号，未调用真实模型；第四周整体验收仍待 Owner 确认。
 
-第五周第一阶段 `4f3663b`、第二阶段 `709608a`、第三阶段 `2c2b029` 及修复 `81ff636` 已提交。独立 MCP Server 暴露文档、Issue、Git 提交和错误日志四个只读工具；Agent 通过 MCP 检索文档、查询 Issue，时间、Git 和日志仍在本地执行。第四阶段增加准备阶段一次有限重建，进入 `tools/call` 后不重放。整改与验证结果见[第四阶段审查](z_docs/code_review/week5-stage4-mcp-recovery.md)，不代表整周验收。另见[第三阶段审查记录](z_docs/code_review/week5-stage3-research-tools.md)和[独立 MCP Server 与 Agent 接入](#独立-mcp-server-与-agent-接入)。
+第五周第一阶段 `4f3663b`、第二阶段 `709608a`、第三阶段 `2c2b029` 及修复 `81ff636`、第四阶段 `6da3669` 已提交。独立 MCP Server 暴露文档、Issue、Git 提交和错误日志四个只读工具；Agent 通过 MCP 检索文档、查询 Issue，时间、Git 和日志仍在本地执行。第四阶段增加准备阶段一次有限重建，进入 `tools/call` 后不重放。第五阶段见[整周验收状态](#整周验收状态)。另见[第四阶段审查](z_docs/code_review/week5-stage4-mcp-recovery.md)、[第三阶段审查记录](z_docs/code_review/week5-stage3-research-tools.md)和[独立 MCP Server 与 Agent 接入](#独立-mcp-server-与-agent-接入)。
 
 本机导入、检索和 smoke CLI 从进程环境读取 `AGENT_ACCESS_TOKEN`，验签并检查当前团队及角色，仍只面向可信本机操作者。原七项业务进程验收已恢复条件执行：普通进程用例需要 `DATABASE_TEST_URL`，真实模型用例还需对应显式开关；未启用的 Skip 不计通过。
 
@@ -967,6 +967,12 @@ MCP 失败不会回退本地文档或 Issue，也不会把远端错误正文作�
 
 旧会话关闭失败不触发重建，也不覆盖主错误或已校验的结果。关闭期间若凭证或预算到期，仍以到期为准。MCP Server 中断在途工具调用时，当前调用失败；Server 恢复后，后续**新**请求可以重新连接、认证、发现和调用。历史 Run 的 GET 和同键重放只读数据库快照，不访问 MCP。
 
+### 整周验收状态
+
+第五阶段 9 步已完成，[整周复审](z_docs/code_review/week5-overall-review.md)通过，待 Owner 确认。双进程验收覆盖四工具目录、双团队隔离、成员降级与移除、联合查询逐轮证据、文档引用与拒答、Run 收尾与重放、本地工具路由、同址重启和在途中断。
+
+本轮使用真实回环 SDK/HTTP、本机 PostgreSQL `17.12`、pgvector `0.8.7` 和临时 Git 仓库。对话与 Embedding 使用 Fake，未运行真实 Ollama 或对话模型；结论不涵盖真实模型质量、跨机部署、数据库故障切换或旧 Run 透明续跑。
+
 ### 未实现
 
 - Agent 的 Git 提交、错误日志路径迁移到 MCP（仍为本地）
@@ -974,9 +980,9 @@ MCP 失败不会回退本地文档或 Issue，也不会把远端错误正文作�
 - `stdio`、旧版 HTTP+SSE 或任意出站地址
 - OAuth、Token 撤销、完整 SSRF 攻防
 
-### 当前验证状态
+### 调试与复跑
 
-可从 `cmd/server/mcp_research_integration_test.go` 的 `TestMCPResearchDebugFlow` 调试双进程链路。`auto` 依次检索文档、查询 Issue；`documents` 校验引用坐标。测试还覆盖受控 Client 直调 Git 和日志，以及 MCP 停服后的本地工具、历史读取和幂等重放。数据库、临时 Git 仓库、API 和 MCP 进程是真实的，对话与 Embedding 使用 HTTP Fake。无需数据库的 Issue 流程见 `internal/httpapi` 的 `TestMCPAgentDebugFlow`。
+可从 `cmd/server/mcp_research_integration_test.go` 的 `TestMCPResearchDebugFlow` 调试双进程链路。`auto` 依次检索文档、查询 Issue；`both_teams_success` 对照同编号不同内容的双团队请求；`second_tool_rejected` 验证文档成功后 Issue 被拒绝；`documents` 和 `invalid_evidence` 分别校验引用和非法证据。成员降级与移除、直调 Git 和日志、MCP 停服后的本地工具与历史重放使用同一组进程夹具。无需数据库的 Issue 流程见 `internal/httpapi` 的 `TestMCPAgentDebugFlow`。
 
 正式进程回归使用临时回环端口、合成 Issue 和随机隔离 schema，覆盖缺密钥/数据库不可达/迁移失败、工具发现与查询、团队隔离、角色降级、批准失效、成员移除、API JWT 拒绝及 SIGTERM 退出。可重跑：
 
@@ -988,7 +994,7 @@ env -u GOROOT GOTOOLCHAIN=local \
   -run 'TestMCP|TestIntegrationIssueLifecycle' -count=1 -v -timeout=3m
 ```
 
-第四阶段的 `cmd/server` 测试 `TestMCPRecoveryDebugFlow` 支持独立调试两个分支。`restart` 保持 API 直连并同址重启 MCP；`interrupt` 在文档检索进入 Embedding Fake 后中断 MCP，通过观察代理核对没有重放。两者都验证停服和恢复后历史 Run 的查询与幂等重放。未配置 `DATABASE_TEST_URL` 时数据库用例 Skip，不计通过。无需数据库的回环故障矩阵见 `internal/mcpclient` 的 `TestMCPRecoveryWire` 和 `TestMCPRecoveryBeforeCall`。实际结果见[第二阶段记录](z_docs/plan/week5-stage2-agent-mcp-integration.md)、[第三阶段记录](z_docs/plan/week5-stage3-research-tools.md)和[第四阶段记录](z_docs/plan/week5-stage4-mcp-recovery.md)，不代表真实模型或整周验收。
+`cmd/server` 的 `TestMCPRecoveryDebugFlow` 支持独立调试两个分支。`restart` 保持 API 直连并同址重启 MCP；`interrupt` 在文档检索进入 Embedding Fake 后中断 MCP，通过观察代理核对没有重放。两者都验证停服和恢复后历史 Run 的查询与幂等重放，只有代理分支实测 MCP 方法增量。未配置 `DATABASE_TEST_URL` 时数据库用例 Skip，不计通过。无需数据库的回环故障矩阵见 `internal/mcpclient` 的 `TestMCPRecoveryWire` 和 `TestMCPRecoveryBeforeCall`。完整复跑命令见[第五阶段方案](z_docs/plan/week5-stage5-acceptance.md)第 8 节。
 
 ## 退出
 
