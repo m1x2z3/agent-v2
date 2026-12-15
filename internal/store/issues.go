@@ -55,6 +55,8 @@ var (
 	ErrIssueNotFound = errors.New("store: issue not found")
 	// ErrInvalidIssueData 表示数据库中的 Issue 行不满足字段约束或无法安全使用。
 	ErrInvalidIssueData = errors.New("store: invalid issue data")
+	// ErrIssueNotSeed 表示记录存在但不是只读种子，不能进入模型外发路径。
+	ErrIssueNotSeed = errors.New("store: issue is not a seed")
 )
 
 // validIssueID 精确校验 1～64 字节 ASCII 字母、数字、下划线或连字符，不修剪。
@@ -152,13 +154,13 @@ func (s *Store) GetIssue(ctx context.Context, tenantID, issueID string) (Issue, 
 	}
 
 	issue := Issue{TenantID: tenantID, IssueID: issueID}
-	var kind, status string
+	var kind, status, source string
 	err := s.pool.QueryRow(opCtx, `
-		select title, description, kind, status, coalesce(assignee, ''), created_at, updated_at
+		select title, description, kind, status, coalesce(assignee, ''), created_at, updated_at, source
 		from issues
 		where tenant_id = $1 and issue_id = $2`,
 		tenantID, issueID,
-	).Scan(&issue.Title, &issue.Description, &kind, &status, &issue.Assignee, &issue.CreatedAt, &issue.UpdatedAt)
+	).Scan(&issue.Title, &issue.Description, &kind, &status, &issue.Assignee, &issue.CreatedAt, &issue.UpdatedAt, &source)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Issue{}, ErrIssueNotFound
 	}
@@ -166,6 +168,14 @@ func (s *Store) GetIssue(ctx context.Context, tenantID, issueID string) (Issue, 
 		// 复用安全数据库错误包装：保留原始查询错误与 Context 分类，
 		// 格式化时不输出可能含用户数据的 SQL 诊断。
 		return Issue{}, &claimDBError{op: "get issue", cause: err, context: opCtx.Err()}
+	}
+	switch source {
+	case "seed":
+		// 只有种子记录可以继续进入哈希和外发批准。
+	case "created":
+		return Issue{}, ErrIssueNotSeed
+	default:
+		return Issue{}, fmt.Errorf("%w: stored source", ErrInvalidIssueData)
 	}
 
 	issue.Kind = IssueKind(kind)

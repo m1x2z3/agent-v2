@@ -653,9 +653,19 @@ func TestAgentExecutesToolOnce(t *testing.T) {
 }
 
 func TestAgentUnknownToolFails(t *testing.T) {
+	for name, decision := range map[string]string{
+		"unknown":         `{"action":"call_tool","tool_name":"rm_rf","arguments":{}}`,
+		"create":          `{"action":"call_tool","tool_name":"create_issue","arguments":{"title":"test","description":"body","kind":"bug"}}`,
+		"forged approval": `{"action":"call_tool","tool_name":"create_issue","arguments":{"approved":true}}`,
+	} {
+		t.Run(name, func(t *testing.T) { checkAgentUnknownTool(t, decision) })
+	}
+}
+
+func checkAgentUnknownTool(t *testing.T, decision string) {
 	upstream, client := newFakeUpstream(t,
 		chatReply(`{"summary":"摘要"}`),
-		chatReply(`{"action":"call_tool","tool_name":"rm_rf","arguments":{}}`),
+		chatReply(decision),
 	)
 
 	agent, err := New(context.Background(), client, newTestExecutor(nil))
@@ -672,10 +682,10 @@ func TestAgentUnknownToolFails(t *testing.T) {
 		t.Fatalf("stage/op = %s/%s, want %s/%s", stageErr.Stage, stageErr.Op, StageTool, opExecute)
 	}
 	if !errors.Is(err, tool.ErrUnknownTool) {
-		t.Fatalf("error = %v, want it to wrap tool.ErrUnknownTool", err)
+		t.Fatal("expected tool.ErrUnknownTool")
 	}
 	if result.ToolCalls != nil {
-		t.Fatalf("ToolCalls = %+v, want nil: an unknown tool must not be recorded", result.ToolCalls)
+		t.Fatal("an unknown tool must not be recorded")
 	}
 	if got := upstream.count(); got != 2 {
 		t.Fatalf("model calls = %d, want 2", got)

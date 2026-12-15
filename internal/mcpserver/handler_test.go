@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"agent-v2/internal/store"
@@ -50,6 +52,16 @@ func TestMCPHandlerStreamableFlow(t *testing.T) {
 	}
 	if len(tools.Tools) != 1 || tools.Tools[0].Name != "get_issue" {
 		t.Fatalf("tools = %+v", tools.Tools)
+	}
+	for _, args := range []map[string]any{
+		{"title": "private-marker", "description": "body", "kind": "bug"},
+		{"approved": true, "title": "private-marker"},
+	} {
+		got, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "create_issue", Arguments: args})
+		var rpcErr *jsonrpc.Error
+		if got != nil || !errors.As(err, &rpcErr) || rpcErr.Code != -32602 || strings.Contains(err.Error(), "private-marker") {
+			t.Fatal("write tool must be rejected as unknown without echoing arguments")
+		}
 	}
 	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
 		Name: "get_issue", Arguments: map[string]any{"issue_id": "ISSUE-001"},

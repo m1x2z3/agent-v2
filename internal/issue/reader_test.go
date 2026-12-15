@@ -22,6 +22,23 @@ type issueAccessFunc func(string, string, string) bool
 
 func (f issueAccessFunc) IsApproved(tenant, id, hash string) bool { return f(tenant, id, hash) }
 
+func TestReaderRejectsCreatedBeforeApproval(t *testing.T) {
+	calls := 0
+	reader, err := NewReader(issueStoreFunc(func(context.Context, string, string) (store.Issue, error) {
+		return store.Issue{}, store.ErrIssueNotSeed
+	}), issueAccessFunc(func(string, string, string) bool {
+		calls++
+		return true
+	}), time.Second)
+	if err != nil {
+		t.Fatal("reader setup failed")
+	}
+	got, err := reader.LookupApprovedIssue(t.Context(), "team", "NEW-"+strings.Repeat("a", 32))
+	if !errors.Is(err, ErrModelAccessNotApproved) || calls != 0 || got != (ApprovedIssue{}) {
+		t.Fatal("created issue must be denied before checking the allowlist")
+	}
+}
+
 func TestReaderApprovalAndFailures(t *testing.T) {
 	item := DemoIssues("team")[0]
 	hash, err := store.IssueContentHash(item)

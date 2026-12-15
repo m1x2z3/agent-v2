@@ -238,8 +238,12 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(embedded) error = %v, want nil", err)
 	}
-	if len(migrations) != 9 {
-		t.Fatalf("embedded migrations = %d, want 9", len(migrations))
+	if len(migrations) != 10 {
+		t.Fatalf("embedded migrations = %d, want 10", len(migrations))
+	}
+	if migrations[9].version != 10 || migrations[9].name != "0010_issue_creation.sql" ||
+		!strings.Contains(migrations[9].sql, "source") {
+		t.Fatal("tenth migration must add issue creation source")
 	}
 	if migrations[8].version != 9 || migrations[8].name != "0009_memberships_tenant_index.sql" ||
 		!strings.Contains(migrations[8].sql, "memberships_tenant_user_c_idx") {

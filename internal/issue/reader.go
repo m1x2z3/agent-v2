@@ -76,6 +76,10 @@ func (r *Reader) LookupApprovedIssue(ctx context.Context, tenantID, issueID stri
 		if errors.Is(err, store.ErrIssueNotFound) {
 			return ApprovedIssue{Found: false}, nil
 		}
+		if errors.Is(err, store.ErrIssueNotSeed) {
+			// 新建记录不是可外发种子；保持存在性与外发拒绝的既有语义。
+			return ApprovedIssue{}, ErrModelAccessNotApproved
+		}
 		// 数据库故障、存量数据非法或输入非法都保留 errors.Is 分类，但不回显诊断。
 		return ApprovedIssue{}, readerError("lookup issue", err)
 	}

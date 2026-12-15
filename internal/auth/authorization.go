@@ -23,6 +23,7 @@ const (
 	OperationSearchDocuments      Operation = "search_documents"
 	OperationImportDocuments      Operation = "import_documents"
 	OperationGetIssue             Operation = "get_issue"
+	OperationRequestCreateIssue   Operation = "request_create_issue"
 	OperationSeedIssues           Operation = "seed_issues"
 	OperationListRecentCommits    Operation = "list_recent_commits"
 	OperationPreviewRecentCommits Operation = "preview_recent_commits"
@@ -76,6 +77,12 @@ func roleAllows(role store.MembershipRole, operation Operation) bool {
 		}
 	case OperationGetIssue:
 		// Viewer 不能执行 Issue 工具；团队内查询不区分项目或逐条授权。
+		switch role {
+		case store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	case OperationRequestCreateIssue:
+		// 申请创建 Issue 只允许 Developer 及以上；申请资格不授予审批或写入权限。
 		switch role {
 		case store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
 			return true

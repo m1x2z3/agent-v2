@@ -41,7 +41,7 @@ func (s *Store) SeedIssues(ctx context.Context, tenantID string, seeds []Issue) 
 	}
 
 	// 入参先完整校验并计算哈希，避免事务内做可提前失败的工作。
-	candidates := make([]Issue, 0, len(seeds))
+	seedIDs := make([]string, 0, len(seeds))
 	hashes := make(map[string]string, len(seeds))
 	for _, seed := range seeds {
 		if seed.TenantID != tenantID {
@@ -58,7 +58,7 @@ func (s *Store) SeedIssues(ctx context.Context, tenantID string, seeds []Issue) 
 			return result, invalidInput("issues")
 		}
 		hashes[seed.IssueID] = hash
-		candidates = append(candidates, seed)
+		seedIDs = append(seedIDs, seed.IssueID)
 	}
 
 	opCtx, cancel := context.WithTimeout(ctx, s.timeout)
@@ -85,13 +85,13 @@ func (s *Store) SeedIssues(ctx context.Context, tenantID string, seeds []Issue) 
 		return result, issueSeedError(opCtx, "lock issue seed tenant", err)
 	}
 
-	existing, err := readIssueSeedState(opCtx, tx, tenantID)
+	existing, err := readIssueSeedState(opCtx, tx, tenantID, seedIDs)
 	if err != nil {
 		return result, err
 	}
 
-	missing := make([]Issue, 0, len(candidates))
-	for _, seed := range candidates {
+	missing := make([]Issue, 0, len(seeds))
+	for _, seed := range seeds {
 		currentHash, existed := existing[seed.IssueID]
 		if !existed {
 			missing = append(missing, seed)
@@ -122,29 +122,35 @@ func (s *Store) SeedIssues(ctx context.Context, tenantID string, seeds []Issue) 
 		}
 		// 缺少项一次批量插入；空负责人统一存 NULL，读取时再折叠为空字符串。
 		if _, err := tx.Exec(opCtx, `
-			insert into issues (tenant_id, issue_id, title, description, kind, status, assignee)
+			insert into issues (tenant_id, issue_id, title, description, kind, status, assignee, source)
 			select $1, item.issue_id, item.title, item.description, item.kind, item.status,
-			       nullif(item.assignee, '')
+			       nullif(item.assignee, ''), 'seed'
 			from unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
 			     as item(issue_id, title, description, kind, status, assignee)`,
 			tenantID, issueIDs, titles, descriptions, kinds, statuses, assignees,
 		); err != nil {
-			return result, issueSeedError(opCtx, "insert issue seed", err)
+			// 新建记录不参与哈希比对；只有本批实际撞号才由主键拒绝整批导入。
+			failure := issueSeedError(opCtx, "insert issue seed", err)
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "issues_pkey" {
+				return IssueSeedResult{}, errors.Join(ErrIssueSeedConflict, failure)
+			}
+			return IssueSeedResult{}, failure
 		}
 		result.Inserted = len(missing)
 	}
 
 	if err := commitIssueSeed(opCtx, tx); err != nil {
-		return result, err
+		return IssueSeedResult{}, err
 	}
 	return result, nil
 }
 
-// readIssueSeedState 读取当前团队已有 Issue 的内容哈希；非法存量数据不能静默跳过。
-func readIssueSeedState(ctx context.Context, tx pgx.Tx, tenantID string) (map[string]string, error) {
+// readIssueSeedState 只读取本批同号种子，不能读取新建记录的正文或计算其外发哈希。
+func readIssueSeedState(ctx context.Context, tx pgx.Tx, tenantID string, seedIDs []string) (map[string]string, error) {
 	rows, err := tx.Query(ctx, `
 		select issue_id, title, description, kind, status, coalesce(assignee, '')
-		from issues where tenant_id = $1`, tenantID)
+		from issues where tenant_id = $1 and source = 'seed' and issue_id = any($2::text[])`, tenantID, seedIDs)
 	if err != nil {
 		return nil, issueSeedError(ctx, "read issue seed", err)
 	}
@@ -160,9 +166,6 @@ func readIssueSeedState(ctx context.Context, tx pgx.Tx, tenantID string) (map[st
 		}
 		issue.Kind = IssueKind(kind)
 		issue.Status = IssueStatus(status)
-		if err := ValidateIssue(issue); err != nil {
-			return nil, fmt.Errorf("%w: stored row", ErrInvalidIssueData)
-		}
 		hash, err := IssueContentHash(issue)
 		if err != nil {
 			return nil, fmt.Errorf("%w: stored row", ErrInvalidIssueData)

@@ -189,7 +189,7 @@ func TestIntegrationIssueMigrationConstraints(t *testing.T) {
 	st := newIssueStore(t)
 	item := issueFixture()
 	insert := func(v Issue) error {
-		_, err := st.pool.Exec(t.Context(), `insert into issues(tenant_id,issue_id,title,description,kind,status,assignee) values($1,$2,$3,$4,$5,$6,$7)`,
+		_, err := st.pool.Exec(t.Context(), `insert into issues(tenant_id,issue_id,title,description,kind,status,assignee,source) values($1,$2,$3,$4,$5,$6,$7,'seed')`,
 			v.TenantID, v.IssueID, v.Title, v.Description, v.Kind, v.Status, v.Assignee)
 		return err
 	}
@@ -280,7 +280,7 @@ func TestIntegrationIssueMigrationUpgradeRollback(t *testing.T) {
 		if err := st.pool.QueryRow(t.Context(), `select count(*) from issues`).Scan(&count); err != nil || count != 0 {
 			t.Fatal("migration inserted seed data")
 		}
-		if countMigrations(t, st) != 9 || before != snapshot() {
+		if countMigrations(t, st) != 10 || before != snapshot() {
 			t.Fatal("upgrade changed prior rows")
 		}
 	}

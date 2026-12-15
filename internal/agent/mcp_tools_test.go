@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"encoding/json"
+	"errors"
 	"testing"
 
 	"agent-v2/internal/auth"
@@ -22,12 +24,18 @@ func TestMCPDispatcherCatalog(t *testing.T) {
 			t.Fatal("允许重复装配本地与远端工具")
 		}
 	}
-	local := tool.NewExecutor(nil, nil, nil, &gitrepo.Reader{}, &errorlog.Reader{})
+	local := tool.NewExecutor(nil, testRechecker{}, nil, &gitrepo.Reader{}, &errorlog.Reader{})
 	dispatcher, err := newMCPToolDispatcher(local, client, delegation)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []string{tool.NameGetCurrentTime, tool.NameSearchProjectDocs, tool.NameGetIssue, tool.NameListRecentCommits, tool.NameSearchErrorLogs}
+	for _, raw := range []string{`{"title":"test","description":"body","kind":"bug"}`, `{"approved":true}`} {
+		got, err := dispatcher.Invoke(authedContext(), "create_issue", json.RawMessage(raw))
+		if !errors.Is(err, tool.ErrUnknownTool) || got.Output != nil {
+			t.Fatal("dispatcher exposed a write tool")
+		}
+	}
 	for range 2 {
 		got := dispatcher.Definitions()
 		if len(got) != len(want) {

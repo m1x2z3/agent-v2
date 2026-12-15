@@ -238,7 +238,7 @@ func TestMCPProcessLifecycle(t *testing.T) {
 	execSQL(`insert into users(id,username,password_hash) values ('user','process-user','fixture-only')`)
 	execSQL(`insert into tenants(id,name,created_by) values ('team','Team A','user'),('other-team','Team B','user')`)
 	execSQL(`insert into memberships(user_id,tenant_id,role) values ('user','team','developer'),('user','other-team','admin')`)
-	execSQL(`insert into issues(tenant_id,issue_id,title,description,kind,status) values ($1,$2,$3,$4,$5,$6)`,
+	execSQL(`insert into issues(tenant_id,issue_id,title,description,kind,status,source) values ($1,$2,$3,$4,$5,$6,'seed')`,
 		item.TenantID, item.IssueID, item.Title, item.Description, item.Kind, item.Status)
 	manager, err := auth.NewMCPTokenManager(auth.MCPJWTConfig{Secret: mcpTestSecret, Issuer: "test-mcp", Audience: "test-mcp-audience"})
 	if err != nil {
