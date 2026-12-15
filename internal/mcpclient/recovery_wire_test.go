@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"agent-v2/internal/auth"
 	"agent-v2/internal/tool"
 )
 
@@ -107,6 +108,18 @@ func TestMCPRecoveryWire(t *testing.T) {
 		{"call-malformed", call, ErrInvalidRemoteResult},
 		{"call-limit", call, ErrInvalidRemoteResult},
 		{"call-mismatch", call, ErrInvalidRemoteResult},
+		{"call-flag-false", call, nil},
+		{"call-flag-true", call, auth.ErrPermissionDenied},
+		{"call-flag-null", call, ErrInvalidRemoteResult},
+		{"call-flag-string", call, ErrInvalidRemoteResult},
+		{"call-flag-case", call, ErrInvalidRemoteResult},
+		{"legacy-notify-204", legacyCall, nil},
+		{"legacy-notify-401", legacy, auth.ErrUnauthenticated},
+		{"legacy-notify-403", legacy, auth.ErrTenantAccessDenied},
+		{"legacy-notify-500", legacy, ErrRemoteInternal},
+		{"legacy-notify-protocol", legacy, ErrRemoteCall},
+		{"legacy-notify-truncated", legacy, ErrRemoteCall},
+		{"legacy-delete-401", legacyCall, nil},
 		{"legacy-no-tools", legacy + ",DELETE", ErrToolCatalog},
 		{"legacy-no-tools-expire", legacy + ",DELETE", ErrExpiredCredential},
 		{"legacy-list-404", legacyList, ErrRemoteCall},
@@ -173,6 +186,10 @@ func writeRecoveryReply(t *testing.T, w http.ResponseWriter, r *http.Request, na
 		w.WriteHeader(status)
 		io.WriteString(w, "{")
 	}
+	entryError := func(status int, code string) {
+		w.WriteHeader(status)
+		fmt.Fprintf(w, `{"error":{"code":%q,"message":"fixture"}}`, code)
+	}
 	switch method {
 	case "server/discover":
 		switch {
@@ -197,7 +214,22 @@ func writeRecoveryReply(t *testing.T, w http.ResponseWriter, r *http.Request, na
 		}
 		result(`{"protocolVersion":"2025-11-25","capabilities":` + caps + `,"serverInfo":{"name":"fixture","version":"1"}}`)
 	case "notifications/initialized":
-		w.WriteHeader(202)
+		switch name {
+		case "legacy-notify-204":
+			w.WriteHeader(204)
+		case "legacy-notify-401":
+			entryError(401, "UNAUTHENTICATED")
+		case "legacy-notify-403":
+			entryError(403, "TENANT_ACCESS_DENIED")
+		case "legacy-notify-500":
+			entryError(500, "INTERNAL_ERROR")
+		case "legacy-notify-protocol":
+			entryError(403, "MCP_PROTOCOL_ERROR")
+		case "legacy-notify-truncated":
+			truncate(401)
+		default:
+			w.WriteHeader(202)
+		}
 	case "tools/list":
 		// 旧会话只拒绝首次列目录。若 DELETE 断连污染主错误，第二次会错误地成功。
 		switch {
@@ -230,11 +262,24 @@ func writeRecoveryReply(t *testing.T, w http.ResponseWriter, r *http.Request, na
 			io.WriteString(w, strings.Repeat(" ", maxResponseBodyBytes+1))
 		case "call-mismatch":
 			result(fmt.Sprintf(`{"content":[{"type":"text","text":%q}],"structuredContent":{"found":true}}`, notFound))
+		case "call-flag-true":
+			result(fmt.Sprintf(`{"isError":true,"content":[{"type":"text","text":%q}]}`, `{"error":{"code":"PERMISSION_DENIED","message":"fixture"}}`))
+		case "call-flag-false", "call-flag-null", "call-flag-string", "call-flag-case":
+			// 业务内容始终是合法的未命中；只有结果状态不同，不能由 SDK 零值决定成功。
+			flag := map[string]string{
+				"call-flag-false":  `"isError":false,"_meta":{"fixture":true}`,
+				"call-flag-null":   `"isError":null`,
+				"call-flag-string": `"isError":"false"`,
+				"call-flag-case":   `"isError":false,"IsError":true`,
+			}[name]
+			result(fmt.Sprintf(`{%s,"content":[{"type":"text","text":%q}]}`, flag, notFound))
 		default:
 			result(fmt.Sprintf(`{"content":[{"type":"text","text":%q}]}`, notFound))
 		}
 	case "DELETE":
 		switch {
+		case name == "legacy-delete-401":
+			entryError(401, "UNAUTHENTICATED")
 		case strings.HasSuffix(name, "-expire"):
 			select {
 			case <-r.Context().Done():

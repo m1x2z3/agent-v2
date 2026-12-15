@@ -41,8 +41,18 @@ func TestMCPAgentDebugFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, team := range []string{"team-a", "team-b", "recheck-failure"} {
-		t.Run(team, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, team string
+		nullStatus bool
+	}{
+		{"team-a", "team-a", false},
+		{"team-b", "team-b", false},
+		{"recheck-failure", "team-a", false},
+		{"null-agent", "team-a", true},
+		{"null-run", "team-a", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			team := tc.team
 			db := &authenticationFixture{user: store.UserCredentials{ID: "user-1", PasswordHash: hash}, members: []store.Membership{{TenantID: team, TenantName: "Synthetic", Role: store.RoleDeveloper}}}
 			login, err := auth.NewLoginService(db, apiTokens, auth.NewLoginGuard())
 			if err != nil {
@@ -60,7 +70,7 @@ func TestMCPAgentDebugFlow(t *testing.T) {
 			// 前三次为发现、列目录、调用的入口验签查库；第四次为工具执行前复查。
 			var reads atomic.Int32
 			remoteIdentity, err := auth.NewIdentityService(businessIdentityStoreFunc(func(ctx context.Context, user, tenant string) (store.UserIdentity, error) {
-				if reads.Add(1) == 4 && team == "recheck-failure" {
+				if reads.Add(1) == 4 && tc.name == "recheck-failure" {
 					return store.UserIdentity{}, errors.New("private-identity-failure")
 				}
 				return db.GetUserIdentity(ctx, user, tenant)
@@ -102,6 +112,10 @@ func TestMCPAgentDebugFlow(t *testing.T) {
 				if _, _, err := jwt.NewParser().ParseUnverified(raw, &claims); err != nil || claims.ExpiresAt == nil || claims.IssuedAt == nil ||
 					claims.ExpiresAt.Unix() > loginExpiry.Load() || claims.ExpiresAt.Sub(claims.IssuedAt.Time) != auth.MCPTokenLifetime {
 					t.Error("MCP 委派期限不正确")
+				}
+				if tc.nullStatus && r.Header.Get("Mcp-Method") == "tools/call" {
+					injectNullCallStatus(t, remote, w, r)
+					return
 				}
 				remote.ServeHTTP(w, r)
 			}))
@@ -147,14 +161,29 @@ func TestMCPAgentDebugFlow(t *testing.T) {
 				t.Fatal(err)
 			}
 			loginExpiry.Store(signed.ExpiresAt.Unix())
-			conv := request("/conversations", `{"title":"MCP Debug"}`, 201)
-			path := "/conversations/" + conv["id"].(string) + "/runs"
+			path := "/agent"
+			if tc.name != "null-agent" {
+				conv := request("/conversations", `{"title":"MCP Debug"}`, 201)
+				path = "/conversations/" + conv["id"].(string) + "/runs"
+			}
 			const body = `{"question":"查询合成工单","mode":"auto"}`
-			if team == "recheck-failure" {
-				request(path, body, 500)
-				p, ok := st.lastFail()
-				if !ok || p.Status != store.RunStatusFailed || p.ErrorCode != codeInternalError || p.ErrorStage != "tool" || st.finishCount() != 0 || model.callCount() != 2 {
-					t.Fatal("身份复查故障未安全收尾")
+			if tc.name == "recheck-failure" || tc.nullStatus {
+				status, code := 500, codeInternalError
+				if tc.nullStatus {
+					status, code = 502, codeAgentFailed
+				}
+				response := request(path, body, status)
+				failure, ok := response["error"].(map[string]any)
+				if !ok || failure["code"] != code || response["answer"] != nil || response["tool_calls"] != nil ||
+					st.finishCount() != 0 || model.callCount() != 2 {
+					t.Fatal("工具失败后错误分类不符、继续回答或生成成功快照")
+				}
+				if path == "/agent" {
+					if st.startCount() != 0 || st.failCount() != 0 {
+						t.Fatal("临时请求不应写入 Run")
+					}
+				} else if p, ok := st.lastFail(); !ok || st.failCount() != 1 || p.Status != store.RunStatusFailed || p.ErrorCode != code || p.ErrorStage != "tool" {
+					t.Fatal("工具故障未按原分类完成失败收尾")
 				}
 			} else {
 				first := request(path, body, 201)
@@ -178,6 +207,28 @@ func TestMCPAgentDebugFlow(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 仅替换真实成功响应的状态字段，保留协议 ID、工具正文及服务端授权检查。
+func injectNullCallStatus(t *testing.T, remote http.Handler, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	remote.ServeHTTP(rec, r)
+	var reply map[string]any
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &reply) != nil {
+		t.Error("未收到可注入故障的 MCP 响应")
+		return
+	}
+	result, ok := reply["result"].(map[string]any)
+	if !ok || result["content"] == nil || result["isError"] == true {
+		t.Error("注入前工具调用未成功")
+		return
+	}
+	result["isError"] = nil
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(reply); err != nil {
+		t.Error("写入模拟响应失败")
 	}
 }
 

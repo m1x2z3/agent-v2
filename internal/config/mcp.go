@@ -61,7 +61,7 @@ func LoadMCP() (MCPConfig, error) {
 }
 
 // LoadMCPClient 仅由需要调用独立 MCP Server 的 API 进程显式调用。
-// 它不接受端口 0，且把整次远端操作的默认预算固定为 30 秒、上限 5 分钟。
+// 它不接受端口 0，且把整次远端操作的默认预算固定为 120 秒、上限 5 分钟。
 func LoadMCPClient() (MCPClientConfig, error) {
 	values, err := readDotenv(dotenvFile)
 	if err != nil {

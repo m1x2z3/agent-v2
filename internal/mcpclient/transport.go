@@ -346,6 +346,11 @@ func (t *Transport) checkResponse(req *jsonrpc.Request, status int, data []byte)
 		if (status == http.StatusAccepted || status == http.StatusNoContent) && len(data) == 0 {
 			return nil
 		}
+		// 旧协议初始化通知也会经过认证入口；只有 DELETE 清理失败不参与主错误分类。
+		if req != nil && status >= http.StatusBadRequest {
+			t.recordTerminalStatus(status, errorCode(data))
+			return ErrRemoteCall
+		}
 		return ErrInvalidRemoteResult
 	}
 	// HTTP 入口错误不是协议降级信号。仅保存完整、已知外形的错误码，不保留正文。
@@ -367,6 +372,9 @@ func (t *Transport) checkResponse(req *jsonrpc.Request, status int, data []byte)
 	if req.Method == "server/discover" {
 		return t.checkDiscovery(resp)
 	}
+	if req.Method == "tools/call" && resp.Error == nil {
+		return validateCallStatus(resp.Result)
+	}
 	// SDK 会先过滤非法参数头注解，必须在过滤前检查数量和唯一性。
 	// 否则两个同名工具中恰好一个被过滤时，客户端将误以为原始目录无重复。
 	if req.Method == "tools/list" && resp.Error == nil {
@@ -375,6 +383,24 @@ func (t *Transport) checkResponse(req *jsonrpc.Request, status int, data []byte)
 			return ErrInvalidRemoteResult
 		}
 		return validateCatalogFor(&page, t.expectedTool)
+	}
+	return nil
+}
+
+// SDK 将 isError:null 解码为 false。先区分缺省与显式非布尔值，
+// 拒绝大小写变体，避免状态被忽略；其余字段（包括元数据）仍交给 SDK。
+func validateCallStatus(result json.RawMessage) error {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(result, &fields) != nil {
+		return ErrInvalidRemoteResult
+	}
+	for key, value := range fields {
+		if !strings.EqualFold(key, "isError") {
+			continue
+		}
+		if key != "isError" || (string(value) != "true" && string(value) != "false") {
+			return ErrInvalidRemoteResult
+		}
 	}
 	return nil
 }

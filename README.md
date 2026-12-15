@@ -69,7 +69,7 @@ env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go test \
    ```
    输出 `dataset_version=error-log-demo-v1`、固定半开范围、新增/跳过数量及 500 项候选；重复执行按业务字段幂等。
 7. **模型外发白名单**：`DOCUMENT_MODEL_ACCESS_ALLOWLIST` 只控制文档检索；`ISSUE_MODEL_ACCESS_ALLOWLIST` 只控制 Issue 外发；`GIT_MODEL_ACCESS_ALLOWLIST` 只控制提交摘要外发；`ERROR_LOG_MODEL_ACCESS_ALLOWLIST` 只控制日志外发，`[]` 表示不批准。本地 `docs-search` 与预览不受影响。格式见 `.env.example`。
-8. **人工批准并重启**：检查 `issues-seed`、`git-commits-preview` 或 `error-logs-seed` 输出的候选后，填入对应白名单；内容/提交变化会使旧批准失效。Issue 批准由 MCP Server 加载，只重启 API 不生效。其余工具白名单由 API 加载，仓库登记/启停不要求重启。
+8. **人工批准并重启**：核对 `docs-import` 输出的文档版本或 `issues-seed`、`git-commits-preview`、`error-logs-seed` 输出的候选后，填入对应白名单。新增、更新或撤销批准都要重启执行工具的进程：文档和 Issue 需重启 MCP Server，仅重启 API 无效；Git 和日志的 Agent 本地路径需重启 API，MCP 路径需重启 MCP Server。仓库登记和启停无需重启。
 9. **CLI Token**：`docs-import`、`docs-search`、`agent-smoke`、`issues-seed`、`git-commits-preview`、`error-logs-seed` 只从进程环境读取 `AGENT_ACCESS_TOKEN`；不接受命令行 Token，也不从 `.env` 补齐。
 10. **业务 HTTP**：所有业务路径需要 `Authorization: Bearer <token>`；无模型 Key 时认证与查询可用，执行请求返回 `503 MODEL_NOT_CONFIGURED`。`get_issue`、`list_recent_commits` 与 `search_error_logs` 只通过 `POST /agent` 或 Run 的 `auto` 模式调用，不新增 HTTP 路由。
 
@@ -85,7 +85,7 @@ createdb agent_v2
 
 然后按下方「本机 pgvector 环境」准备匹配 PG17 的扩展文件，并在目标数据库启用 `public.vector 0.8.7`。应用不会自动安装或升级扩展；扩展缺失、版本或 schema 不符时，首次文档迁移明确失败，服务不会监听端口。
 
-启动服务（自动执行尚未应用的建表迁移，不搬运旧文档数据）。配置了对话模型时须先准备 [MCP 配置](#mcp-配置)，使用 Issue 工具还需要启动独立 MCP Server：
+启动 API（自动执行尚未应用的建表迁移，不搬运旧文档数据）。配置了对话模型时须先准备 [MCP 配置](#mcp-配置)。文档检索、文档问答和 Issue 查询还需要[启动独立 MCP Server](#独立-mcp-server-与-agent-接入)：
 
 ```bash
 GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
@@ -621,7 +621,7 @@ curl -i "http://127.0.0.1:18080/conversations/$CONVERSATION_ID/runs" \
   -d '{"question":"文档发布前需要完成什么？","mode":"documents"}'
 ```
 
-服务需要已配置的对话模型、Embedding 和数据库；要得到有引用的回答，先以 Maintainer 及以上身份用 `cmd/docs-import` 导入文档，再由 Owner 把相应团队、文档、版本加入 `DOCUMENT_MODEL_ACCESS_ALLOWLIST` 并重启。首次保存成功返回 201，临时请求和终态重放返回 200；拒答也属于成功。
+API 需要对话模型，MCP Server 需要 Embedding，两者连接同一业务数据库。要得到有引用的回答，先以 Maintainer 及以上身份用 `cmd/docs-import` 导入文档，再由 Owner 把相应团队、文档、版本加入 MCP Server 的 `DOCUMENT_MODEL_ACCESS_ALLOWLIST` 并重启 MCP Server。首次保存成功返回 201，临时请求和终态重放返回 200；拒答也属于成功。
 
 - 成功响应保留 `answer`，另加 `mode:"documents"`、`document_answer`。后者包括 `status` 和非 null 的 `citations` 数组。
 - 有证据回答：`status:"answered"`，引用 1～3 个本次实际检索命中。引用包含 `document_id`、`version_id`、`sequence`、`heading_path`、字节/行号范围；标题与坐标来自工具证据，不接受模型编造。引用存在不等于已证明每句话由证据支持。
@@ -853,7 +853,7 @@ HTTP/1.1 200 OK
 
 两个进程必须连接同一业务数据库，并使用相同的 `MCP_ADDR` 和 `MCP_JWT_*`。按上方配置生成一次独立 MCP 密钥，在两个终端分别通过受保护的环境变量注入同一份值。不要在每次启动时重新生成。`AUTH_JWT_*` 和模型凭证仅供 API 使用。文档与 Issue 的外发批准由 MCP Server 配置决定；Git/日志的本地 Agent 路径仍由 API 自身配置检查，MCP 路径由 MCP Server 配置检查。MCP Server 还需要可访问同一批已登记仓库的 Git 可执行文件和 Embedding 配置。
 
-终端一（已配置 `DATABASE_URL`、`MCP_JWT_SECRET` 和 Issue 批准列表）：
+终端一（已配置 `DATABASE_URL`、`MCP_JWT_SECRET`、Embedding 和所需工具的批准列表）：
 
 ```bash
 MCP_ADDR=127.0.0.1:18081 \
@@ -893,6 +893,7 @@ MCP 配置校验
 - Streamable HTTP，无状态、JSON 响应；不建立 SSE 会话。
 - 服务端请求体上限 256 KiB；读取请求体最多 30 秒，认证、协议处理、工具执行和写出响应最多 5 分钟，认证后按 Token 到期继续收紧。参数上限 8 KiB，文档/Issue 结果上限 32 KiB，Git/日志结果上限 64 KiB。
 - 客户端限制响应头 32 KiB、响应体 256 KiB，拒绝流式、压缩和重复字段响应。发现响应非法或超限时停止调用；只有明确不支持发现方法或合法的版本协商才允许旧协议初始化。
+- 旧协议初始化通知收到已知认证、团队或内部错误时，保留对应的 401、403 或 500 分类。`tools/call` 结果的 `isError` 可省略，提供时必须是布尔值；`null` 等非法值返回 `502 AGENT_FAILED`，不继续回答或保存成功快照。
 - SDK 响应经过 512 KiB 有界缓冲：成功结果不变，协议错误仅返回关联 ID、错误码与固定安全文案，不回显参数或原始诊断。
 - 已接受的新旧协议均将 HTTP 取消及期限传到工具依赖；断连后不继续无期限执行查询。
 - `tools/list` 固定返回 `search_project_docs`、`get_issue`、`list_recent_commits`、`search_error_logs` 四项，参数 Schema 拒绝额外字段。
@@ -1059,7 +1060,7 @@ curl --noproxy '*' -fsS --max-time 180 http://127.0.0.1:11434/api/embed \
 | `EMBEDDING_DIMENSIONS` | `1024`，预期返回维度，不请求裁剪 |
 | `EMBEDDING_TIMEOUT` | `60s`，两次请求共用的超时预算 |
 
-模型检查和向量生成不是原子操作，调用期间不得修改模型标签的指向。配置加载不联网；有对话模型 Key 的服务通过 Searcher 构造 Embedding 客户端，但不探测 Ollama，离线只在实际搜索时失败。非法数值配置仍会使配置加载失败；有 Key 时模型身份、维度或地址不符合检索契约也会阻止启动。
+模型检查和向量生成不是原子操作，调用期间不得修改模型标签的指向。配置加载不联网，非法数值配置仍会使加载失败。MCP Server 启动时通过 Searcher 构造 Embedding 客户端，模型身份、维度或地址不符合检索契约会阻止启动；启动不探测 Ollama，离线只在实际搜索时失败。API 不构造 Searcher，也不直接访问 Ollama。
 
 在项目根目录运行：
 
@@ -1224,7 +1225,9 @@ Run(question)
 - Agent 内部不额外限制问题长度；HTTP 入口已将问题限制为最多 4000 runes、请求体最多 16 KiB。
 - 调试提示：时间工具超时是 **2 秒墙钟时间**，搜索有独立预算；在调试器里停在断点上也会消耗预算，用 Run 模式验证超时行为。
 
-`agent.New` 显式接收执行器，同时编译 `run` 和 `documents` 两条独立链。server 注入带 Searcher 与 Issue Reader 的执行器；`agent-smoke` 传 nil 检索器与 nil Reader，仅提供时间工具，但登录身份验证与工具前权限复查仍需数据库；请求搜索或 Issue 会返回未知工具错误，没有内置语料回退。server 的 `/agent` 或创建 Run 入口中，auto 是否搜索由模型决策，documents 则调用 `RunDocuments` 固定搜索一次，不进入工具决策循环，也不在失败后回退 auto。
+`cmd/server` 使用 `agent.NewWithMCP` 装配 `run` 和 `documents` 两条独立链。时间、Git 和日志使用本地执行器，文档与 Issue 通过 MCP 调用。`/agent` 或创建 Run 时，auto 是否搜索由模型决策，documents 则调用 `RunDocuments` 固定搜索一次，不进入工具决策循环，也不在失败后回退 auto。
+
+`agent-smoke` 使用 `agent.New`，只提供本地时间工具。登录身份验证与工具前权限复查仍需数据库；请求搜索或 Issue 会返回未知工具错误，没有内置语料回退。
 
 手动验证（`agent-smoke` 会调用配置的真实对话模型）：
 
