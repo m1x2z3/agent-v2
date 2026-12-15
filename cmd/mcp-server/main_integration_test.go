@@ -360,3 +360,83 @@ func TestMCPProcessMigrationFailure(t *testing.T) {
 		t.Fatal("迁移失败后仍尝试监听")
 	}
 }
+
+func TestMCPProcessRestartAtSameAddress(t *testing.T) {
+	if strings.TrimSpace(os.Getenv("DATABASE_TEST_URL")) == "" {
+		t.Skip("DATABASE_TEST_URL 未设置；MCP 同址重启未执行")
+	}
+	binary := buildMCPServer(t)
+	_, observer := testutil.Database(t)
+	addr := mcpProcessAddress(t)
+	env := mcpProcessEnv(addr, os.Getenv("DATABASE_URL"), mcpTestSecret, "")
+	first := startMCPProcess(t, binary, env)
+	waitMCPProcessReady(t, addr)
+	// 种子身份不依赖 Issue 数据；tools/list 只证明新 Server 能完成认证和发现。
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := observer.Exec(ctx, `insert into users(id,username,password_hash) values ('restart-user','restart-user','fixture-only')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := observer.Exec(ctx, `insert into tenants(id,name,created_by) values ('restart-team','Restart Team','restart-user')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := observer.Exec(ctx, `insert into memberships(user_id,tenant_id,role) values ('restart-user','restart-team','developer')`); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := auth.NewMCPTokenManager(auth.MCPJWTConfig{Secret: mcpTestSecret, Issuer: "test-mcp", Audience: "test-mcp-audience"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := manager.Sign("restart-user", "restart-team", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstSession, err := connectMCPProcess(t, "http://"+addr+"/mcp", token)
+	if err != nil {
+		t.Fatal("首次 MCP Session 连接失败")
+	}
+	if catalog, err := firstSession.ListTools(t.Context(), nil); err != nil || len(catalog.Tools) != 4 {
+		t.Fatalf("首次四工具目录失败: %v", err)
+	}
+	_ = firstSession.Close()
+	if err := first.command.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-first.done:
+	case <-time.After(8 * time.Second):
+		t.Fatal("首次 MCP 进程未退出")
+	}
+	if first.err != nil {
+		t.Fatalf("首次 MCP 进程退出错误: %v", first.err)
+	}
+
+	_ = startMCPProcess(t, binary, env)
+	waitMCPProcessReady(t, addr)
+	secondSession, err := connectMCPProcess(t, "http://"+addr+"/mcp", token)
+	if err != nil {
+		t.Fatal("同址重启后的新 MCP Session 连接失败")
+	}
+	if catalog, err := secondSession.ListTools(t.Context(), nil); err != nil || len(catalog.Tools) != 4 {
+		t.Fatalf("同址重启后四工具目录失败: %v", err)
+	}
+	_ = secondSession.Close()
+}
+
+func waitMCPProcessReady(t *testing.T, addr string) {
+	t.Helper()
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get("http://" + addr + "/mcp")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusUnauthorized {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("MCP 进程未就绪")
+}

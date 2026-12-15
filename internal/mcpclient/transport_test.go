@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -177,5 +179,23 @@ func TestMCPParentCancellation(t *testing.T) {
 	}
 	if sent.Load() != 1 {
 		t.Fatal("取消后仍然出站")
+	}
+}
+
+func TestTransientTransportClassification(t *testing.T) {
+	for _, err := range []error{
+		&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+		&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET},
+		io.ErrUnexpectedEOF,
+	} {
+		if !errors.Is(classifyTransportError(err), ErrTransientTransport) {
+			t.Fatalf("%v 未归为可重建传输故障", err)
+		}
+	}
+	if errors.Is(classifyTransportError(context.DeadlineExceeded), ErrTransientTransport) {
+		t.Fatal("期限耗尽被归为可重建故障")
+	}
+	if errors.Is(classifyTransportError(&net.DNSError{Err: "private-dns", IsNotFound: true}), ErrTransientTransport) {
+		t.Fatal("DNS 错误被归为可重建故障")
 	}
 }

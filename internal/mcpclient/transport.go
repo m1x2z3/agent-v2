@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -38,6 +39,8 @@ var (
 	ErrCompressedResponse  = errors.New("mcpclient: compressed response is not accepted")
 	ErrRedirect            = errors.New("mcpclient: redirect is not accepted")
 	ErrTransportTerminated = errors.New("mcpclient: transport already terminated")
+	// ErrTransientTransport 表示首次准备阶段可识别的连接中断；是否重建由上层决定。
+	ErrTransientTransport = errors.New("mcpclient: transient transport failure")
 )
 
 // Transport 固定目标、按调用注入专用凭证，并拒绝代理、重定向和压缩响应。
@@ -129,7 +132,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	// 用 SDK 自己的解码器辨认出站方法；不依赖只有新协议才携带的 Mcp-Method。
-	rpc, err := outgoingRPC(req)
+	rpc, err := decodeOutgoingRPC(req)
 	if err != nil {
 		closeRequestBody(req)
 		return nil, t.fail(err)
@@ -152,6 +155,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone.Header.Del("Authorization")
 	clone.Header.Del("Cookie")
 	clone.Header.Del("Idempotency-Key")
+	clone.Header.Del("X-Idempotency-Key")
 	clone.Header.Del("Accept-Encoding")
 	clone.Header.Set("Authorization", "Bearer "+t.accessToken)
 	// 使用 URL 中的固定 Host，不接受调用方改写 Host 字段。
@@ -162,13 +166,36 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		return nil, t.fail(fixedTransportError(err))
+		// SDK 也可能在 Connect 返回前自行关闭会话。DELETE 不参与主故障分类。
+		if rpc == nil {
+			return nil, ErrRemoteCall
+		}
+		return nil, t.fail(classifyTransportError(err))
 	}
 	data, err := readResponse(resp)
 	if err != nil {
+		if rpc == nil {
+			return nil, ErrRemoteCall
+		}
+		// 已收到的拒绝/协议状态优先于后续读错误，不能让一个 401/429/5xx
+		// 因为正文中途断开而变成可重建的连接故障。
+		if errors.Is(err, ErrRedirect) || errors.Is(err, ErrCompressedResponse) || errors.Is(err, ErrResponseTooLarge) {
+			return nil, t.fail(err)
+		}
+		if isTerminalHTTPFailure(resp.StatusCode) {
+			t.recordTerminalStatus(resp.StatusCode, "")
+			return nil, t.fail(ErrRemoteCall)
+		}
+		// 只有正常响应的正文中断才允许重建；400/404 不属于正常响应。
+		if resp.StatusCode != http.StatusOK && errors.Is(err, ErrTransientTransport) {
+			return nil, t.fail(ErrRemoteCall)
+		}
 		return nil, t.fail(err)
 	}
 	if err := t.checkResponse(rpc, resp.StatusCode, data); err != nil {
+		if rpc == nil {
+			return nil, err
+		}
 		return nil, t.fail(err)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(data))
@@ -189,7 +216,9 @@ func (t *Transport) validateRequest(req *http.Request) error {
 	return nil
 }
 
-func outgoingRPC(req *http.Request) (*jsonrpc.Request, error) {
+// decodeOutgoingRPC 解析 SDK 即将发出的 JSON-RPC 请求，供发送前检查方法、
+// 工具名和请求 ID；不修改原始请求体，也不执行工具。
+func decodeOutgoingRPC(req *http.Request) (*jsonrpc.Request, error) {
 	if req.Method == http.MethodDelete {
 		return nil, nil // 旧会话的关闭请求没有 JSON-RPC 正文。
 	}
@@ -237,11 +266,13 @@ func (t *Transport) beforeSend(rpc *jsonrpc.Request) error {
 		t.allowLegacy = false
 	case "tools/list":
 		if t.listSent || t.callSent {
+			t.terminal = ErrCallAlreadySent
 			return ErrCallAlreadySent
 		}
 		t.listSent = true
 	case "tools/call":
 		if t.callSent {
+			t.terminal = ErrCallAlreadySent
 			return ErrCallAlreadySent
 		}
 		// Transport 与 SDK 使用同一工具选择，防止目录/调用被替换。
@@ -281,7 +312,7 @@ func readResponse(resp *http.Response) ([]byte, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
 	if err != nil {
-		return nil, fixedTransportError(err)
+		return nil, classifyTransportError(err)
 	}
 	if len(data) > maxResponseBodyBytes {
 		return nil, ErrResponseTooLarge
@@ -292,6 +323,24 @@ func readResponse(resp *http.Response) ([]byte, error) {
 	return data, nil
 }
 
+// isTerminalHTTPFailure 表示该 HTTP 状态已经是本次 MCP 调用的明确上游失败，
+// 后续读错误不能把它改判为可重建连接故障。200 是成功；400/404 属于 SDK
+// 协议协商或普通路由失败路径，也不进入这个“终止失败”分支。
+func isTerminalHTTPFailure(status int) bool {
+	return status != http.StatusOK && status != http.StatusBadRequest && status != http.StatusNotFound
+}
+
+// 状态和已验证的错误码必须来自同一响应，不能由后续请求补写。
+func (t *Transport) recordTerminalStatus(status int, code string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.terminal == nil {
+		t.terminal = ErrRemoteCall
+		t.terminalStatus = status
+		t.terminalCode = code
+	}
+}
+
 func (t *Transport) checkResponse(req *jsonrpc.Request, status int, data []byte) error {
 	if req == nil || !req.IsCall() {
 		if (status == http.StatusAccepted || status == http.StatusNoContent) && len(data) == 0 {
@@ -300,14 +349,8 @@ func (t *Transport) checkResponse(req *jsonrpc.Request, status int, data []byte)
 		return ErrInvalidRemoteResult
 	}
 	// HTTP 入口错误不是协议降级信号。仅保存完整、已知外形的错误码，不保留正文。
-	if status != http.StatusOK && status != http.StatusBadRequest && status != http.StatusNotFound {
-		t.mu.Lock()
-		if t.terminal == nil {
-			t.terminal = ErrRemoteCall
-			t.terminalStatus = status
-			t.terminalCode = errorCode(data)
-		}
-		t.mu.Unlock()
+	if isTerminalHTTPFailure(status) {
+		t.recordTerminalStatus(status, errorCode(data))
 		return ErrRemoteCall
 	}
 	msg, err := jsonrpc.DecodeMessage(data)
@@ -403,13 +446,34 @@ func closeRequestBody(req *http.Request) {
 	}
 }
 
-func fixedTransportError(err error) error {
+// classifyTransportError 在脱敏前保留有限的可重建类别；只接受明确的连接拒绝、
+// 重置、管道关闭和响应体意外中断。超时、TLS、DNS、协议与目标错误不重建。
+func classifyTransportError(err error) error {
 	if errors.Is(err, context.Canceled) {
 		return context.Canceled
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return context.DeadlineExceeded
 	}
+	if transientTransportError(err) {
+		return ErrTransientTransport
+	}
 	// 不把底层 URL、代理或 TLS 诊断交给上层或日志。
 	return errors.New("mcpclient: transport failed")
+}
+
+func transientTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, net.ErrClosed)
 }

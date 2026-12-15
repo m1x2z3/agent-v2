@@ -436,6 +436,12 @@ func startMCPTestProcess(t *testing.T, binary, dsn, allowlist string, extra ...s
 	if err := listener.Close(); err != nil {
 		t.Fatal("release MCP port failed")
 	}
+	return startMCPTestProcessAt(t, binary, dsn, addr, allowlist, extra...)
+}
+
+// 同址重启时只替换 MCP 子进程，保留 API 进程及其原始地址配置。
+func startMCPTestProcessAt(t *testing.T, binary, dsn, addr, allowlist string, extra ...string) *mcpTestProcess {
+	t.Helper()
 	p := &mcpTestProcess{addr: addr, done: make(chan struct{})}
 	p.cmd = exec.Command(binary)
 	p.cmd.Dir = t.TempDir()

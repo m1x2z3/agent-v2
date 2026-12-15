@@ -8,7 +8,7 @@
 
 第六阶段当前验证：总体审查发现的写接口查询串未拒绝、并发测试随机失败、关键测试缺口和文档状态矛盾已整改。原并发用例连续 50 次、新增契约/锁用例连续 10 轮通过；带/不带隔离 PostgreSQL 的全量普通与 race、vet、构建及格式检查通过。真实进程验收使用 PostgreSQL 17.12 和 Fake 模型，覆盖重启持久化、权限变化及私有资源隔离。开发库未迁移，未创建真实账号，未调用真实模型；第四周整体验收仍待 Owner 确认。
 
-第五周第一阶段 `4f3663b` 和第二阶段 `709608a` 已提交。第三阶段已整改，待复审。独立 MCP Server 暴露文档、Issue、Git 提交和错误日志四个只读工具；Agent 通过 MCP 检索文档、查询 Issue，时间、Git 和日志仍在本地执行。见[第三阶段审查记录](z_docs/code_review/week5-stage3-research-tools.md)和[独立 MCP Server 与 Agent 接入](#独立-mcp-server-与-agent-接入)。
+第五周第一阶段 `4f3663b`、第二阶段 `709608a`、第三阶段 `2c2b029` 及修复 `81ff636` 已提交。独立 MCP Server 暴露文档、Issue、Git 提交和错误日志四个只读工具；Agent 通过 MCP 检索文档、查询 Issue，时间、Git 和日志仍在本地执行。第四阶段增加准备阶段一次有限重建，进入 `tools/call` 后不重放。整改与验证结果见[第四阶段审查](z_docs/code_review/week5-stage4-mcp-recovery.md)，不代表整周验收。另见[第三阶段审查记录](z_docs/code_review/week5-stage3-research-tools.md)和[独立 MCP Server 与 Agent 接入](#独立-mcp-server-与-agent-接入)。
 
 本机导入、检索和 smoke CLI 从进程环境读取 `AGENT_ACCESS_TOKEN`，验签并检查当前团队及角色，仍只面向可信本机操作者。原七项业务进程验收已恢复条件执行：普通进程用例需要 `DATABASE_TEST_URL`，真实模型用例还需对应显式开关；未启用的 Skip 不计通过。
 
@@ -940,10 +940,37 @@ Authorization: Bearer <MCP JWT>
 
 MCP 失败不会回退本地文档或 Issue，也不会把远端错误正文作为成功工具结果。新建 Run 走原有 `FinishRun`/`FailRun`，已保存 Run 的 GET 和重放仍只读快照，不调用 MCP。当前没有公开 MCP Token 兑换接口或 Agent MCP Client 配置面板。
 
+### 故障与有限恢复
+
+每次 MCP 工具操作仍创建独立 Transport 和 SDK Session，不复用授权状态或连接池。恢复范围只限**工具调用尚未发出之前**的准备阶段：
+
+```text
+连接
+→ 协议协商
+→ tools 能力检查
+→ tools/list
+→ 目录校验
+```
+
+首次准备遇到明确的拨号拒绝、连接重置、管道关闭或正常响应体意外中断时，释放本次 Session/Transport。仅当剩余预算超过 100 毫秒时，等待 100 毫秒后使用同一 MCP Token 和同一截止时间重新准备一次。等待可取消；重新发现时再次检查身份、能力及所选工具契约。
+
+不恢复：
+
+- 已经进入 `tools/call` 的任何失败
+- 普通 404、401/403、429、5xx
+- 重定向、压缩、SSE、响应超限
+- 协议版本、能力、目录或 Schema 不兼容
+- 父请求取消/超时、凭证到期、拨号超时
+- 工具业务拒绝、非法结果和 Session 关闭失败
+
+进入 `tools/call` 后，即使只读工具也不自动重放。传输中断且结果未知、明确协议拒绝和非法响应分别分类。SDK 因 `CodeHeaderMismatch` 尝试刷新目录或重发工具时，Transport 仍会拦截第二次 `tools/list`/`tools/call`。
+
+旧会话关闭失败不触发重建，也不覆盖主错误或已校验的结果。关闭期间若凭证或预算到期，仍以到期为准。MCP Server 中断在途工具调用时，当前调用失败；Server 恢复后，后续**新**请求可以重新连接、认证、发现和调用。历史 Run 的 GET 和同键重放只读数据库快照，不访问 MCP。
+
 ### 未实现
 
 - Agent 的 Git 提交、错误日志路径迁移到 MCP（仍为本地）
-- 公开 Token 签发 API、MCP 会话复用、断开重连和事件恢复
+- 公开 Token 签发 API、MCP 会话复用、在途工具续跑和事件恢复
 - `stdio`、旧版 HTTP+SSE 或任意出站地址
 - OAuth、Token 撤销、完整 SSRF 攻防
 
@@ -961,7 +988,7 @@ env -u GOROOT GOTOOLCHAIN=local \
   -run 'TestMCP|TestIntegrationIssueLifecycle' -count=1 -v -timeout=3m
 ```
 
-第三阶段还使用真实 API + MCP 子进程、隔离 PostgreSQL 和 Fake 对话/Embedding，验证 Issue 生命周期、文档答案、文档搜索和文档质量采集；文档检索已不再使用 API 本地 Searcher。未配置 `DATABASE_TEST_URL` 时外部数据库用例 Skip，不计通过。实际结果见[第二阶段记录](z_docs/plan/week5-stage2-agent-mcp-integration.md)和[第三阶段记录](z_docs/plan/week5-stage3-research-tools.md)，不代表真实模型或整周验收。
+第四阶段的 `cmd/server` 测试 `TestMCPRecoveryDebugFlow` 支持独立调试两个分支。`restart` 保持 API 直连并同址重启 MCP；`interrupt` 在文档检索进入 Embedding Fake 后中断 MCP，通过观察代理核对没有重放。两者都验证停服和恢复后历史 Run 的查询与幂等重放。未配置 `DATABASE_TEST_URL` 时数据库用例 Skip，不计通过。无需数据库的回环故障矩阵见 `internal/mcpclient` 的 `TestMCPRecoveryWire` 和 `TestMCPRecoveryBeforeCall`。实际结果见[第二阶段记录](z_docs/plan/week5-stage2-agent-mcp-integration.md)、[第三阶段记录](z_docs/plan/week5-stage3-research-tools.md)和[第四阶段记录](z_docs/plan/week5-stage4-mcp-recovery.md)，不代表真实模型或整周验收。
 
 ## 退出
 
