@@ -71,7 +71,7 @@ func TestPrepareCreateIssue(t *testing.T) {
 
 func TestPrepareCreateIssueBounds(t *testing.T) {
 	encode := func(title, body string) string {
-		raw, err := json.Marshal(createIssueArguments{Title: title, Description: body, Kind: "requirement"})
+		raw, err := json.Marshal(map[string]string{"title": title, "description": body, "kind": "requirement"})
 		if err != nil {
 			t.Fatal("fixture encoding failed")
 		}
@@ -84,6 +84,11 @@ func TestPrepareCreateIssueBounds(t *testing.T) {
 	if err != nil || p.Title != title || p.Description != body || p.Kind != store.IssueKindRequirement {
 		t.Fatal("exact limits rejected or input changed")
 	}
+	args, err := ParseCreateIssueArguments(json.RawMessage(raw))
+	if err != nil || args != (CreateIssueArguments{Title: p.Title, Description: p.Description, Kind: p.Kind}) {
+		t.Fatal("纯解析与提案入口对中文、空白或边界长度的处理不一致")
+	}
+	assertProposalRedacted(t, args, title, body)
 	invalid := []string{
 		`{}`, `{"title":"Synthetic","description":"Body","kind":"other"}`,
 		`{"title":" ","description":"Body","kind":"bug"}`,
@@ -104,6 +109,11 @@ func TestPrepareCreateIssueBounds(t *testing.T) {
 	}
 	rechecker := &proposalRechecker{identity: testIdentity()}
 	for i, input := range invalid {
+		args, parseErr := ParseCreateIssueArguments(json.RawMessage(input))
+		if args != (CreateIssueArguments{}) || !errors.Is(parseErr, ErrInvalidArguments) {
+			t.Fatalf("纯解析未拒绝非法输入 %d", i)
+		}
+		assertProposalRedacted(t, parseErr, "private-", "Synthetic", "Body")
 		got, err := PrepareCreateIssue(t.Context(), rechecker, json.RawMessage(input))
 		if got != (CreateIssueProposal{}) || !errors.Is(err, ErrInvalidArguments) || rechecker.calls != 0 {
 			t.Fatalf("invalid case %d was not rejected before identity lookup", i)

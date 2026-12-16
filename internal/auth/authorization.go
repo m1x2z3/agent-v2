@@ -24,6 +24,8 @@ const (
 	OperationImportDocuments      Operation = "import_documents"
 	OperationGetIssue             Operation = "get_issue"
 	OperationRequestCreateIssue   Operation = "request_create_issue"
+	OperationReadApproval         Operation = "read_approval"
+	OperationDecideApproval       Operation = "decide_approval"
 	OperationSeedIssues           Operation = "seed_issues"
 	OperationListRecentCommits    Operation = "list_recent_commits"
 	OperationPreviewRecentCommits Operation = "preview_recent_commits"
@@ -85,6 +87,18 @@ func roleAllows(role store.MembershipRole, operation Operation) bool {
 		// 申请创建 Issue 只允许 Developer 及以上；申请资格不授予审批或写入权限。
 		switch role {
 		case store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	case OperationReadApproval:
+		// 审批详情仍由 Store 限制为实际参与者；这里只做入口角色门槛。
+		switch role {
+		case store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
+			return true
+		}
+	case OperationDecideApproval:
+		// 只有 Maintainer/Admin 可决定；指定审批人和禁止自审由事务内检查。
+		switch role {
+		case store.RoleMaintainer, store.RoleAdmin:
 			return true
 		}
 	case OperationSeedIssues:

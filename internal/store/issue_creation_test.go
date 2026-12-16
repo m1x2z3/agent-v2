@@ -32,6 +32,24 @@ func assertIssueRedacted(t *testing.T, value any, markers ...string) {
 	}
 }
 
+func TestNewCreateIssueRequest(t *testing.T) {
+	want := createIssueFixtureRequest("op_"+strings.Repeat("01", 16), "NEW-"+strings.Repeat("ab", 16))
+	raw := strings.Repeat("\x01", 16) + strings.Repeat("\xab", 16)
+	makeRequest := func(r io.Reader) (CreateIssueRequest, error) {
+		return NewCreateIssueRequest(want.TenantID, want.CreatedBy, want.Title, want.Description, want.Kind, r)
+	}
+	if got, err := makeRequest(strings.NewReader(raw)); err != nil || got != want {
+		t.Fatal("双 ID 的顺序或固定提案字段不符")
+	}
+	for _, n := range []int{1, 16, 31} {
+		got, err := makeRequest(strings.NewReader(raw[:n]))
+		if got != (CreateIssueRequest{}) || !errors.Is(err, ErrCreateIssueIDGeneration) ||
+			!errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+			t.Fatal("随机源不足时丢失原因或返回部分提案")
+		}
+	}
+}
+
 func TestCreateIssueRequestValidation(t *testing.T) {
 	valid := createIssueFixtureRequest("op_"+strings.Repeat("a", 32), "NEW-"+strings.Repeat("b", 32))
 	if err := validateCreateIssueRequest(valid); err != nil {

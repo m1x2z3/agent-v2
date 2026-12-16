@@ -119,7 +119,7 @@ func TestCommitsHTTPAndRunBoundaries(t *testing.T) {
 				logger, logs := capturedLogger()
 				h, err := NewAuthenticationHandler(loginServiceFunc(func(context.Context, auth.LoginInput) (auth.LoginResult, error) {
 					return auth.LoginResult{}, auth.ErrInvalidCredentials
-				}), identity, st, &fakeTeamMemberStore{}, runner, logger, handlerTestConfig(10*time.Second))
+				}), identity, st, &fakeTeamMemberStore{}, &fakeApprovalStore{}, runner, logger, handlerTestConfig(10*time.Second))
 				if err != nil {
 					t.Fatal(err)
 				}

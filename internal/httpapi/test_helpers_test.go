@@ -591,3 +591,16 @@ func newExecutingRunHandlerWithConfig(
 	}
 	return handler, model
 }
+
+// fakeApprovalStore 用于不涉及审批的旧夹具；审批路由另用可记录调用的 Fake。
+type fakeApprovalStore struct{}
+
+func (*fakeApprovalStore) CreateApproval(context.Context, store.CreateApprovalRequest, io.Reader) (store.CreateApprovalResult, error) {
+	return store.CreateApprovalResult{}, store.ErrInvalidInput
+}
+func (*fakeApprovalStore) GetApproval(context.Context, string, string, string) (store.Approval, error) {
+	return store.Approval{}, store.ErrApprovalNotFound
+}
+func (*fakeApprovalStore) DecideApproval(context.Context, store.DecideApprovalRequest) (store.DecideApprovalResult, error) {
+	return store.DecideApprovalResult{}, store.ErrInvalidInput
+}

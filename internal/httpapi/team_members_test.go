@@ -61,7 +61,7 @@ func newTeamMembersTestHandler(t *testing.T, members teamMemberStore) http.Handl
 	login := loginServiceFunc(func(context.Context, auth.LoginInput) (auth.LoginResult, error) {
 		return auth.LoginResult{}, auth.ErrInvalidCredentials
 	})
-	h, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), members, nil,
+	h, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), members, &fakeApprovalStore{}, nil,
 		slog.New(slog.NewTextHandler(io.Discard, nil)), handlerTestConfig(time.Second))
 	if err != nil {
 		t.Fatal(err)
@@ -325,13 +325,13 @@ func TestAuthenticationHandlerRequiresTeamMemberStore(t *testing.T) {
 		return auth.CurrentIdentity{}, nil
 	})
 	// 其余依赖和配置保持有效，确保失败只由缺少成员 Store 引起。
-	h, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), nil, nil, nil,
+	h, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), nil, &fakeApprovalStore{}, nil, nil,
 		handlerTestConfig(time.Second))
 	if h != nil || err == nil || err.Error() != "httpapi: team member store must not be nil" {
 		t.Fatalf("缺少成员 Store：handler=%T err=%v", h, err)
 	}
 	// Agent 仍是可选依赖；补齐成员 Store 后，无模型也能正常装配。
-	h, err = NewAuthenticationHandler(login, identity, newFakeConversationStore(), &fakeTeamMemberStore{}, nil, nil,
+	h, err = NewAuthenticationHandler(login, identity, newFakeConversationStore(), &fakeTeamMemberStore{}, &fakeApprovalStore{}, nil, nil,
 		handlerTestConfig(time.Second))
 	if h == nil || err != nil {
 		t.Fatalf("依赖齐全但未配置模型：handler=%T err=%v", h, err)

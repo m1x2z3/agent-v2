@@ -131,7 +131,7 @@ func TestMCPAgentDebugFlow(t *testing.T) {
 			}
 			st := &businessDebugStore{fakeConversationStore: newFakeConversationStore()}
 			logger, logs := capturedLogger()
-			h, err := NewAuthenticationHandler(login, identity, st, &fakeTeamMemberStore{}, runner, logger, handlerTestConfig(time.Minute))
+			h, err := NewAuthenticationHandler(login, identity, st, &fakeTeamMemberStore{}, &fakeApprovalStore{}, runner, logger, handlerTestConfig(time.Minute))
 			if err != nil {
 				t.Fatal(err)
 			}

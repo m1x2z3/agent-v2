@@ -31,7 +31,7 @@ func TestBusinessRequestBudget(t *testing.T) {
 			st := newFakeConversationStore()
 			h, err := NewAuthenticationHandler(loginServiceFunc(func(context.Context, auth.LoginInput) (auth.LoginResult, error) {
 				return auth.LoginResult{}, auth.ErrInvalidCredentials
-			}), identity, st, &fakeTeamMemberStore{}, nil, discardLogger(), handlerTestConfig(time.Second))
+			}), identity, st, &fakeTeamMemberStore{}, &fakeApprovalStore{}, nil, discardLogger(), handlerTestConfig(time.Second))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +85,7 @@ func TestBusinessAuthenticationExhaustsRequestBudget(t *testing.T) {
 	cfg.PersistenceTimeout = 10 * time.Millisecond
 	h, err := NewAuthenticationHandler(loginServiceFunc(func(context.Context, auth.LoginInput) (auth.LoginResult, error) {
 		return auth.LoginResult{}, auth.ErrInvalidCredentials
-	}), identity, st, &fakeTeamMemberStore{}, nil, discardLogger(), cfg)
+	}), identity, st, &fakeTeamMemberStore{}, &fakeApprovalStore{}, nil, discardLogger(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestBusinessToolRecheckFailureFinalizesRun(t *testing.T) {
 			st := newFakeConversationStore()
 			h, err := NewAuthenticationHandler(loginServiceFunc(func(context.Context, auth.LoginInput) (auth.LoginResult, error) {
 				return auth.LoginResult{}, auth.ErrInvalidCredentials
-			}), identity, st, &fakeTeamMemberStore{}, runner, discardLogger(), handlerTestConfig(time.Second))
+			}), identity, st, &fakeTeamMemberStore{}, &fakeApprovalStore{}, runner, discardLogger(), handlerTestConfig(time.Second))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -20,6 +20,7 @@ func NewAuthenticationHandler(
 	identity identityService,
 	persistence persistenceStore,
 	members teamMemberStore,
+	approvals approvalStore,
 	agentRunner *agent.Agent,
 	logger *slog.Logger,
 	config HandlerConfig,
@@ -30,6 +31,9 @@ func NewAuthenticationHandler(
 	if members == nil {
 		return nil, errors.New("httpapi: team member store must not be nil")
 	}
+	if approvals == nil {
+		return nil, errors.New("httpapi: approval store must not be nil")
+	}
 	h, err := newHandler(agentRunner, persistence, logger, config)
 	if err != nil {
 		return nil, err
@@ -37,6 +41,7 @@ func NewAuthenticationHandler(
 	h.login = login
 	h.identity = identity
 	h.members = members
+	h.approvals = approvals
 	return http.HandlerFunc(h.serveRestrictedHTTP), nil
 }
 
@@ -214,6 +219,21 @@ func businessRouteOperation(route routeKind, method string) (allow string, opera
 			return http.MethodPost, "", false
 		}
 		return http.MethodPost, auth.OperationManageTeamMembers, true
+	case routeApprovals:
+		if method != http.MethodPost {
+			return http.MethodPost, "", false
+		}
+		return http.MethodPost, auth.OperationRequestCreateIssue, true
+	case routeApproval:
+		if method != http.MethodGet {
+			return http.MethodGet, "", false
+		}
+		return http.MethodGet, auth.OperationReadApproval, true
+	case routeApprovalApprove, routeApprovalReject:
+		if method != http.MethodPost {
+			return http.MethodPost, "", false
+		}
+		return http.MethodPost, auth.OperationDecideApproval, true
 	}
 	return "", "", false
 }

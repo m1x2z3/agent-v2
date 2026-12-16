@@ -140,7 +140,7 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 	for _, table := range []string{
 		"conversations", "messages", "agent_runs", "tool_calls", "schema_migrations",
 		"documents", "document_versions", "chunks",
-		"users", "tenants", "memberships", "error_logs",
+		"users", "tenants", "memberships", "error_logs", "approvals",
 	} {
 		if !tableExistsIn(t, st, table) {
 			t.Fatalf("table %s was not created", table)
@@ -148,7 +148,7 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 	}
 
 	// 已知版本逐条核对，不能依赖无 ORDER BY 的 QueryRow 恰好返回版本 1。
-	for i, wantName := range []string{"0001_core.sql", "0002_documents.sql", "0003_document_answer.sql", "0004_identity.sql", "0005_business_ownership.sql", "0006_issues.sql", "0007_git_repositories.sql", "0008_error_logs.sql", "0009_memberships_tenant_index.sql", "0010_issue_creation.sql"} {
+	for i, wantName := range []string{"0001_core.sql", "0002_documents.sql", "0003_document_answer.sql", "0004_identity.sql", "0005_business_ownership.sql", "0006_issues.sql", "0007_git_repositories.sql", "0008_error_logs.sql", "0009_memberships_tenant_index.sql", "0010_issue_creation.sql", "0011_approvals.sql"} {
 		var name string
 		var checksumLen int
 		if err := st.pool.QueryRow(ctx,
@@ -169,8 +169,8 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, "select count(*) from schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 10 {
-		t.Fatalf("applied migrations = %d, want 10", count)
+	if count != 11 {
+		t.Fatalf("applied migrations = %d, want 11", count)
 	}
 }
 
@@ -220,10 +220,10 @@ func TestIntegrationMigrateConcurrent(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, "select count(*) from schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 10 {
-		t.Fatalf("applied migrations = %d, want 10", count)
+	if count != 11 {
+		t.Fatalf("applied migrations = %d, want 11", count)
 	}
-	for _, table := range []string{"tool_calls", "documents", "document_versions", "chunks", "users", "tenants", "memberships"} {
+	for _, table := range []string{"tool_calls", "documents", "document_versions", "chunks", "users", "tenants", "memberships", "approvals"} {
 		if !tableExistsIn(t, st, table) {
 			t.Fatalf("%s was not created by concurrent migration", table)
 		}

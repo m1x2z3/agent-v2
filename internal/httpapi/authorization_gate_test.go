@@ -17,6 +17,7 @@ func TestRestrictedHandlerBusinessRoutes(t *testing.T) {
 		"/agent", "/conversations", "/conversations/private-id",
 		"/conversations/private-id/messages", "/conversations/private-id/runs",
 		"/runs/private-id", "/%61gent", "/conversations/private-id?tenant_id=foreign",
+		"/approvals", approvalTestPath, approvalTestPath + "/approve", approvalTestPath + "/reject",
 	}
 	methods := []string{
 		http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch,

@@ -1,6 +1,10 @@
 package httpapi
 
-import "net/http"
+import (
+	"net/http"
+
+	"agent-v2/internal/store"
+)
 
 // serveAuthenticatedBusiness 在方法检查、认证与角色检查通过后分发业务请求。
 //
@@ -81,6 +85,28 @@ func (h *Handler) serveAuthenticatedBusiness(scope *requestScope, r *http.Reques
 			return
 		}
 		h.handleAddTeamMember(scope, r)
+	case routeApprovals:
+		scope.state.msg = "approval create"
+		if !h.prepareAuthenticatedJSON(scope, r) {
+			return
+		}
+		h.serveCreateApproval(scope, r)
+	case routeApproval:
+		scope.state.msg = "approval query"
+		if !h.prepareAuthenticatedQuery(scope, r) {
+			return
+		}
+		h.serveGetApproval(scope, r, id)
+	case routeApprovalApprove, routeApprovalReject:
+		scope.state.msg = "approval decision"
+		if !h.prepareAuthenticatedJSON(scope, r) {
+			return
+		}
+		decision := store.ApprovalStatusApproved
+		if route == routeApprovalReject {
+			decision = store.ApprovalStatusRejected
+		}
+		h.serveDecideApproval(scope, r, id, decision)
 	case routeTeamMemberSetRole, routeTeamMemberRemove:
 		scope.state.msg = "team member change"
 		if !h.prepareAuthenticatedJSON(scope, r) {

@@ -238,8 +238,12 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(embedded) error = %v, want nil", err)
 	}
-	if len(migrations) != 10 {
-		t.Fatalf("embedded migrations = %d, want 10", len(migrations))
+	if len(migrations) != 11 {
+		t.Fatalf("embedded migrations = %d, want 11", len(migrations))
+	}
+	if migrations[10].version != 11 || migrations[10].name != "0011_approvals.sql" ||
+		!strings.Contains(migrations[10].sql, "create table approvals") {
+		t.Fatal("第十一项迁移必须创建审批表")
 	}
 	if migrations[9].version != 10 || migrations[9].name != "0010_issue_creation.sql" ||
 		!strings.Contains(migrations[9].sql, "source") {

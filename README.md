@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-**第四周第六阶段“团队成员管理授权”8/8 步及复审整改已完成，修复回归通过。** 普通团队 Admin 可通过 `GET/POST /team/members`、`POST /team/members/set-role`、`POST /team/members/remove` 管理当前团队成员；只能添加已有启用账号，不能自降级或自移除，也不能读取其他成员私有会话/Run。写接口拒绝查询参数，团队与操作者只来自认证身份；生产处理器缺少成员 Store 时构造失败。`cmd/server` 启动时应用 0001～0010 嵌入迁移；所有业务 CLI 都不自动迁移。可信 Owner 的本机 `auth-admin` 命令保留维护与恢复权限。
+**第四周第六阶段“团队成员管理授权”8/8 步及复审整改已完成，修复回归通过。** 普通团队 Admin 可通过 `GET/POST /team/members`、`POST /team/members/set-role`、`POST /team/members/remove` 管理当前团队成员；只能添加已有启用账号，不能自降级或自移除，也不能读取其他成员私有会话/Run。写接口拒绝查询参数，团队与操作者只来自认证身份；生产处理器缺少成员 Store 时构造失败。`cmd/server` 启动时应用 0001～0011 嵌入迁移；所有业务 CLI 都不自动迁移。可信 Owner 的本机 `auth-admin` 命令保留维护与恢复权限。
 
 第六阶段当前验证：总体审查发现的写接口查询串未拒绝、并发测试随机失败、关键测试缺口和文档状态矛盾已整改。原并发用例连续 50 次、新增契约/锁用例连续 10 轮通过；带/不带隔离 PostgreSQL 的全量普通与 race、vet、构建及格式检查通过。真实进程验收使用 PostgreSQL 17.12 和 Fake 模型，覆盖重启持久化、权限变化及私有资源隔离。开发库未迁移，未创建真实账号，未调用真实模型；第四周整体验收仍待 Owner 确认。
 
@@ -39,7 +39,7 @@ env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go test \
 
 ### 第四周第二至六阶段运行顺序
 
-1. **数据库结构**：启动 `cmd/server` 会按版本应用 `0001`～`0010` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
+1. **数据库结构**：启动 `cmd/server` 会按版本应用 `0001`～`0011` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
 2. **历史归属认领**：仅当库中存在旧会话/Run 且 `created_by` 为 `NULL` 时执行；目标用户只从 `tenants(id='local').created_by` 推导，没有目标用户参数，也不会覆盖已有归属：
    ```bash
    env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/auth-admin claim-local-conversations
@@ -71,7 +71,8 @@ env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go test \
 7. **模型外发白名单**：`DOCUMENT_MODEL_ACCESS_ALLOWLIST` 只控制文档检索；`ISSUE_MODEL_ACCESS_ALLOWLIST` 只控制 Issue 外发；`GIT_MODEL_ACCESS_ALLOWLIST` 只控制提交摘要外发；`ERROR_LOG_MODEL_ACCESS_ALLOWLIST` 只控制日志外发，`[]` 表示不批准。本地 `docs-search` 与预览不受影响。格式见 `.env.example`。
 8. **人工批准并重启**：核对 `docs-import` 输出的文档版本或 `issues-seed`、`git-commits-preview`、`error-logs-seed` 输出的候选后，填入对应白名单。新增、更新或撤销批准都要重启执行工具的进程：文档和 Issue 需重启 MCP Server，仅重启 API 无效；Git 和日志的 Agent 本地路径需重启 API，MCP 路径需重启 MCP Server。仓库登记和启停无需重启。
 9. **CLI Token**：`docs-import`、`docs-search`、`agent-smoke`、`issues-seed`、`git-commits-preview`、`error-logs-seed` 只从进程环境读取 `AGENT_ACCESS_TOKEN`；不接受命令行 Token，也不从 `.env` 补齐。
-10. **业务 HTTP**：所有业务路径需要 `Authorization: Bearer <token>`；无模型 Key 时认证与查询可用，执行请求返回 `503 MODEL_NOT_CONFIGURED`。`get_issue`、`list_recent_commits` 与 `search_error_logs` 只通过 `POST /agent` 或 Run 的 `auto` 模式调用，不新增 HTTP 路由。
+10. **业务 HTTP**：所有业务路径需要 `Authorization: Bearer <token>`；无模型 Key 时认证与查询可用，执行请求返回 `503 MODEL_NOT_CONFIGURED`。`get_issue`、`list_recent_commits` 与 `search_error_logs` 只通过 `POST /agent` 或 Run 的 `auto` 模式调用。
+11. **人工审批**：Developer、Maintainer 或 Admin 可用 `POST /approvals` 申请创建 Issue，提供一个 `Idempotency-Key`、同团队另一位 Maintainer 或 Admin 的 `approver_user_id` 和 `arguments`（`title`、`description`、`kind`）。申请人或指定审批人可在仍有相应权限时用 `GET /approvals/{id}` 查看详情。指定人须在 24 小时内向 `POST /approvals/{id}/approve` 或 `POST /approvals/{id}/reject` 提交 `{"binding_hash":"<详情中的 approval.binding_hash>"}`。首次同意会复查申请资格和目标是否空闲。决定只记录审批结果，不创建 Issue、不触发 Agent/MCP。创建结果未知时用原键、原内容核对，决定结果未知时查详情。
 
 本机数据库准备（已经安装、启动或创建的项目不要重复执行）：
 
@@ -253,11 +254,12 @@ config.Load -> config.LoadJWT -> auth.NewTokenManager -> signal.NotifyContext
 | `0008_error_logs.sql` | 合成错误日志表；团队外键、复合主键、字段/时间约束与查询索引，迁移不插数据。 |
 | `0009_memberships_tenant_index.sql` | 团队成员分页索引 `(tenant_id, user_id COLLATE "C")`；不新增表、不改历史成员数据。 |
 | `0010_issue_creation.sql` | 给 `issues` 增加来源、创建者、操作 ID 和工具版本；存量标记 `seed`，`created` 要求标准新编号、版本 1、`open`、未指派及完整创建证据，团队内操作 ID 唯一。 |
+| `0011_approvals.sql` | 创建人工审批表；固定 `create_issue` v1、24 小时有效期。同团队内按申请人和幂等键去重，操作 ID 唯一。绑定字段不可变，只允许从待审转为同意或拒绝一次，不创建 Issue。 |
 | `0002_documents.sql` | 首次创建 `documents`、`document_versions`、`chunks` 三张文档表，要求预先安装 `public.vector 0.8.7`。 |
 | `0003_document_answer.sql` | 仅给 `agent_runs` 增加 `mode`、`document_answer` 和模式/状态约束；历史 Run 为 `auto`、引用快照为 SQL NULL。 |
 | `0004_identity.sql` | 创建 `users`、`tenants`、`memberships` 三张身份表；不创建账号或团队，不向旧业务表追加外键。 |
 
-应用 `0010` 前须确认旧 Issue 均为合成种子，来源不明时先停下核实。`cmd/server` 和 `cmd/mcp-server` 都会迁移，首笔业务写入前须确保所有读取进程已升级。当前 `create_issue` 仅有内部提案和包内事务原语，没有生产写入口。`issues-seed` 仅核对本批同号种子，与新建记录撞号则整批回滚，其他编号不受影响。
+应用 `0010` 前须确认旧 Issue 均为合成种子，来源不明时先停下核实。`0011` 只新增审批表；四个审批接口不调用 Issue 写原语，审批通过不会自动创建 Issue。`cmd/server` 和 `cmd/mcp-server` 都会迁移，首笔业务写入前须确保所有读取进程已升级。当前 `create_issue` 仅有内部提案和包内事务原语，没有生产写入口。`issues-seed` 仅核对本批同号种子，与新建记录撞号则整批回滚，其他编号不受影响。
 
 身份表的基本关系为：用户可加入多个团队，角色属于成员关系；每个团队记录创建者用户 ID。`users` 保存唯一的小写 ASCII 用户名、密码哈希文本和禁用状态；身份读取、初始化、维护、密码模块及账号命令已通过对应单测与隔离数据库验收，未创建实际账号。数据库只检查哈希非空，密码格式及参数验证由认证模块承担。
 

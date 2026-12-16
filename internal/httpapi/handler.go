@@ -37,6 +37,7 @@ const (
 	teamMembersPath       = "/team/members"
 	teamMemberSetRolePath = "/team/members/set-role"
 	teamMemberRemovePath  = "/team/members/remove"
+	approvalsPath         = "/approvals"
 
 	// messagesSuffix 是追加消息路径的固定后缀。
 	messagesSuffix = "/messages"
@@ -59,6 +60,10 @@ const (
 	routeTeamMembers
 	routeTeamMemberSetRole
 	routeTeamMemberRemove
+	routeApprovals
+	routeApproval
+	routeApprovalApprove
+	routeApprovalReject
 )
 
 // 会话子资源名。只允许这两个固定值，避免把任意路径当成资源。
@@ -122,6 +127,8 @@ type Handler struct {
 	store persistenceStore
 	// members 是团队成员管理入口；生产构造器保证其非 nil。
 	members teamMemberStore
+	// approvals 是审批入口；第 6 步装配生产构造器。
+	approvals approvalStore
 	// login 仅供认证入口使用；原业务组件和独立门禁组件不装配它。
 	login loginService
 	// identity 完成验签和当前身份检查，不提供业务资源授权或缓存权限。
@@ -220,6 +227,18 @@ func routeForPath(path string) (routeKind, string) {
 		return routeTeamMemberSetRole, ""
 	case teamMemberRemovePath:
 		return routeTeamMemberRemove, ""
+	case approvalsPath:
+		return routeApprovals, ""
+	}
+	if id, tail, ok := approvalSubresourcePath(path); ok {
+		switch tail {
+		case "":
+			return routeApproval, id
+		case "approve":
+			return routeApprovalApprove, id
+		case "reject":
+			return routeApprovalReject, id
+		}
 	}
 	if id, resource, ok := conversationSubresourcePath(path); ok {
 		switch resource {
@@ -297,6 +316,26 @@ func conversationSubresourcePath(path string) (conversationID, resource string, 
 		return id, tail, true
 	}
 	return "", "", false
+}
+
+// approvalSubresourcePath 精确解析 /approvals/<id>[/approve|/reject]。
+// 在认证和读取正文前拒绝非法审批 ID、额外路径段和尾斜杠。
+func approvalSubresourcePath(path string) (id, tail string, ok bool) {
+	rest, found := strings.CutPrefix(path, approvalsPath+"/")
+	if !found || rest == "" || !validText(rest) {
+		return "", "", false
+	}
+	id, tail, hasTail := strings.Cut(rest, "/")
+	if !validApprovalHTTPID(id) {
+		return "", "", false
+	}
+	if !hasTail {
+		return id, "", true
+	}
+	if tail != "approve" && tail != "reject" {
+		return "", "", false
+	}
+	return id, tail, true
 }
 
 // queryDetailPath 解析集合下的单个详情路径，拒绝空 ID 与多余路径段。

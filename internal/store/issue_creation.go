@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
+	"io"
 	"strings"
 	"time"
 
@@ -23,6 +25,14 @@ var (
 	ErrCreateIssueTargetConflict = errors.New("store: create issue target conflict")
 	// ErrCreateIssueUnsupportedVersion 表示不能用当前写入规则执行该版本提案。
 	ErrCreateIssueUnsupportedVersion = errors.New("store: unsupported create issue version")
+	// ErrCreateIssueIDGeneration 表示服务端随机 ID 无法生成；不回退时间戳或常量。
+	ErrCreateIssueIDGeneration = errors.New("store: create issue id generation failed")
+)
+
+const (
+	createOperationPrefix  = "op_"
+	createIssueIDPrefix    = "NEW-"
+	createIssueToolVersion = 1
 )
 
 // CreateIssueRequest 是信任边界内的写入请求；审批结论不在此结构中。
@@ -48,6 +58,55 @@ type CreateIssueResult struct {
 	Inserted  bool
 }
 
+// NewCreateIssueRequest 只构造提案请求，不查身份、不开启事务、不写数据库。
+// 随机源由调用方按次注入；nil 视为缺少依赖，不使用包级可变源。
+func NewCreateIssueRequest(tenantID, createdBy, title, description string, kind IssueKind, random io.Reader) (CreateIssueRequest, error) {
+	if random == nil {
+		return CreateIssueRequest{}, idGenerationFailure(errors.New("nil random source"))
+	}
+	operationID, err := newCreateID(random, createOperationPrefix)
+	if err != nil {
+		return CreateIssueRequest{}, idGenerationFailure(err)
+	}
+	issueID, err := newCreateID(random, createIssueIDPrefix)
+	if err != nil {
+		return CreateIssueRequest{}, idGenerationFailure(err)
+	}
+	request := CreateIssueRequest{
+		TenantID: tenantID, CreatedBy: createdBy,
+		OperationID: operationID, IssueID: issueID,
+		Title: title, Description: description, Kind: kind,
+		Status: IssueStatusOpen, ToolVersion: createIssueToolVersion,
+	}
+	if err := validateCreateIssueRequest(request); err != nil {
+		return CreateIssueRequest{}, err
+	}
+	return request, nil
+}
+
+// createIssueIDGenerationError 固定对外文案，同时保留 errors.Is 分类和原始原因。
+type createIssueIDGenerationError struct{ cause error }
+
+func (*createIssueIDGenerationError) Error() string {
+	return "store: create issue id generation failed"
+}
+func (e *createIssueIDGenerationError) GoString() string { return e.Error() }
+func (e *createIssueIDGenerationError) Unwrap() []error {
+	return []error{ErrCreateIssueIDGeneration, e.cause}
+}
+
+func idGenerationFailure(cause error) error {
+	return &createIssueIDGenerationError{cause: cause}
+}
+
+func newCreateID(random io.Reader, prefix string) (string, error) {
+	raw := make([]byte, 16)
+	if _, err := io.ReadFull(random, raw); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(raw), nil
+}
+
 func (CreateIssueResult) String() string   { return "store.CreateIssueResult{redacted}" }
 func (CreateIssueResult) GoString() string { return "store.CreateIssueResult{redacted}" }
 
@@ -69,19 +128,18 @@ func createIssueTx(ctx context.Context, tx pgx.Tx, req CreateIssueRequest) (Crea
 	}
 
 	// 与成员维护共用锁顺序；团队锁串行化同团队写入，账号锁阻止检查后禁用。
-	var tenantID string
-	if err := tx.QueryRow(ctx, `select id from tenants where id = $1 for no key update`, req.TenantID).Scan(&tenantID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+	if err := lockTeamMemberTenant(ctx, tx, req.TenantID); err != nil {
+		if errors.Is(err, ErrTeamMemberTenantAccessDenied) {
 			return CreateIssueResult{}, ErrCreateIssueTenantUnavailable
 		}
-		return CreateIssueResult{}, createIssueError(ctx, "lock issue tenant", err)
+		return CreateIssueResult{}, err
 	}
-	var userID string
-	if err := tx.QueryRow(ctx, `select id from users where id = $1 and disabled = false for share`, req.CreatedBy).Scan(&userID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return CreateIssueResult{}, ErrCreateIssueIdentityUnavailable
-		}
-		return CreateIssueResult{}, createIssueError(ctx, "lock issue creator", err)
+	users, err := lockTeamMemberUsers(ctx, tx, req.CreatedBy)
+	if err != nil {
+		return CreateIssueResult{}, err
+	}
+	if user, ok := users[req.CreatedBy]; !ok || user.Disabled {
+		return CreateIssueResult{}, ErrCreateIssueIdentityUnavailable
 	}
 
 	// 账号已锁定，继续锁成员行；不能因命中已有操作就跳过当前权限检查。
@@ -98,13 +156,13 @@ func createIssueTx(ctx context.Context, tx pgx.Tx, req CreateIssueRequest) (Crea
 		return result, nil
 	}
 
-	var occupied string
-	err = tx.QueryRow(ctx, `select issue_id from issues where tenant_id = $1 and issue_id = $2`, req.TenantID, req.IssueID).Scan(&occupied)
-	if err == nil {
-		return CreateIssueResult{}, ErrCreateIssueTargetConflict
+	// 已核对原操作，只有未命中时才要求目标编号空闲。
+	occupied, err := issueTargetOccupied(ctx, tx, req.TenantID, req.IssueID, "")
+	if err != nil {
+		return CreateIssueResult{}, err
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return CreateIssueResult{}, createIssueError(ctx, "check issue target", err)
+	if occupied {
+		return CreateIssueResult{}, ErrCreateIssueTargetConflict
 	}
 
 	var createdAt time.Time
@@ -123,6 +181,29 @@ func createIssueTx(ctx context.Context, tx pgx.Tx, req CreateIssueRequest) (Crea
 	return CreateIssueResult{IssueID: req.IssueID, CreatedAt: createdAt.UTC(), Inserted: true}, nil
 }
 
+// 审批还需检查操作 ID；写入路径已按操作核对完整绑定，只检查编号。
+func issueTargetOccupied(ctx context.Context, tx pgx.Tx, tenantID, issueID, operationID string) (bool, error) {
+	var occupied bool
+	err := tx.QueryRow(ctx, `select exists(select 1 from issues where tenant_id=$1
+		and (issue_id=$2 or ($3 <> '' and source='created' and create_operation_id=$3)))`,
+		tenantID, issueID, operationID).Scan(&occupied)
+	if err != nil {
+		return false, createIssueError(ctx, "check issue target", err)
+	}
+	return occupied, nil
+}
+
+func requireCreateIssueRole(role MembershipRole) error {
+	switch role {
+	case RoleDeveloper, RoleMaintainer, RoleAdmin:
+		return nil
+	case RoleViewer:
+		return ErrCreateIssuePermissionDenied
+	default:
+		return ErrInvalidIdentityData
+	}
+}
+
 func validateCreateIssueRequest(req CreateIssueRequest) error {
 	if !validIdentityID(req.TenantID) {
 		return invalidInput("tenant_id")
@@ -139,7 +220,7 @@ func validateCreateIssueRequest(req CreateIssueRequest) error {
 	if req.Status != IssueStatusOpen {
 		return invalidInput("status")
 	}
-	if req.ToolVersion != 1 {
+	if req.ToolVersion != createIssueToolVersion {
 		return ErrCreateIssueUnsupportedVersion
 	}
 	return ValidateIssue(Issue{
@@ -186,12 +267,8 @@ func readCreateIssueByOperation(ctx context.Context, row pgx.Row, req CreateIssu
 	if role == nil {
 		return CreateIssueResult{}, false, ErrCreateIssueTenantUnavailable
 	}
-	switch *role {
-	case RoleDeveloper, RoleMaintainer, RoleAdmin:
-	case RoleViewer:
-		return CreateIssueResult{}, false, ErrCreateIssuePermissionDenied
-	default:
-		return CreateIssueResult{}, false, ErrInvalidIdentityData
+	if err := requireCreateIssueRole(*role); err != nil {
+		return CreateIssueResult{}, false, err
 	}
 	if !found {
 		return CreateIssueResult{}, false, nil
@@ -246,17 +323,18 @@ func commitCreateIssue(ctx context.Context, tx pgx.Tx) error {
 		return nil
 	}
 	failure := createIssueError(ctx, "commit issue", err)
-	knownRollback := errors.Is(err, pgx.ErrTxCommitRollback)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Severity == "ERROR" &&
-		pgErr.Code != "40003" && !strings.HasPrefix(pgErr.Code, "08") {
-		knownRollback = true
-	}
-	if knownRollback {
+	if knownCommitRollback(err) {
 		return errors.Join(ErrCreateIssueCommitFailed, failure)
 	}
 	// 已发送 COMMIT 后保留底层原因，但格式化只显示安全分类；未知结果禁止重写。
 	return errors.Join(ErrCreateIssueCommitUnknown, failure)
+}
+
+func knownCommitRollback(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.Is(err, pgx.ErrTxCommitRollback) ||
+		(errors.As(err, &pgErr) && pgErr.Severity == "ERROR" &&
+			pgErr.Code != "40003" && !strings.HasPrefix(pgErr.Code, "08"))
 }
 
 // reconcileCreateIssue 只读核对原团队/操作和完整绑定；它不写库，也不代替提交结果。

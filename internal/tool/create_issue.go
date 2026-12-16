@@ -3,7 +3,6 @@ package tool
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,8 +16,6 @@ import (
 const (
 	createIssueToolVersion = 1
 	createIssueRisk        = "high"
-	createOperationPrefix  = "op_"
-	createIssueIDPrefix    = "NEW-"
 )
 
 // ErrCreateIssueProposal 表示提案无法在本地安全生成，不能作为参数错误或权限拒绝。
@@ -48,10 +45,43 @@ type CreateIssueProposal struct {
 func (CreateIssueProposal) String() string   { return "tool.CreateIssueProposal{redacted}" }
 func (CreateIssueProposal) GoString() string { return "tool.CreateIssueProposal{redacted}" }
 
-type createIssueArguments struct {
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	Kind        string `json:"kind"`
+// CreateIssueArguments 是纯解析后的业务参数；不包含身份、编号或审批信息。
+type CreateIssueArguments struct {
+	Title       string
+	Description string
+	Kind        store.IssueKind
+}
+
+func (CreateIssueArguments) String() string   { return "tool.CreateIssueArguments{redacted}" }
+func (CreateIssueArguments) GoString() string { return "tool.CreateIssueArguments{redacted}" }
+
+// ParseCreateIssueArguments 只做参数解析与校验，不查身份、随机源或数据库。
+func ParseCreateIssueArguments(raw json.RawMessage) (CreateIssueArguments, error) {
+	if len(raw) > maxArgumentBytes || !utf8.Valid(raw) {
+		return CreateIssueArguments{}, ErrInvalidArguments
+	}
+	var wire struct {
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		Kind        string `json:"kind"`
+	}
+	if err := decodeArguments(raw, &wire); err != nil {
+		return CreateIssueArguments{}, ErrInvalidArguments
+	}
+	if strings.ContainsRune(wire.Title, '\x00') || strings.ContainsRune(wire.Description, '\x00') {
+		return CreateIssueArguments{}, ErrInvalidArguments
+	}
+	if strings.TrimSpace(wire.Title) == "" || utf8.RuneCountInString(wire.Title) > 200 {
+		return CreateIssueArguments{}, ErrInvalidArguments
+	}
+	if strings.TrimSpace(wire.Description) == "" || len(wire.Description) > 4096 {
+		return CreateIssueArguments{}, ErrInvalidArguments
+	}
+	kind := store.IssueKind(wire.Kind)
+	if kind != store.IssueKindBug && kind != store.IssueKindRequirement {
+		return CreateIssueArguments{}, ErrInvalidArguments
+	}
+	return CreateIssueArguments{Title: wire.Title, Description: wire.Description, Kind: kind}, nil
 }
 
 // PrepareCreateIssue 只校验参数、复查身份并生成需要审批的提案，不写数据库。
@@ -66,28 +96,10 @@ func prepareCreateIssue(ctx context.Context, rechecker IdentityRechecker, raw js
 	if err := ctx.Err(); err != nil {
 		return CreateIssueProposal{}, err
 	}
-	if len(raw) > maxArgumentBytes || !utf8.Valid(raw) {
-		return CreateIssueProposal{}, ErrInvalidArguments
+	args, err := ParseCreateIssueArguments(raw)
+	if err != nil {
+		return CreateIssueProposal{}, err
 	}
-	var args createIssueArguments
-	if err := decodeArguments(raw, &args); err != nil {
-		// 通用解析器可能带有未知或重复的键名，写提案不回显任何输入。
-		return CreateIssueProposal{}, ErrInvalidArguments
-	}
-	if strings.ContainsRune(args.Title, '\x00') || strings.ContainsRune(args.Description, '\x00') {
-		return CreateIssueProposal{}, ErrInvalidArguments
-	}
-	if strings.TrimSpace(args.Title) == "" || utf8.RuneCountInString(args.Title) > 200 {
-		return CreateIssueProposal{}, ErrInvalidArguments
-	}
-	if strings.TrimSpace(args.Description) == "" || len(args.Description) > 4096 {
-		return CreateIssueProposal{}, ErrInvalidArguments
-	}
-	kind := store.IssueKind(args.Kind)
-	if kind != store.IssueKindBug && kind != store.IssueKindRequirement {
-		return CreateIssueProposal{}, ErrInvalidArguments
-	}
-
 	identity, err := rechecker.Recheck(ctx)
 	if err != nil {
 		return CreateIssueProposal{}, &createIssueDependencyError{cause: err}
@@ -100,40 +112,23 @@ func prepareCreateIssue(ctx context.Context, rechecker IdentityRechecker, raw js
 	if err != nil {
 		return CreateIssueProposal{}, err
 	}
-
-	operationID, err := generateCreateID(random, createOperationPrefix)
+	request, err := store.NewCreateIssueRequest(
+		authorized.Membership.TenantID, authorized.UserID,
+		args.Title, args.Description, args.Kind, random)
 	if err != nil {
+		if errors.Is(err, store.ErrCreateIssueIDGeneration) {
+			return CreateIssueProposal{}, errors.Join(ErrCreateIssueProposal, &createIssueDependencyError{cause: err})
+		}
 		return CreateIssueProposal{}, err
-	}
-	issueID, err := generateCreateID(random, createIssueIDPrefix)
-	if err != nil {
-		return CreateIssueProposal{}, err
-	}
-	proposal := CreateIssueProposal{
-		OperationID: operationID, IssueID: issueID,
-		TenantID: authorized.Membership.TenantID, CreatedBy: authorized.UserID,
-		Title: args.Title, Description: args.Description,
-		Kind: kind, Status: store.IssueStatusOpen,
-		ToolVersion: createIssueToolVersion, Risk: createIssueRisk,
-	}
-	// 提交前仍用完整记录约束复核；生成 ID 后不能绕过 Store 的字段规则。
-	if err := store.ValidateIssue(store.Issue{
-		TenantID: proposal.TenantID, IssueID: proposal.IssueID,
-		Title: proposal.Title, Description: proposal.Description,
-		Kind: proposal.Kind, Status: proposal.Status,
-	}); err != nil {
-		return CreateIssueProposal{}, errors.Join(ErrCreateIssueProposal, err)
 	}
 	if ctx.Err() != nil {
 		return CreateIssueProposal{}, ctx.Err()
 	}
-	return proposal, nil
-}
-
-func generateCreateID(random io.Reader, prefix string) (string, error) {
-	var raw [16]byte
-	if _, err := io.ReadFull(random, raw[:]); err != nil {
-		return "", errors.Join(ErrCreateIssueProposal, &createIssueDependencyError{cause: err})
-	}
-	return prefix + hex.EncodeToString(raw[:]), nil
+	return CreateIssueProposal{
+		OperationID: request.OperationID, IssueID: request.IssueID,
+		TenantID: request.TenantID, CreatedBy: request.CreatedBy,
+		Title: request.Title, Description: request.Description,
+		Kind: request.Kind, Status: request.Status,
+		ToolVersion: createIssueToolVersion, Risk: createIssueRisk,
+	}, nil
 }
