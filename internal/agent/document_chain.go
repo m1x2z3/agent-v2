@@ -6,8 +6,6 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/cloudwego/eino/compose"
-
 	"agent-v2/internal/llm"
 	"agent-v2/internal/structuredoutput"
 	"agent-v2/internal/tool"
@@ -32,21 +30,14 @@ func (a *Agent) RunDocuments(ctx context.Context, question string) (Result, erro
 	if err := authorizeRun(ctx); err != nil {
 		return Result{}, err
 	}
-	result, err := a.documents.Invoke(ctx, question)
+	outcome, err := a.workflow.Invoke(ctx, workflowInput{Task: workflowTaskDocuments, Question: question})
 	if err != nil {
 		return Result{}, err
 	}
-	return result, nil
-}
-
-// compileDocumentChain 只装配节点，不发起 I/O；依赖已由 New 校验。
-// 复用既有工具接口以覆盖取消和故障，不新增模型接口或公共测试注入入口。
-func compileDocumentChain(ctx context.Context, client *llm.Client, executor toolInvoker) (compose.Runnable[string, Result], error) {
-	return compose.NewChain[string, Result]().
-		AppendLambda(compose.InvokableLambda(analyzeDocumentQuestion(client))).
-		AppendLambda(compose.InvokableLambda(searchDocumentEvidence(executor))).
-		AppendLambda(compose.InvokableLambda(answerDocumentQuestion(client))).
-		Compile(ctx)
+	if err := outcome.validate(workflowTaskDocuments); err != nil {
+		return Result{}, err
+	}
+	return *outcome.Answered, nil
 }
 
 func analyzeDocumentQuestion(client *llm.Client) func(context.Context, string) (documentRunState, error) {

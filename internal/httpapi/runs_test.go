@@ -50,6 +50,31 @@ func decodeRunResponse(t *testing.T, rec *httptest.ResponseRecorder) map[string]
 	return payload
 }
 
+func checkWorkflowFailedRun(t *testing.T, fake *fakeConversationStore, first map[string]any, replay func() *httptest.ResponseRecorder) {
+	t.Helper()
+	started, ok := fake.lastStarted()
+	failed, saved := fake.lastFail()
+	if !ok || !saved || failed.Status != store.RunStatusFailed || failed.RunID != started.RunID ||
+		failed.ErrorCode != codeAgentFailed || failed.ErrorStage != "tool" || failed.ErrorOp != "execute" ||
+		first["run_id"] != started.RunID || first["request_id"] != started.RequestID {
+		t.Fatal("工具失败没有保存正确终态")
+	}
+	// 从首次错误构造重放数据，避免用无关的固定响应掩盖错误分类变化。
+	fake.startReplay = &store.Run{
+		ID: started.RunID, ConversationID: started.ConversationID, RequestID: started.RequestID,
+		Status: failed.Status, ErrorCode: failed.ErrorCode, ErrorStage: failed.ErrorStage, ErrorOp: failed.ErrorOp,
+	}
+	fake.getResult = store.RunResult{Run: *fake.startReplay}
+	rec := replay()
+	got := decodeRunResponse(t, rec)
+	if rec.Code != 200 || got["created"] != false || got["run_id"] != started.RunID || got["status"] != "failed" ||
+		got["original_request_id"] != started.RequestID || got["error_code"] != codeAgentFailed ||
+		got["error_stage"] != "tool" || got["error_op"] != "execute" ||
+		fake.startCount() != 2 || fake.failCount() != 1 || fake.finishCount() != 0 {
+		t.Fatal("失败重放改变了原终态或重复完成 Run")
+	}
+}
+
 func TestCreateRunExecutesAndPersists(t *testing.T) {
 	fake := newFakeConversationStore()
 	handler, model := newExecutingRunHandler(t, fake)

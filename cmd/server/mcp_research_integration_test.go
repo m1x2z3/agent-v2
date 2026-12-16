@@ -95,6 +95,147 @@ func observeResearchMCP(t *testing.T, process *mcpTestProcess) (string, func() r
 	return server.Listener.Addr().String(), func() researchTrace { mu.Lock(); defer mu.Unlock(); return trace }
 }
 
+// 所有夹具写完后再安装探针。语句级触发器能观察零行更新，序列能保留回滚前的写尝试。
+func workflowWriteProbe(t *testing.T, db *pgx.Conn) func(string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := db.Exec(ctx, `create sequence approval_attempts;
+		create sequence issue_attempts;
+		create function count_workflow_write() returns trigger language plpgsql as $$
+		begin perform nextval(TG_ARGV[0]::regclass); return null; end;$$;
+		create trigger approval_write before insert or update or delete or truncate on approvals
+		for each statement execute function count_workflow_write('approval_attempts');
+		create trigger issue_write before insert or update or delete or truncate on issues
+		for each statement execute function count_workflow_write('issue_attempts')`); err != nil {
+		t.Fatal("安装只读探针失败")
+	}
+	type snapshot struct {
+		approvals, issues       int64
+		approvalRows, issueRows string
+	}
+	read := func() snapshot {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		var s snapshot
+		err := db.QueryRow(ctx, `select
+			(select case when is_called then last_value else 0 end from approval_attempts),
+			(select case when is_called then last_value else 0 end from issue_attempts),
+			(select coalesce(jsonb_agg(a order by tenant_id,approval_id),'[]'::jsonb)::text from approvals a),
+			(select coalesce(jsonb_agg(i order by tenant_id,issue_id),'[]'::jsonb)::text from issues i)`).
+			Scan(&s.approvals, &s.issues, &s.approvalRows, &s.issueRows)
+		if err != nil {
+			t.Fatal("获取只读探针快照失败")
+		}
+		return s
+	}
+	base := read()
+	if base.approvals != 0 || base.issues != 0 {
+		t.Fatal("只读探针初始计数错误")
+	}
+	base.approvals++
+	if _, err := db.Exec(ctx, `update approvals set status=status where false`); err != nil || read() != base {
+		t.Fatal("审批探针阳性对照失败")
+	}
+	base.issues++
+	if _, err := db.Exec(ctx, `update issues set title=title where false`); err != nil || read() != base {
+		t.Fatal("工单探针阳性对照失败")
+	}
+	t.Log("审批、工单阳性对照：(0,0) -> (1,0) -> (1,1)")
+	return func(name string) {
+		t.Helper()
+		if read() != base {
+			t.Fatalf("%s: 出现写尝试或双表快照发生变化", name)
+		}
+		t.Logf("%s: 审批、工单写尝试增量 (0,0)，快照不变", name)
+	}
+}
+
+func TestWorkflowReadOnlyBoundary(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("DATABASE_TEST_URL"))
+	if dsn == "" {
+		t.Skip("未配置 DATABASE_TEST_URL，双表只读探针未执行")
+	}
+	if err := validateRestartDSN(dsn); err != nil {
+		t.Fatal(err)
+	}
+	var children []*restartProcess
+	st, observer, isolated := restartDatabase(t, dsn, &children)
+	checkResearchAPILogsOnExit(t, &children, isolated)
+	model := researchDialogue(t)
+	embed := &documentAgentFake{}
+	embeddingServer := httptest.NewServer(embed)
+	t.Cleanup(embeddingServer.Close)
+	docApproval := fixtureModelAccess(t, agentBuildConfig(embeddingServer.URL).Embedding, map[string]string{"guide": "# Example\nMCP fixture"})
+	remote := startMCPTestProcess(t, buildMCPRestartServer(t), isolated, issueProcessApproval(t, issue.DemoIssues("local")[0]),
+		"EMBEDDING_BASE_URL="+embeddingServer.URL, docApproval)
+	addr, trace := observeResearchMCP(t, remote)
+	server := startRestartServer(t, &children, buildRestartServer(t), isolated, model.url, restartKey, restartModel, "MCP_ADDR="+addr)
+	api := newAuthorizedRestartAPI(t, server.url, st)
+	ctx := t.Context()
+	if err := st.CreateTenant(ctx, store.CreateTenantParams{TenantID: "team-b", Name: "Other", CreatedBy: "user-1"}); err != nil {
+		t.Fatal("创建第二个团队失败")
+	}
+	if err := st.SetMembership(ctx, "user-1", "team-b", store.RoleAdmin); err != nil {
+		t.Fatal("设置第二个团队成员失败")
+	}
+	for _, team := range []string{"local", "team-b"} {
+		if _, err := st.SeedIssues(ctx, team, issue.DemoIssues(team)[:1]); err != nil {
+			t.Fatal("导入合成工单失败")
+		}
+	}
+	other := researchTeamB(t, server.url)
+	conversation := api.request(t, "POST", "/conversations", "", map[string]any{"title": restartTitle}, 201)
+	path := "/conversations/" + restartString(t, conversation, "id") + "/runs"
+	checkTables := workflowWriteProbe(t, observer)
+	before, n := trace(), model.count()
+	check := func(name string, calls int, tools ...string) {
+		t.Helper()
+		after := trace()
+		after.requireTools(t, before, tools...)
+		if model.count()-n != calls {
+			t.Fatalf("%s: 对话次数不符", name)
+		}
+		checkTables(name)
+		before, n = after, model.count()
+	}
+	const analysis = `{"summary":"合成查询"}`
+	const lookup = `{"action":"call_tool","tool_name":"get_issue","arguments":{"issue_id":"ISSUE-001"}}`
+	auto := map[string]any{"question": restartQuery, "mode": "auto"}
+	model.prepare(t, analysis, lookup, `{"action":"answer"}`, `{"answer":"已查询。"}`)
+	run := api.request(t, "POST", path, restartIdem, auto, 201)
+	restartEqual(t, "只读成功", run["status"], "succeeded")
+	check("auto", 4, tool.NameGetIssue)
+	checkResearchReplay(t, api, path, restartIdem, auto, run)
+	check("success_replay", 0)
+
+	model.prepare(t, analysis, lookup)
+	denied := other.request(t, "POST", "/agent", "", auto, 403)
+	restartEqual(t, "另一团队未批准外发", denied["error"], map[string]any{
+		"code": "MODEL_ACCESS_NOT_APPROVED", "message": "model access is not approved",
+	})
+	if len(denied) != 3 {
+		t.Fatal("外发拒绝包含额外响应字段")
+	}
+	check("other_team", 2, tool.NameGetIssue)
+
+	model.prepare(t, `{"summary":"合成查询","search_query":"fixture"}`)
+	empty := api.request(t, "POST", "/agent", "", map[string]any{"question": restartQuery, "mode": "documents"}, 200)
+	restartEqual(t, "空结果拒答", empty["document_answer"], map[string]any{"status": "refused", "reason": "no_results", "citations": []any{}})
+	check("documents", 1, tool.NameSearchProjectDocs)
+
+	const failedKey = restartIdem + "-write"
+	model.prepare(t, analysis, `{"action":"call_tool","tool_name":"create_issue","arguments":{}}`)
+	failed := api.request(t, "POST", path, failedKey, auto, 502)
+	restartErrorCode(t, failed, "AGENT_FAILED")
+	checkResearchFailure(t, st, failed, "AGENT_FAILED")
+	check("reject_write", 2)
+	checkResearchFailedReplay(t, api, path, failedKey, auto, failed, "AGENT_FAILED")
+	check("failed_replay", 0)
+	embed.assertCounts(t, documentAgentCounts{tags: 1, embeds: 1})
+}
+
 func TestMCPResearchDebugFlow(t *testing.T) {
 	dsn := strings.TrimSpace(os.Getenv("DATABASE_TEST_URL"))
 	if dsn == "" {

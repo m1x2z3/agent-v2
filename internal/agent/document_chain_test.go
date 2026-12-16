@@ -38,12 +38,8 @@ func (f *documentChainInvoker) Invoke(ctx context.Context, name string, raw json
 
 func newDocumentChainAgent(t *testing.T, client *llm.Client, invoker toolInvoker) *Agent {
 	t.Helper()
-	a, err := New(t.Context(), client, newTestExecutor(nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// 仅测试中替换文档链的工具依赖，复用生产编译函数；不增加公共注入 API。
-	a.documents, err = compileDocumentChain(t.Context(), client, invoker)
+	// 在编译共享图之前分别注入自动和文档执行器，保留两条路径的隔离断言。
+	a, err := newAgent(t.Context(), client, newTestExecutor(nil), invoker)
 	if err != nil {
 		t.Fatal(err)
 	}

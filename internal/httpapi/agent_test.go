@@ -158,6 +158,120 @@ type agentPayload struct {
 	} `json:"tool_calls"`
 }
 
+func TestWorkflowHTTPBoundary(t *testing.T) {
+	const analysis = `{"summary":"private-summary"}`
+	const write = `{"action":"call_tool","tool_name":"create_issue","arguments":{"title":"private-title"}}`
+	const read = `{"action":"call_tool","tool_name":"get_current_time","arguments":{}}`
+	const body = `{"question":"private-question","mode":"auto"}`
+	for _, endpoint := range []string{"agent", "runs"} {
+		t.Run(endpoint, func(t *testing.T) {
+			post := func(t *testing.T, h *Handler, body string) *httptest.ResponseRecorder {
+				t.Helper()
+				if endpoint == "runs" {
+					return postRun(t, h, "/conversations/conv_1/runs", "private-key", body)
+				}
+				return postAgent(t, h, "application/json", body)
+			}
+			t.Run("closed_input", func(t *testing.T) {
+				fake := newFakeConversationStore()
+				h, model := newExecutingRunHandler(t, fake)
+				logger, logs := capturedLogger()
+				approvals := &approvalRecorder{}
+				h.logger, h.approvals = logger, approvals
+				inputs := []string{
+					`{"question":"private-question","mode":"issue_draft"}`,
+					`{"question":"private-question","mode":"create_issue"}`,
+					`{"question":"private-question","approver_user_id":"private-user"}`,
+					`{"question":"private-question","approved":true}`,
+					`{"question":"private-question","arguments":{"title":"private-title"}}`,
+				}
+				if endpoint == "runs" {
+					inputs = append(inputs, `{"question":"private-a\u0000b"}`)
+				}
+				for i, input := range inputs {
+					rec := post(t, h, input)
+					if rec.Code != 400 || strings.Contains(rec.Body.String(), "private-") || len(logLines(t, logs)) != i+1 {
+						t.Fatalf("入口校验或日志错误：序号 %d，状态 %d", i, rec.Code)
+					}
+				}
+				if model.callCount() != 0 || approvals.calls != 0 || fake.startCount() != 0 || strings.Contains(logs.String(), "private-") {
+					t.Fatal("拒绝输入后仍执行业务或泄露请求内容")
+				}
+			})
+			for _, tc := range []struct {
+				name    string
+				replies []string
+			}{
+				{"reject_write", []string{analysis, write}},
+				{"ignore_seventh", []string{analysis, read, read, read, read, read, read, write, `{"answer":"private-answer"}`}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					fake := newFakeConversationStore()
+					h, model := newExecutingRunHandler(t, fake, tc.replies...)
+					logger, logs := capturedLogger()
+					approvals := &approvalRecorder{}
+					h.logger, h.approvals = logger, approvals
+					rec := post(t, h, body)
+					lines := logLines(t, logs)
+					if len(lines) != 1 || lines[0]["status"] != float64(rec.Code) {
+						t.Fatal("缺少唯一请求结束日志")
+					}
+					payload := decodeRunResponse(t, rec)
+					if tc.name == "reject_write" {
+						e, _ := payload["error"].(map[string]any)
+						if rec.Code != 502 || e["code"] != codeAgentFailed || lines[0]["code"] != codeAgentFailed {
+							t.Fatal("额度内写工具未按未知工具拒绝")
+						}
+						// /agent 在日志标记失败阶段，Run 在终态和重放结果中保存阶段。
+						if endpoint == "agent" && (lines[0]["stage"] != "tool" || lines[0]["op"] != "execute") {
+							t.Fatal("工具失败日志分类错误")
+						}
+						if endpoint == "runs" {
+							checkWorkflowFailedRun(t, fake, payload, func() *httptest.ResponseRecorder { return post(t, h, body) })
+							if len(logLines(t, logs)) != 2 {
+								t.Fatal("重放日志次数错误")
+							}
+						}
+					} else {
+						want := 200
+						if endpoint == "runs" {
+							want = 201
+							saved, ok := fake.lastFinish()
+							if !ok || len(saved.ToolCalls) != 6 || fake.finishCount() != 1 || fake.failCount() != 0 {
+								t.Fatal("工具额度耗尽后的成功快照错误")
+							}
+						}
+						calls, _ := payload["tool_calls"].([]any)
+						if rec.Code != want || payload["answer"] != "private-answer" || len(calls) != 6 {
+							t.Fatal("第七次工具请求未被忽略")
+						}
+						for _, call := range calls {
+							item, _ := call.(map[string]any)
+							if item["tool_name"] != "get_current_time" {
+								t.Fatal("只读快照出现非预期工具")
+							}
+						}
+					}
+					if model.callCount() != len(tc.replies) || approvals.calls != 0 || strings.Contains(logs.String(), "private-") {
+						t.Fatal("模型或审批调用次数错误，或日志包含敏感数据")
+					}
+				})
+			}
+		})
+	}
+	// 非持久化问答不继承草拟和 Run 的 NUL 限制。文档夹具未提供检索器，须走到检索才失败。
+	t.Run("agent_nul", func(t *testing.T) {
+		h, model := newTestHandler(t, analysis, `{"action":"answer"}`, `{"answer":"ok"}`,
+			`{"summary":"s","search_query":"query"}`)
+		if rec := postAgent(t, h, "application/json", `{"question":"a\u0000b"}`); rec.Code != 200 || model.callCount() != 3 {
+			t.Fatal("自动问答错误拒绝 NUL")
+		}
+		if rec := postAgent(t, h, "application/json", `{"question":"a\u0000b","mode":"documents"}`); rec.Code != 502 || model.callCount() != 4 {
+			t.Fatalf("文档问答未进入检索，状态 %d", rec.Code)
+		}
+	})
+}
+
 func TestAgentSuccessWithoutTools(t *testing.T) {
 	handler, model := newTestHandler(t,
 		`{"summary":"解释结构化输出"}`,

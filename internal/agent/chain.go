@@ -1,4 +1,4 @@
-// Package agent 用 Eino Chain 组合一次「分析 + 决策 + 回答」的模型调用。
+// Package agent 用一张 Eino 无环图组合分析、文档检索、工具决策和草拟分支。
 //
 // 每个节点只做一件事：构造消息、调用现有 llm.Client、或严格解析结构化输出。
 // 中间结果通过显式 runState 在节点之间传递，不使用可变全局字段；模型调用只有
@@ -77,10 +77,9 @@ type Result struct {
 	DocumentAnswer *DocumentAnswer
 }
 
-// Agent 持有独立编译的自动与文档调用链，可并发复用；调用入口决定执行哪条链。
+// Agent 持有一张编译后的 Eino 图，可并发复用；入口只选择固定任务类型。
 type Agent struct {
-	run       compose.Runnable[string, Result]
-	documents compose.Runnable[string, Result]
+	workflow compose.Runnable[workflowInput, workflowOutcome]
 }
 
 // runState 是节点之间显式传递的状态。
@@ -186,23 +185,11 @@ func newAgent(ctx context.Context, client *llm.Client, automatic, documents tool
 	if err != nil {
 		return nil, err
 	}
-	run, err := compose.NewChain[string, Result]().
-		AppendLambda(compose.InvokableLambda(prepareAnalysis)).
-		AppendLambda(compose.InvokableLambda(callModel(client))).
-		AppendLambda(compose.InvokableLambda(parseAnalysis)).
-		AppendLambda(compose.InvokableLambda(runtime.run)).
-		AppendLambda(compose.InvokableLambda(prepareAnswer)).
-		AppendLambda(compose.InvokableLambda(callModel(client))).
-		AppendLambda(compose.InvokableLambda(parseAnswer)).
-		Compile(ctx)
+	workflow, err := compileWorkflow(ctx, client, documents, runtime)
 	if err != nil {
-		return nil, fmt.Errorf("agent: compile chain: %w", err)
+		return nil, err
 	}
-	documentChain, err := compileDocumentChain(ctx, client, documents)
-	if err != nil {
-		return nil, fmt.Errorf("agent: compile document chain: %w", err)
-	}
-	return &Agent{run: run, documents: documentChain}, nil
+	return &Agent{workflow: workflow}, nil
 }
 
 // Run 执行一次「分析 + 决策 + 回答」。
@@ -219,7 +206,14 @@ func (a *Agent) Run(ctx context.Context, question string) (Result, error) {
 		return Result{}, err
 	}
 
-	return a.run.Invoke(ctx, trimmed)
+	outcome, err := a.workflow.Invoke(ctx, workflowInput{Task: workflowTaskAuto, Question: trimmed})
+	if err != nil {
+		return Result{}, err
+	}
+	if err := outcome.validate(workflowTaskAuto); err != nil {
+		return Result{}, err
+	}
+	return *outcome.Answered, nil
 }
 
 // authorizeRun 检查本次 Agent 执行的可信身份与角色，不查库、不缓存。

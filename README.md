@@ -747,7 +747,7 @@ curl -i -X POST "$BASE/conversations/$CONVERSATION_ID/messages" \
 
 ### POST /agent
 
-同步执行一次 Agent 请求，内部仍是同一条 Eino 链（分析 → 决策 / 只读工具 → 回答）。
+同步执行一次 Agent 请求，内部是一张 Eino 无环图；`auto` 路径执行分析 → 有界决策 / 只读工具 → 回答。
 
 请求：
 
@@ -852,7 +852,7 @@ HTTP/1.1 200 OK
 
 ## 独立 MCP Server 与 Agent 接入
 
-独立进程提供 MCP 协议入口，固定暴露四个只读研发工具：文档检索、Issue 查询、Git 提交和错误日志。Agent 的自动链和文档问答链把文档与 Issue 交给 MCP；Git 和日志虽在 MCP Server 上可用，Agent 本阶段仍走本地。
+独立进程提供 MCP 协议入口，固定暴露四个只读研发工具：文档检索、Issue 查询、Git 提交和错误日志。Agent 图中的 `auto` 与 `documents` 路径把文档与 Issue 交给 MCP；Git 和日志虽在 MCP Server 上可用，Agent 本阶段仍走本地。
 
 ### 启动
 
@@ -938,7 +938,7 @@ Authorization: Bearer <MCP JWT>
 | `list_recent_commits` | 本地 |
 | `search_error_logs` | 本地 |
 
-`POST /agent` 和创建 Run 的自动链在模型选择文档或 Issue 时连接 MCP；文档问答链的固定检索节点也使用同一 MCP 分发器。API 本地 Executor 不再装配文档 Searcher 或 Issue Reader。API 内部签发的 MCP Token 最长有效 5 分钟，且不晚于登录凭证到期。Token 不写入 Run、数据库或日志。
+`POST /agent` 和创建 Run 的 `auto` 路径在模型选择文档或 Issue 时连接 MCP；`documents` 路径的固定检索节点也使用同一 MCP 分发器。API 本地 Executor 不再装配文档 Searcher 或 Issue Reader。API 内部签发的 MCP Token 最长有效 5 分钟，且不晚于登录凭证到期。Token 不写入 Run、数据库或日志。
 
 参数校验、身份复查、签发、发现、列目录、工具调用和结果校验共用 `MCP_CALL_TIMEOUT`，默认 `120s`。已有环境或 `.env` 显式设置的 `30s` 不会自动延长，启用文档检索前请检查。父请求仍有效时，凭证到期返回 401，MCP 调用预算耗尽返回 502；父请求超时返回 504。Reader 局部超时按工具分类，不等于父请求超时。
 
@@ -1172,7 +1172,7 @@ $GO run ./cmd/llm-smoke -prompt "只回复两个字：成功"
 
 ## 结构化调用链与受控工具循环
 
-`internal/agent` 用 Eino `compose.Chain` 分别装配自动模式与文档模式。下面是原自动模式 `Run`，在分析与回答之间插入一个有界决策循环：
+`internal/agent` 用一张 Eino `compose.NewGraph` 装配 `auto`、`documents` 和内部 `issue_draft` 三条分支；`auto` 在分析与回答之间插入一个有界决策循环：
 
 ```text
 Run(question)
@@ -1213,24 +1213,31 @@ Run(question)
 
 **结构化输出**由 `internal/structuredoutput` 严格解码：64 KiB 上限、只接受单个 JSON object、拒绝未知字段与重复 key、仅做有限的代码围栏规范化（语言标记与内容之间允许没有换行，围栏外不得有其它文字）。
 
-**失败分类**：`ErrInvalidJSON` / `ErrInvalidSemantics` 区分 JSON 与语义问题；外层 `agent.StageError` 标注 `stage`（`analysis`/`tool_decision`/`tool`/`answer`）与 `op`（`model`/`decode`/`execute`，文档模式另有 `validate`），`errors.Is`/`errors.As` 可穿透到 `llm.Error`、`tool.ErrUnknownTool`/`ErrInvalidArguments`/`ErrToolFailed` 与 Context 错误。
+**失败分类**：`ErrInvalidJSON` / `ErrInvalidSemantics` 区分 JSON 与语义问题；外层 `agent.StageError` 标注 `stage`（`analysis`/`tool_decision`/`tool`/`answer`）与 `op`（`model`/`decode`/`execute`，文档问答和草拟另有 `validate`），`errors.Is`/`errors.As` 可穿透到 `llm.Error`、`tool.ErrUnknownTool`/`ErrInvalidArguments`/`ErrToolFailed` 与 Context 错误。
 
 | 类型 | 字段 | 规则 |
 | --- | --- | --- |
 | `TaskAnalysis` | `summary` | 必填、去空白后非空 |
 | `FinalAnswer` | `answer` | 必填、去空白后非空 |
 | `ToolDecision` | `action`、`tool_name`、`arguments` | `call_tool` 要求工具名非空且参数为 JSON object；`answer` 与 `continue` 要求无工具名、参数为 null 或省略 |
-| `DocumentAnalysis` | `summary`、`search_query` | 文档链摘要及短查询；Agent 复用 Searcher 的查询规范化，不允许模型选择工具或租户 |
+| `DocumentAnalysis` | `summary`、`search_query` | 文档路径摘要及短查询；Agent 复用 Searcher 的查询规范化，不允许模型选择工具或租户 |
 | `DocumentAnswer` | `status`、`answer`、`citations` | 模型只可输出 answered 或 insufficient_evidence；引用三元组由 Agent 匹配本次实际证据，来源坐标由程序补全 |
+| `IssueDraft`（仅包内） | `action`、`arguments` | `need_input` 必须省略参数；`propose_issue` 必须带原始对象，按 `create_issue` 规则校验，最多 8 KiB |
 
 结构化解码的已知边界：
 
 - **重复 JSON 键一律拒绝**（`internal/jsonstrict`），包括嵌套的 `arguments`，不会出现 last-wins 静默覆盖。
 - **未知字段一律拒绝**：模型多写一个字段就会整条失败。这是「严格契约」的代价，靠提示词约束。
-- Agent 内部不额外限制问题长度；HTTP 入口已将问题限制为最多 4000 runes、请求体最多 16 KiB。
+- 只读 Agent 内部不额外限制问题长度；HTTP 入口限制为最多 4000 个字符、请求体最多 16 KiB。包内草拟独立要求有效 UTF-8、无 NUL，去首尾空白后 1～4000 个字符。
 - 调试提示：时间工具超时是 **2 秒墙钟时间**，搜索有独立预算；在调试器里停在断点上也会消耗预算，用 Run 模式验证超时行为。
 
-`cmd/server` 使用 `agent.NewWithMCP` 装配 `run` 和 `documents` 两条独立链。时间、Git 和日志使用本地执行器，文档与 Issue 通过 MCP 调用。`/agent` 或创建 Run 时，auto 是否搜索由模型决策，documents 则调用 `RunDocuments` 固定搜索一次，不进入工具决策循环，也不在失败后回退 auto。
+`cmd/server` 使用 `agent.NewWithMCP` 编译一张共享图。时间、Git 和日志使用本地执行器，文档与 Issue 通过 MCP 调用。`/agent` 或创建 Run 时，auto 是否搜索由模型决策；documents 固定搜索一次，不进入工具决策循环，也不在失败后回退 auto。内部 `issue_draft` 分支只产出 `need_input` 或 `approval_required`，不创建审批单、不发号、不写 Issue，且当前没有 HTTP/CLI 入口。
+
+草拟在调用模型前和交付结果前各复查一次原用户、团队与权限。首次复查失败不调用模型；成功路径只调用一次模型，不检索、不执行工具；末次复查失败丢弃结果和用量。以下用例通过 HTTP Fake 验证真实图的四条路径、授权和并发隔离，不需要模型凭证或数据库：
+
+```bash
+$GO test -race ./internal/agent -run '^Test(WorkflowDebugFlow|IssueDraftAuthorization|WorkflowConcurrentIsolation)$' -count=1 -v
+```
 
 `agent-smoke` 使用 `agent.New`，只提供本地时间工具。登录身份验证与工具前权限复查仍需数据库；请求搜索或 Issue 会返回未知工具错误，没有内置语料回退。
 
