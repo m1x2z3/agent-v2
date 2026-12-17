@@ -200,6 +200,7 @@ func (h *Handler) serveCreateApproval(scope *requestScope, r *http.Request) {
 }
 
 func (h *Handler) serveGetApproval(scope *requestScope, r *http.Request, approvalID string) {
+	// 只按路径定位原单，拒绝通过正文或查询参数指定其他身份或资源。
 	if h.approvals == nil {
 		scope.state.code = codeAuthorizationNotReady
 		writeError(scope.recorder, http.StatusServiceUnavailable, scope.requestID, "", codeAuthorizationNotReady, "approval store is not ready")
@@ -213,6 +214,7 @@ func (h *Handler) serveGetApproval(scope *requestScope, r *http.Request, approva
 	if !ok {
 		return
 	}
+	// Store 按当前团队和登录人复查参与关系，成功后才能返回完整提案。
 	approval, err := h.approvals.GetApproval(scope.ctx, identity.Membership.TenantID, approvalID, identity.UserID)
 	if err != nil {
 		scope.writeApprovalError(err)
@@ -224,6 +226,7 @@ func (h *Handler) serveGetApproval(scope *requestScope, r *http.Request, approva
 }
 
 func (h *Handler) serveDecideApproval(scope *requestScope, r *http.Request, approvalID string, decision store.ApprovalStatus) {
+	// 决定方向来自路由，请求体只接收审批人核对过的原单摘要。
 	if h.approvals == nil {
 		scope.state.code = codeAuthorizationNotReady
 		writeError(scope.recorder, http.StatusServiceUnavailable, scope.requestID, "", codeAuthorizationNotReady, "approval store is not ready")
@@ -252,6 +255,7 @@ func (h *Handler) serveDecideApproval(scope *requestScope, r *http.Request, appr
 		writeError(scope.recorder, http.StatusServiceUnavailable, scope.requestID, "", codeAuthorizationNotReady, "approval decision runner is not ready")
 		return
 	}
+	// 用登录身份提交决定。只有首次批准 Workflow 单才可能继续执行创建。
 	result, err := h.approvalDecisions.Run(scope.ctx, agent.ApprovalDecisionInput{
 		TenantID: identity.Membership.TenantID, ApprovalID: approvalID,
 		ApproverUserID: identity.UserID, BindingHash: request.BindingHash, Decision: decision,
@@ -260,6 +264,7 @@ func (h *Handler) serveDecideApproval(scope *requestScope, r *http.Request, appr
 		scope.writeApprovalError(err)
 		return
 	}
+	// changed 只表示本次改变了决定，不向审批人返回申请人的执行快照。
 	writeJSON(scope.recorder, http.StatusOK, approvalDecideResponse{
 		RequestID: scope.requestID, Changed: result.Changed, Approval: summarizeApproval(result.Approval),
 	})

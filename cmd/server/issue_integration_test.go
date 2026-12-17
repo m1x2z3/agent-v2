@@ -45,12 +45,14 @@ func (m *issueProcessModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var body json.RawMessage
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	// 限制每轮采集的输入，超限时不记录部分正文。
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 		http.Error(w, "invalid fake request", 400)
 		return
 	}
 	m.requests = append(m.requests, string(body))
 	m.calls++
+	// 根据指定编号驱动一次查询；多出的回答轮次直接拒绝。
 	decision, _ := json.Marshal(map[string]any{"action": "call_tool", "tool_name": "get_issue", "arguments": map[string]string{"issue_id": m.id}})
 	if m.id == "" {
 		decision = []byte(`{"action":"call_tool","tool_name":"get_current_time","arguments":{}}`)

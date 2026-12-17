@@ -120,6 +120,7 @@ func matchesResearchMessages(messages []llm.Message, round int, calls []research
 }
 
 type researchModel struct {
+	checkInput   func([]llm.Message) bool
 	url          string
 	mu           sync.Mutex
 	total, round int
@@ -138,6 +139,7 @@ func researchDialogue(t *testing.T) *researchModel {
 			Messages []llm.Message `json:"messages"`
 			Stream   *bool         `json:"stream"`
 		}
+		// 先校验回环请求的大小和字段，失败时不记录模型输入。
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" ||
 			r.Header.Get("Authorization") != "Bearer "+restartKey || jsonstrict.Check(data) != nil ||
@@ -147,11 +149,13 @@ func researchDialogue(t *testing.T) *researchModel {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		// 在返回本轮草稿前执行输入检查，撤权用例在此处提交成员变更。
 		m.mu.Lock()
 		m.total++
 		m.round++
 		round, metered := m.round, m.metered
-		if len(m.replies) == 0 || m.evidence != nil && !matchesResearchMessages(req.Messages, round, m.evidence) {
+		if len(m.replies) == 0 || m.evidence != nil && !matchesResearchMessages(req.Messages, round, m.evidence) ||
+			m.checkInput != nil && !m.checkInput(req.Messages) {
 			m.mu.Unlock()
 			t.Errorf("第 %d 轮对话脚本或证据错误", round)
 			w.WriteHeader(http.StatusBadRequest)
@@ -163,6 +167,7 @@ func researchDialogue(t *testing.T) *researchModel {
 			m.evidence = nil
 		}
 		m.mu.Unlock()
+		// 只对要求计量的脚本提供用量，避免把历史缺失用量补成零。
 		response := map[string]any{"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": content}}}}
 		if metered {
 			response["usage"] = map[string]int{"prompt_tokens": 10, "completion_tokens": round, "total_tokens": 10 + round}
@@ -183,6 +188,12 @@ func researchDialogue(t *testing.T) *researchModel {
 func (m *researchModel) prepare(t *testing.T, replies ...string) {
 	t.Helper()
 	m.expect(t, nil, false, replies...)
+}
+
+func (m *researchModel) setInputCheck(check func([]llm.Message) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.checkInput = check
 }
 
 func (m *researchModel) expect(t *testing.T, evidence []researchCall, metered bool, replies ...string) {

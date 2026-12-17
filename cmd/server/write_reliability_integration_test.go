@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,6 +21,22 @@ import (
 
 // 只向夹具创建的回环服务转发一次决定。读完成功响应后才断开下游连接。
 func loseApprovalResponse(t *testing.T, reviewer *restartAPI, path string, decision map[string]any) {
+	t.Helper()
+	loseWriteResponse(t, reviewer, path, decision, func(data []byte, id string) bool {
+		var v struct {
+			RequestID string `json:"request_id"`
+			Changed   bool   `json:"changed"`
+			Approval  struct {
+				ID     string `json:"approval_id"`
+				Status string `json:"status"`
+			} `json:"approval"`
+		}
+		return json.Unmarshal(data, &v) == nil && v.RequestID == id && v.Changed &&
+			v.Approval.Status == "approved" && path == "/approvals/"+v.Approval.ID+"/approve"
+	})
+}
+
+func loseWriteResponse(t *testing.T, reviewer *restartAPI, path string, decision map[string]any, valid func([]byte, string) bool) {
 	t.Helper()
 	received := make(chan bool, 1)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,31 +53,22 @@ func loseApprovalResponse(t *testing.T, reviewer *restartAPI, path string, decis
 		}
 		defer resp.Body.Close()
 		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		var v struct {
-			RequestID string `json:"request_id"`
-			Changed   bool   `json:"changed"`
-			Approval  struct {
-				ID     string `json:"approval_id"`
-				Status string `json:"status"`
-			} `json:"approval"`
-		}
-		received <- err == nil && len(data) < 1<<20 && resp.StatusCode == 200 && json.Unmarshal(data, &v) == nil &&
-			v.RequestID != "" && resp.Header.Get("X-Request-ID") == v.RequestID && v.Changed &&
-			v.Approval.Status == "approved" && path == "/approvals/"+v.Approval.ID+"/approve"
+		id := resp.Header.Get("X-Request-ID")
+		received <- err == nil && len(data) < 1<<20 && resp.StatusCode == 200 && id != "" && valid(data, id)
 		panic(http.ErrAbortHandler)
 	}))
 	defer proxy.Close()
 	// POST 没有幂等头，不允许把客户端超时、上游错误或部分响应当成成功响应丢失。
 	req, err := http.NewRequestWithContext(t.Context(), "POST", proxy.URL+path, strings.NewReader(toJSON(t, decision)))
 	if err != nil {
-		t.Fatal("构造审批请求失败")
+		t.Fatal("构造断连请求失败")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+reviewer.token)
 	resp, err := reviewer.client.Do(req)
 	if resp != nil {
 		resp.Body.Close()
-		t.Fatal("客户端意外收到审批响应")
+		t.Fatal("客户端意外收到上游响应")
 	}
 	if !errors.Is(err, io.EOF) {
 		t.Fatal("未观察到下游连接断开")
@@ -67,7 +76,7 @@ func loseApprovalResponse(t *testing.T, reviewer *restartAPI, path string, decis
 	select {
 	case ok := <-received:
 		if !ok {
-			t.Fatal("转发器未读到完整的首次批准结果")
+			t.Fatal("转发器未读到完整的首次变更结果")
 		}
 	default:
 		t.Fatal("断开发生在上游响应完成之前")
@@ -104,7 +113,8 @@ func createWriteFlowRun(t *testing.T, owner, reviewer *restartAPI, model *resear
 	model.expect(t, nil, true, toJSON(t, map[string]any{"action": "propose_issue", "arguments": args}))
 	result := owner.request(t, "POST", path, key, body, 202)
 	summary, ok := result["approval"].(map[string]any)
-	if !ok || result["created"] != true || result["status"] != "waiting_approval" || summary["status"] != "pending" {
+	if !ok || result["created"] != true || result["status"] != "waiting_approval" || summary["status"] != "pending" ||
+		result["original_request_id"] != result["request_id"] {
 		t.Fatal("未获得等待审批的结果")
 	}
 	// 审批人独立获取绑定和目标编号，校验真实审批窗口是 24 小时。
@@ -112,7 +122,7 @@ func createWriteFlowRun(t *testing.T, owner, reviewer *restartAPI, model *resear
 	detail := reviewer.request(t, "GET", approval, "", nil, 200)["approval"].(map[string]any)
 	created, err := time.Parse(time.RFC3339Nano, restartString(t, detail, "created_at"))
 	expires, expErr := time.Parse(time.RFC3339Nano, restartString(t, detail, "expires_at"))
-	if err != nil || expErr != nil || expires.Sub(created) != 24*time.Hour {
+	if err != nil || expErr != nil || expires.Sub(created) != 24*time.Hour || summary["expires_at"] != detail["expires_at"] {
 		t.Fatal("真实审批期限不符")
 	}
 	return writeFlowRun{path, key, restartString(t, result, "run_id"), approval,
@@ -278,7 +288,10 @@ func checkWriteFlowReplay(t *testing.T, owner, reviewer *restartAPI, r writeFlow
 	if d["changed"] != false || d["approval"].(map[string]any)["decided_at"] != a["decided_at"] {
 		t.Fatal("原决定被改写")
 	}
-	reviewer.request(t, "POST", r.approval+"/reject", "", r.decision(), 409)
+	conflict := reviewer.request(t, "POST", r.approval+"/reject", "", r.decision(), 409)
+	if conflict["error"].(map[string]any)["code"] != "APPROVAL_ALREADY_DECIDED" {
+		t.Fatal("反向决定错误分类不符")
+	}
 	// 无模型时只能读取和核对；恢复模型后同键必须返回原 Run 的全部业务字段。
 	restartEqual(t, "重启后原结果", withoutRestartRequestID(owner.request(t, "GET", "/runs/"+r.id, "", nil, 200)), result)
 	if !configured {
@@ -314,6 +327,104 @@ func observeWriteFlowLock(ctx context.Context, tx pgx.Tx, seen chan<- bool) {
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+func TestApprovalBoundaryExit(t *testing.T) {
+	var children []*restartProcess
+	st, db, dsn, applicant, approver := approvalProcessFixture(t, &children)
+	if st.SetMembership(t.Context(), approver, "local", store.RoleMaintainer) != nil {
+		t.Fatal("设置审批人失败")
+	}
+	model := researchDialogue(t)
+	bin := buildRestartServer(t)
+	// 接入同一个回环观察器，跨进程核对外部调用及 INSERT 次数。
+	remote := startMCPTestProcess(t, buildMCPRestartServer(t), dsn, "")
+	addr, trace := observeResearchMCP(t, remote)
+	check := writeFlowProbe(t, db, model, trace)
+	p := startRestartServer(t, &children, bin, dsn, model.url, restartKey, restartModel, "MCP_ADDR="+addr)
+	owner := approvalLogin(t, p.url, "approval-owner", "local")
+	reviewer := approvalLogin(t, p.url, "approval-reviewer", "local")
+	body := map[string]any{"mode": "create_issue", "question": restartQuery, "approver_user_id": approver}
+	r := createWriteFlowRun(t, owner, reviewer, model, body, restartIdem)
+	interruptBeforeIssueInsert(t, db, p, reviewer, r)
+	check(1, 0, 0)
+	before := writeFlowSnapshot(t, db, "")
+	// 丢失进程内引用后，重启、核对、重复批准及同键请求均不能重建它。
+	p = startRestartServer(t, &children, bin, dsn, model.url, restartKey, restartModel, "MCP_ADDR="+addr)
+	owner = approvalLogin(t, p.url, "approval-owner", "local")
+	reviewer = approvalLogin(t, p.url, "approval-reviewer", "local")
+	detail := withoutRestartRequestID(owner.request(t, "GET", "/runs/"+r.id, "", nil, 200))
+	restartEqual(t, "中断后核对", checkWriteFlowRun(t, db, owner, r, "pending_verification", false), detail)
+	checkWriteFlowReplay(t, owner, reviewer, r, body, detail, true)
+	check(1, 0, 0)
+	if before != writeFlowSnapshot(t, db, "") {
+		t.Fatal("中断后重新执行或修改了原申请")
+	}
+	// 独立历史单只提交 A，主动丢弃引用；对照正常收到首次核对结果和丢响应两种情形。
+	history, expires := historicalWriteFlowRun(t, db, applicant, approver)
+	d, err := st.DecideApproval(t.Context(), store.DecideApprovalRequest{TenantID: "local", ApprovalID: strings.TrimPrefix(history.approval, "/approvals/"),
+		ApproverUserID: approver, BindingHash: history.hash, Decision: store.ApprovalStatusApproved})
+	if err != nil || !d.Changed || d.Resume == nil {
+		t.Fatal("历史单未明确提交批准")
+	}
+	waitWriteFlowExpiry(t, db, expires)
+	closed := checkWriteFlowRun(t, db, owner, history, "failed", true)
+	restartEqual(t, "正常重复核对", checkWriteFlowRun(t, db, owner, history, "failed", false), closed)
+	check(1, 0, 0)
+}
+
+func interruptBeforeIssueInsert(t *testing.T, db *pgx.Conn, p *restartProcess, reviewer *restartAPI, r writeFlowRun) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal("建立阻塞事务失败")
+	}
+	defer tx.Rollback(t.Context())
+	// 只锁原会话，允许 A 提交；B 在取得此锁之前无法发送 INSERT。
+	if tag, err := tx.Exec(ctx, `select id from conversations where id=(select conversation_id from agent_runs where id=$1) for update`, r.id); err != nil || tag.RowsAffected() != 1 {
+		t.Fatal("锁定原会话失败")
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", p.url+r.approval+"/approve", strings.NewReader(toJSON(t, r.decision())))
+	if err != nil {
+		t.Fatal("构造批准请求失败")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+reviewer.token)
+	disconnected := make(chan bool, 1)
+	go func() {
+		resp, err := reviewer.client.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		disconnected <- resp == nil && err != nil && ctx.Err() == nil
+	}()
+	// 从阻塞方的新语句读取已提交决定，不能把 A 尚未完成的中断当作命中。
+	seen := make(chan bool, 1)
+	observeWriteFlowLock(ctx, tx, seen)
+	var committed bool
+	if !<-seen || tx.QueryRow(ctx, `select exists(select 1 from approvals a join agent_runs r on r.id=a.run_id
+		where r.id=$1 and a.status='approved' and r.status='pending_verification')`, r.id).Scan(&committed) != nil || !committed {
+		t.Fatal("未观察到批准已提交且执行等待会话锁")
+	}
+	if p.cmd.Process.Kill() != nil {
+		t.Fatal("终止本次 API 子进程失败")
+	}
+	select {
+	case <-p.done:
+	case <-ctx.Done():
+		t.Fatal("未在期限内回收 API 进程")
+	}
+	// 仅将本次已证实的 SIGKILL 作为预期退出，其他退出均交原清理逻辑报错。
+	var exit *exec.ExitError
+	if !errors.As(p.err, &exit) || exit.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatal("API 未按预期退出")
+	}
+	p.err = nil
+	if !<-disconnected || tx.Rollback(ctx) != nil {
+		t.Fatal("未观察到断连或未能释放会话锁")
 	}
 }
 
@@ -464,7 +575,17 @@ func TestWriteReliabilityDebugFlow(t *testing.T) {
 		t.Fatal("移除执行故障失败")
 	}
 	waitWriteFlowExpiry(t, db, expires)
-	closed := checkWriteFlowRun(t, db, owner, history, "failed", true)
+	// 先完整接收 C 的首次收尾再断开。客户端只能先 GET 原 Run，不能重发提交。
+	closing := writeFlowSnapshot(t, db, history.id)
+	loseWriteResponse(t, owner, "/runs/"+history.id+"/reconcile", map[string]any{}, func(data []byte, id string) bool {
+		return matchesResearchJSON(string(data), map[string]any{"request_id": id, "run_id": history.id,
+			"changed": true, "status": "failed", "error_code": "ISSUE_WRITE_NOT_COMMITTED"})
+	})
+	closed := withoutRestartRequestID(owner.request(t, "GET", "/runs/"+history.id, "", nil, 200))
+	if closing != writeFlowSnapshot(t, db, history.id) || closed["error_code"] != "ISSUE_WRITE_NOT_COMMITTED" {
+		t.Fatal("核对断连后未保留原审批或修改了其他列")
+	}
+	restartEqual(t, "丢核对响应后复查", checkWriteFlowRun(t, db, owner, history, "failed", false), closed)
 	finished, err := time.Parse(time.RFC3339Nano, restartString(t, closed, "finished_at"))
 	if err != nil || finished.Before(expires) {
 		t.Fatal("历史单提前关闭")

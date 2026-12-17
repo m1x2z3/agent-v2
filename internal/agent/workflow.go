@@ -53,6 +53,7 @@ func (workflowOutcome) String() string   { return "agent.workflowOutcome{redacte
 func (workflowOutcome) GoString() string { return "agent.workflowOutcome{redacted}" }
 
 func (o workflowOutcome) validate(task string) error {
+	// 每条路径只能交付一种结果，不能同时返回回答、澄清或待审提案。
 	count := 0
 	if o.Answered != nil {
 		count++
@@ -66,6 +67,7 @@ func (o workflowOutcome) validate(task string) error {
 	if count != 1 {
 		return errors.New("agent: workflow outcome must contain exactly one payload")
 	}
+	// 再按入口检查结果类型，防止把只读回答误交给挂单流程。
 	switch task {
 	case workflowTaskAuto, workflowTaskDocuments:
 		if o.Answered == nil || !validWorkflowText(o.Answered.Analysis.Summary) || !validWorkflowText(o.Answered.Answer.Answer) {
@@ -238,6 +240,7 @@ func compileWorkflow(ctx context.Context, client *llm.Client, documents toolInvo
 	if client == nil || documents == nil || runtime == nil {
 		return nil, errors.New("agent: workflow dependencies must not be nil")
 	}
+	// 注册三个入口共用的分类节点和各自的处理节点，编译时不执行模型或工具。
 	graph := compose.NewGraph[workflowInput, workflowOutcome]()
 	add := func(name string, node *compose.Lambda) error {
 		if err := graph.AddLambdaNode(name, node); err != nil {
@@ -263,6 +266,7 @@ func compileWorkflow(ctx context.Context, client *llm.Client, documents toolInvo
 			return nil, err
 		}
 	}
+	// 先连接各分支内部的固定步骤，入口选择与草拟结果分流单独处理。
 	edges := [][2]string{
 		{compose.START, workflowNodeClassify},
 		{workflowNodeAutoAnalyze, workflowNodeAutoResearch}, {workflowNodeAutoResearch, workflowNodeAutoAnswer}, {workflowNodeAutoAnswer, compose.END},
@@ -274,6 +278,7 @@ func compileWorkflow(ctx context.Context, client *llm.Client, documents toolInvo
 			return nil, fmt.Errorf("agent: add workflow edge: %w", err)
 		}
 	}
+	// 任务类型由可信入口指定，模型不能将问答或检索切换为写申请。
 	classifyBranch := compose.NewGraphBranch(func(_ context.Context, input workflowInput) (string, error) {
 		switch input.Task {
 		case workflowTaskAuto:
@@ -291,6 +296,7 @@ func compileWorkflow(ctx context.Context, client *llm.Client, documents toolInvo
 	if err := graph.AddBranch(workflowNodeClassify, classifyBranch); err != nil {
 		return nil, fmt.Errorf("agent: add classify branch: %w", err)
 	}
+	// 草拟后只能转入澄清或交付待审提案，结果不明确时直接终止。
 	riskBranch := compose.NewGraphBranch(func(_ context.Context, state issueDraftState) (string, error) {
 		switch {
 		case state.outcome.Clarify != nil && state.outcome.Approval == nil:

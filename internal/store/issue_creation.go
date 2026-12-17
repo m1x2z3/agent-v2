@@ -64,6 +64,7 @@ func NewCreateIssueRequest(tenantID, createdBy, title, description string, kind 
 	if random == nil {
 		return CreateIssueRequest{}, idGenerationFailure(errors.New("nil random source"))
 	}
+	// 分开发号：操作编号用于识别重放，目标编号用于检查占用，任一失败都不交付提案。
 	operationID, err := newCreateID(random, createOperationPrefix)
 	if err != nil {
 		return CreateIssueRequest{}, idGenerationFailure(err)
@@ -72,6 +73,7 @@ func NewCreateIssueRequest(tenantID, createdBy, title, description string, kind 
 	if err != nil {
 		return CreateIssueRequest{}, idGenerationFailure(err)
 	}
+	// 状态和版本由服务端固定，完整校验后才交给审批流程。
 	request := CreateIssueRequest{
 		TenantID: tenantID, CreatedBy: createdBy,
 		OperationID: operationID, IssueID: issueID,
@@ -222,6 +224,7 @@ func requireCreateIssueRole(role MembershipRole) error {
 }
 
 func validateCreateIssueRequest(req CreateIssueRequest) error {
+	// 核实申请归属与两个独立编号的格式，当前成员资格另在事务内检查。
 	if !validIdentityID(req.TenantID) {
 		return invalidInput("tenant_id")
 	}
@@ -234,6 +237,7 @@ func validateCreateIssueRequest(req CreateIssueRequest) error {
 	if !validCreateID(req.IssueID, "NEW-") {
 		return invalidInput("issue_id")
 	}
+	// 先排除不受支持的初始状态和工具版本，再复用 Issue 正文约束。
 	if req.Status != IssueStatusOpen {
 		return invalidInput("status")
 	}

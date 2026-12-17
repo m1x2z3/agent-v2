@@ -84,6 +84,13 @@ func directMCPSession(t *testing.T, addr, token string) (*mcp.ClientSession, *me
 }
 
 func matchesMemberResult(result *mcp.CallToolResult, want map[string]any, denied bool) bool {
+	if denied {
+		want = map[string]any{"error": map[string]any{"code": "PERMISSION_DENIED", "message": "permission denied"}}
+	}
+	return matchesDirectResult(result, want, denied)
+}
+
+func matchesDirectResult(result *mcp.CallToolResult, want map[string]any, denied bool) bool {
 	if result == nil || result.IsError != denied || len(result.Content) != 1 || result.StructuredContent != nil ||
 		result.NeedsInput() || result.RequestState != "" || len(result.InputRequests) != 0 {
 		return false
@@ -96,9 +103,6 @@ func matchesMemberResult(result *mcp.CallToolResult, want map[string]any, denied
 	text, ok := result.Content[0].(*mcp.TextContent)
 	if !ok || text == nil || len(text.Meta) != 0 || text.Annotations != nil {
 		return false
-	}
-	if denied {
-		want = map[string]any{"error": map[string]any{"code": "PERMISSION_DENIED", "message": "permission denied"}}
 	}
 	return matchesResearchJSON(text.Text, want)
 }

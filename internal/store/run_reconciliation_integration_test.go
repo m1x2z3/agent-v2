@@ -130,11 +130,46 @@ func TestIntegrationIssueReconciliation(t *testing.T) {
 	t.Run("permissions", testReconciliationPermissions)
 	t.Run("ineligible", testReconciliationIneligible)
 	t.Run("other_outcomes", testReconciliationOtherOutcomes)
+	t.Run("early_failure", testReconciliationEarlyFailure)
 	t.Run("corruption", testReconciliationCorruption)
 	t.Run("rollback", testReconciliationRollback)
 	t.Run("cleanup_deadline", testReconciliationCleanupDeadline)
 	t.Run("locks", testReconciliationLocks)
 	t.Run("concurrent", testReconciliationConcurrent)
+}
+
+func testReconciliationEarlyFailure(t *testing.T) {
+	for _, code := range []string{"APPROVAL_EXPIRED", issueWriteNotCommitted} {
+		t.Run(code, func(t *testing.T) {
+			st, p := workflowFixture(t)
+			a := workflowPause(t, st, p)
+			workflowApprove(t, st, a)
+			ctx := t.Context()
+			// 保留真实批准与数据库约束，只模拟错误写方提前宣告过期，或预填未来的完成时间。
+			if code == "APPROVAL_EXPIRED" {
+				workflowSQL(t, st, `update agent_runs set status='failed', error_code=$2, finished_at=clock_timestamp() where id=$1`, p.RunID, code)
+			} else {
+				workflowSQL(t, st, migrationCloseSQL, p.RunID, code, "reconciliation", "verify", a.ExpiresAt)
+			}
+			before := reconciliationSnapshot(t, st, "")
+			// 列表、详情、决定重放和核对都必须拒绝损坏的终态，不能改写原单或触发执行。
+			page := ListRunsParams{TenantID: p.TenantID, UserID: p.UserID, ConversationID: p.ConversationID, Limit: 10}
+			if got, err := st.ListRuns(ctx, page); !errors.Is(err, ErrInvalidApprovalData) || len(got) != 0 {
+				t.Error("列表未拒绝异常时间")
+			}
+			if _, err := st.GetRunResult(ctx, p.TenantID, p.UserID, p.RunID); !errors.Is(err, ErrInvalidApprovalData) {
+				t.Error("Run 详情未拒绝异常时间")
+			}
+			if _, err := st.GetApproval(ctx, p.TenantID, a.ApprovalID, p.ApproverUserID); !errors.Is(err, ErrInvalidApprovalData) {
+				t.Error("审批详情未拒绝异常时间")
+			}
+			requireDecisionError(t, st, approvalDecision(a, ApprovalStatusApproved), ErrInvalidApprovalData)
+			reconciliationError(t, st, p, ErrInvalidApprovalData)
+			if before != reconciliationSnapshot(t, st, "") {
+				t.Fatal("异常终态读取改变了持久化数据")
+			}
+		})
+	}
 }
 
 type delayedReconciliationRollback struct {
@@ -663,7 +698,7 @@ func TestIntegrationIssueWriteLostCommitResponse(t *testing.T) {
 					t.Fatal("核对未知交付了结果或改动超出五列")
 				}
 			}
-			if !observed.Load() || !errors.Is(err, unknown) {
+			if !observed.exactlyOnce() || !errors.Is(err, unknown) {
 				t.Fatalf("未捕获成功 COMMIT 或未知分类不符：%T", err)
 			}
 			// 观察到成功提交后先查原单，不能通过重新执行消除不确定性。

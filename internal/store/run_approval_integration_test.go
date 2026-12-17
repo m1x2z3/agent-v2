@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -17,12 +18,85 @@ func TestIntegrationRunApproval(t *testing.T) {
 	integrationDSN(t)
 	t.Run("sources", testRunApprovalSources)
 	t.Run("concurrency", testRunApprovalConcurrency)
+	t.Run("ordered", testWorkflowDecisionOrder)
+	t.Run("preconditions", testWorkflowPreconditions)
 	t.Run("evidence", testRunApprovalEvidence)
 	t.Run("authorization", testRunApprovalAuthorization)
 	t.Run("transactions", testRunApprovalTransactions)
 	t.Run("upgrade", testRunApprovalUpgrade)
 	t.Run("locks", testRunApprovalLocks)
 	t.Run("snapshot", testRunApprovalSnapshot)
+}
+
+func testWorkflowPreconditions(t *testing.T) {
+	for _, name := range []string{"occupied", "retired"} {
+		t.Run(name, func(t *testing.T) {
+			st, p := workflowFixture(t)
+			a := workflowPause(t, st, p)
+			ctx := t.Context()
+			// 同一份合法绑定分别遇到目标占用和工具版本停用，不篡改单据。
+			version, cause := 2, ErrCreateIssueUnsupportedVersion
+			if name == "occupied" {
+				workflowSQL(t, st, `insert into issues(tenant_id,issue_id,title,description,kind,status,source)
+					select tenant_id,issue_id,title,description,kind,'open','seed' from approvals`)
+				version, cause = 1, ErrApprovalTargetOccupied
+			}
+			before := reconciliationSnapshot(t, st, "")
+			decide := func(status ApprovalStatus) (DecideApprovalResult, error) {
+				var out DecideApprovalResult
+				err := st.approvalWrite(ctx, p.TenantID, func(tx pgx.Tx) error {
+					var err error
+					out, err = decideApprovalTx(ctx, tx, approvalDecision(a, status), version)
+					return err
+				})
+				return out, err
+			}
+			// 同意失败不得记下决定或签发引用；相同前提下拒绝仍可收尾。
+			if d, err := decide(ApprovalStatusApproved); !errors.Is(err, ErrApprovalPreconditionFailed) || !errors.Is(err, cause) || d != (DecideApprovalResult{}) || before != reconciliationSnapshot(t, st, "") {
+				t.Fatal("首次同意前提检查失败")
+			}
+			if d, err := decide(ApprovalStatusRejected); err != nil || !d.Changed || d.Resume != nil || d.Approval.Status != ApprovalStatusRejected {
+				t.Fatal("前提失败后无法拒绝")
+			}
+		})
+	}
+}
+
+func testWorkflowDecisionOrder(t *testing.T) {
+	for _, first := range []ApprovalStatus{ApprovalStatusApproved, ApprovalStatusRejected} {
+		t.Run(string(first)+"_first", func(t *testing.T) {
+			st, p := workflowFixture(t)
+			a := workflowPause(t, st, p)
+			ctx, tx := documentTestTx(t, st)
+			second, status := ApprovalStatusRejected, RunStatusPendingVerification
+			if first == ApprovalStatusRejected {
+				second, status = ApprovalStatusApproved, RunStatusCanceled
+			}
+			// 首个决定暂不提交，让反向决定确实进入锁队列。
+			if lockTeamMemberTenant(ctx, tx, p.TenantID) != nil {
+				t.Fatal("首个决定加锁失败")
+			}
+			d, err := decideApprovalTx(ctx, tx, approvalDecision(a, first), 1)
+			// 事务体返回时尚未确认提交，只有外层 DecideApproval 才能签发执行引用。
+			if err != nil || !d.Changed || d.Approval.Status != first || d.Resume != nil {
+				t.Fatal("首次决定或引用错误")
+			}
+			done := make(chan bool, 1)
+			go func() {
+				other, err := st.DecideApproval(ctx, approvalDecision(a, second))
+				done <- errors.Is(err, ErrApprovalAlreadyDecided) && other == (DecideApprovalResult{})
+			}()
+			// 释放后只能保留赢家的状态；这里不消费引用，不能出现任何执行结果。
+			if workflowBarrier(ctx, tx, 1, time.Time{}) != nil || tx.Commit(ctx) != nil || !<-done {
+				t.Fatal("反向决定未按锁顺序冲突")
+			}
+			r := workflowResult(t, st, p, status)
+			if r.Run.Approval == nil || r.Run.Approval.Status != first || first == ApprovalStatusRejected && r.Run.ErrorCode != "APPROVAL_REJECTED" {
+				t.Fatal("决定与原申请不符")
+			}
+			requireIssueCount(t, st, 0)
+		})
+	}
 }
 
 func workflowFixture(t *testing.T) (*Store, StartRunParams) {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"reflect"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,12 +13,12 @@ import (
 )
 
 // 复用文档链路的协议夹具。仅拦截这个测试池真实 COMMIT 的成功响应。
-func workflowLostCommit(t *testing.T, st *Store) (*Store, *atomic.Bool) {
+func workflowLostCommit(t *testing.T, st *Store) (*Store, *commitProbe) {
 	t.Helper()
 	cfg := st.pool.Config()
 	cfg.ConnConfig.TLSConfig = nil
 	cfg.ConnConfig.Fallbacks = nil
-	var observed atomic.Bool
+	var observed commitProbe
 	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
 		if err != nil {
@@ -65,7 +64,7 @@ func testRunApprovalTransactions(t *testing.T) {
 				}
 				before := snapshotRunTables(t, st)
 				target := st
-				var observed *atomic.Bool
+				var observed *commitProbe
 				if lost {
 					target, observed = workflowLostCommit(t, st)
 				} else {
@@ -123,7 +122,7 @@ func testRunApprovalTransactions(t *testing.T) {
 				}
 				assertIssueRedacted(t, err, "private-")
 				if lost {
-					if !observed.Load() || !errors.Is(err, unknown) {
+					if !observed.exactlyOnce() || !errors.Is(err, unknown) {
 						t.Fatalf("未观测到真实提交确认或未知分类不符：%T", err)
 					}
 					want = committed

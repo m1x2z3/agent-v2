@@ -11,6 +11,7 @@ import (
 
 // 草拟和等待可能在写事务内刚刚完成。锁后另发一条查询，避免拿锁前的快照派生过期。
 func (s *Store) getIssueRun(ctx context.Context, tenant, owner, id string) (out RunResult, retErr error) {
+	// 只有可能从草拟或等待状态派生出超时的快照需要再确认，正常终态直接返回。
 	first, err := readIssueSnapshot(ctx, s.pool, tenant, owner, id)
 	if err != nil {
 		return RunResult{}, err
@@ -28,6 +29,7 @@ func (s *Store) getIssueRun(ctx context.Context, tenant, owner, id string) (out 
 			out, retErr = RunResult{}, errors.Join(retErr, err)
 		}
 	}()
+	// 先等正在挂单或决定的事务释放 Run，再以新语句读取其提交后的状态。
 	if err := lockSnapshotRuns(ctx, tx, tenant, owner, []string{id}); err != nil {
 		return RunResult{}, err
 	}
@@ -174,7 +176,7 @@ func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id stri
 		a.TenantID, a.ApprovalID, a.ExecutionVersion = tenant, *approvalID, r.ExecutionVersion
 		a.CreatedAt, a.ExpiresAt = *created, *expires
 		// 核对持久化的决定与 Run 终态，并按原提案和执行版本重算摘要，不能用派生过期代替批准。
-		if !validWorkflowPair(r, &a) {
+		if !validWorkflowPair(r, &a, e.now) {
 			return nil, ErrInvalidApprovalData
 		}
 		if err := ValidateApproval(a); err != nil {

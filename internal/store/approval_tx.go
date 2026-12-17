@@ -61,6 +61,7 @@ type approvalActor struct {
 // 先按 ID 去重锁全部账号，再按相同字节序锁成员。只保存事实，不能因申请人
 // 失权提前拒绝错摘要、已过期或终态重放的请求。
 func lockApprovalActors(ctx context.Context, tx pgx.Tx, tenantID string, ids ...string) (map[string]approvalActor, error) {
+	// 先锁定账号并记录启用状态，缺少成员关系不等同于账号已禁用。
 	users, err := lockTeamMemberUsers(ctx, tx, ids...)
 	if err != nil {
 		return nil, err
@@ -69,6 +70,7 @@ func lockApprovalActors(ctx context.Context, tx pgx.Tx, tenantID string, ids ...
 	for id, user := range users {
 		actors[id] = approvalActor{enabled: !user.Disabled}
 	}
+	// 按账号锁相同的顺序锁定团队成员，避免两个审批请求按相反顺序互相等待。
 	rows, err := tx.Query(ctx, `select user_id, role from memberships
 		where tenant_id=$1 and user_id=any($2::text[]) order by user_id collate "C" for share`, tenantID, ids)
 	if err != nil {
@@ -242,9 +244,8 @@ func scanApproval(ctx context.Context, tx pgx.Tx, row pgx.Row) (Approval, error)
 		if err != nil {
 			return Approval{}, createIssueError(ctx, "read approval run", err)
 		}
-		// 先确认挂单发生在草拟期限内，再核对决定与 Run 状态。未提交结论必须来自
-		// reconciliation/verify，且完成时间不能早于原审批到期时间。
-		if !validWorkflowApprovalTime(a.CreatedAt, run.CreatedAt, deadline, now) || !validWorkflowPair(&run, &a) {
+		// 用本次查询的数据库时间同时核验挂单和收尾，不能提前接受未来的执行结论。
+		if !validWorkflowApprovalTime(a.CreatedAt, run.CreatedAt, deadline, now) || !validWorkflowPair(&run, &a, now) {
 			return Approval{}, ErrInvalidApprovalData
 		}
 	}
@@ -262,14 +263,17 @@ func validWorkflowApprovalTime(created, started, deadline, now time.Time) bool {
 
 const issueWriteNotCommitted = "ISSUE_WRITE_NOT_COMMITTED"
 
-// 仅核对持久化组合；过期是读取时派生的状态，不能用于重放决定。
-func validWorkflowPair(r *Run, a *Approval) bool {
-	// 核对结论必须来自已批准的执行，完成时刻恰好等于原审批期限也算到期。
-	if r.ErrorCode == issueWriteNotCommitted {
-		return a.Status == ApprovalStatusApproved && r.Status == RunStatusFailed &&
-			r.ErrorStage == "reconciliation" && r.ErrorOp == "verify" &&
-			r.FinishedAt != nil && !a.ExpiresAt.IsZero() && !r.FinishedAt.Before(a.ExpiresAt)
+// 只校验持久化状态。未决定单的过期由 deriveRunStatus 在校验后单独派生。
+func validWorkflowPair(r *Run, a *Approval, now time.Time) bool {
+	// B 因过期失败或 C 确认未提交，都必须在到期后实际收尾，不能预填未来时间。
+	if r.ErrorCode == "APPROVAL_EXPIRED" || r.ErrorCode == issueWriteNotCommitted {
+		if a.Status != ApprovalStatusApproved || r.Status != RunStatusFailed || r.FinishedAt == nil ||
+			a.ExpiresAt.IsZero() || r.FinishedAt.Before(a.ExpiresAt) || r.FinishedAt.After(now) {
+			return false
+		}
+		return r.ErrorCode == "APPROVAL_EXPIRED" || r.ErrorStage == "reconciliation" && r.ErrorOp == "verify"
 	}
+	// 撤权、占号等前提失败不要求已到期；已成功的执行也不因后来到期而失效。
 	switch a.Status {
 	case ApprovalStatusPending:
 		return r.Status == RunStatusWaitingApproval
@@ -277,7 +281,7 @@ func validWorkflowPair(r *Run, a *Approval) bool {
 		return r.Status == RunStatusCanceled && r.ErrorCode == "APPROVAL_REJECTED"
 	case ApprovalStatusApproved:
 		return r.Status == RunStatusPendingVerification || r.Status == RunStatusSucceeded ||
-			r.Status == RunStatusFailed && (r.ErrorCode == "APPROVAL_EXPIRED" || r.ErrorCode == "ISSUE_EXECUTION_PRECONDITION_FAILED")
+			r.Status == RunStatusFailed && r.ErrorCode == "ISSUE_EXECUTION_PRECONDITION_FAILED"
 	default:
 		return false
 	}

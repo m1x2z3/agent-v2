@@ -331,28 +331,49 @@ func TestIntegrationDocumentPublicationRollback(t *testing.T) {
 	}
 }
 
+// 同一故障池的所有连接共用计数器，重连后重复提交也必须被发现。
+type commitProbe struct {
+	sent, confirmed atomic.Int32
+}
+
+func (p *commitProbe) exactlyOnce() bool {
+	return p.sent.Load() == 1 && p.confirmed.Load() == 1
+}
+
+func TestCommitProbeCounts(t *testing.T) {
+	for _, counts := range [][2]int32{{0, 0}, {1, 0}, {1, 1}, {2, 1}, {1, 2}, {2, 2}} {
+		var p commitProbe
+		p.sent.Add(counts[0])
+		p.confirmed.Add(counts[1])
+		if p.exactlyOnce() != (counts == [2]int32{1, 1}) {
+			t.Fatal("未识别缺失或重复提交")
+		}
+	}
+}
+
 // 只在测试连接上丢弃 COMMIT 响应：服务器真实提交后读到 CommandComplete，
 // 但给 pgx 返回 EOF，复现“提交已生效、客户端无法确认”，不修改生产代码。
 type documentLostCommitConn struct {
 	net.Conn
 	pending  atomic.Bool
-	observed *atomic.Bool
+	observed *commitProbe
 }
 
 func (c *documentLostCommitConn) Write(data []byte) (int, error) {
-	commit := false
+	var commits int32
 	for remaining := data; len(remaining) >= 5; {
 		length := int(binary.BigEndian.Uint32(remaining[1:5]))
 		if length < 4 || length+1 > len(remaining) {
 			break
 		}
 		if remaining[0] == 'Q' && string(remaining[5:length+1]) == "commit\x00" {
-			commit = true
+			commits++
 		}
 		remaining = remaining[length+1:]
 	}
 	n, err := c.Conn.Write(data)
-	if commit && err == nil && n == len(data) {
+	if commits > 0 && err == nil && n == len(data) {
+		c.observed.sent.Add(commits)
 		c.pending.Store(true)
 	}
 	return n, err
@@ -377,7 +398,7 @@ func (c *documentLostCommitConn) Read(data []byte) (int, error) {
 			return 0, err
 		}
 		if header[0] == 'C' && string(body) == "COMMIT\x00" {
-			c.observed.Store(true)
+			c.observed.confirmed.Add(1)
 		}
 		if header[0] == 'Z' {
 			_ = c.Conn.Close()
@@ -395,7 +416,7 @@ func TestIntegrationDocumentPublicationLostCommitResponse(t *testing.T) {
 	// 协议故障注入只适用于本机无 TLS 连接；这不是生产连接配置。
 	cfg.ConnConfig.TLSConfig = nil
 	cfg.ConnConfig.Fallbacks = nil
-	var observed atomic.Bool
+	var observed commitProbe
 	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
 		if err != nil {
@@ -411,8 +432,8 @@ func TestIntegrationDocumentPublicationLostCommitResponse(t *testing.T) {
 	defer fault.Close()
 	p := documentParams(t, "committed despite missing acknowledgement")
 	result, err := fault.PublishDocumentVersion(context.Background(), p)
-	if !observed.Load() {
-		t.Fatal("fault probe did not observe a real COMMIT response")
+	if !observed.exactlyOnce() {
+		t.Fatal("目标 COMMIT 和成功帧必须各一次")
 	}
 	if !errors.Is(err, ErrDocumentCommitUnknown) || result != (DocumentPublishResult{}) {
 		t.Fatalf("lost commit response: %v", err)

@@ -32,10 +32,17 @@ func testReconciliationDeadline(t *testing.T) {
 			(delta >= 0 && d.closeApproval != &a) || (delta < 0 && d.closeApproval != nil) {
 			t.Fatalf("到期偏移 %s 的收尾判定错误", delta)
 		}
-		// 检查读路径对已写入终态也使用闭区间，不能遗漏恰好等于期限的结果。
-		r := Run{Status: RunStatusFailed, ErrorCode: "ISSUE_WRITE_NOT_COMMITTED", ErrorStage: "reconciliation", ErrorOp: "verify", FinishedAt: &at}
-		if validWorkflowPair(&r, &a) != (delta >= 0) {
-			t.Fatal("读写到期边界不一致")
+		// 到期和当前时刻均为闭区间；即使符合到期条件也不能接受未来的收尾。
+		for _, code := range []string{"APPROVAL_EXPIRED", issueWriteNotCommitted} {
+			r := Run{Status: RunStatusFailed, ErrorCode: code, FinishedAt: &at}
+			if code == issueWriteNotCommitted {
+				r.ErrorStage, r.ErrorOp = "reconciliation", "verify"
+			}
+			if validWorkflowPair(&r, &a, at) != (delta >= 0) ||
+				validWorkflowPair(&r, &a, at.Add(time.Hour)) != (delta >= 0) ||
+				validWorkflowPair(&r, &a, at.Add(-time.Microsecond)) {
+				t.Fatalf("%s 收尾时刻校验错误，偏移 %s", code, delta)
+			}
 		}
 	}
 	// 逐个破坏批准状态、收尾来源和完成时间，防止错误码独自成为成功证据。
@@ -50,7 +57,7 @@ func testReconciliationDeadline(t *testing.T) {
 		copy := a
 		r := Run{Status: RunStatusFailed, ErrorCode: issueWriteNotCommitted, ErrorStage: "reconciliation", ErrorOp: "verify", FinishedAt: &a.ExpiresAt}
 		mutate(&r, &copy)
-		if validWorkflowPair(&r, &copy) {
+		if validWorkflowPair(&r, &copy, a.ExpiresAt) {
 			t.Fatal("接受了非法的核对终态")
 		}
 	}

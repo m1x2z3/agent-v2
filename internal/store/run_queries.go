@@ -109,7 +109,8 @@ func readRunPage(opCtx context.Context, q interface {
 		select r.id, r.status, r.mode, r.model, coalesce(r.error_code, ''),
 		       coalesce(r.approver_user_id, ''), r.draft_deadline_at,
 		       r.created_at, r.finished_at,
-		       a.approval_id, a.status, a.created_at, a.expires_at, clock_timestamp()
+		       a.approval_id, a.status, a.created_at, a.expires_at, clock_timestamp(),
+		       coalesce(r.error_stage, ''), coalesce(r.error_op, '')
 		from agent_runs r
 		left join approvals a
 		  on a.run_id is not null and array[a.tenant_id,a.run_id]=array[r.tenant_id,r.id]
@@ -135,21 +136,29 @@ func readRunPage(opCtx context.Context, q interface {
 		var approvalID, approvalStatus *string
 		var approvalCreated, approvalExpires *time.Time
 		var now time.Time
+		var stage, op string
 		if err := rows.Scan(&run.ID, &status, &run.Mode, &run.Model, &run.ErrorCode,
 			&run.ApproverUserID, &draftDeadline, &run.CreatedAt, &run.FinishedAt,
-			&approvalID, &approvalStatus, &approvalCreated, &approvalExpires, &now); err != nil {
+			&approvalID, &approvalStatus, &approvalCreated, &approvalExpires, &now, &stage, &op); err != nil {
 			return nil, storeOpError(opCtx, "list runs")
 		}
 		run.Status = RunStatus(status)
+		full := Run{Status: run.Status, Mode: run.Mode, ErrorCode: run.ErrorCode, ErrorStage: stage, ErrorOp: op,
+			DraftDeadlineAt: draftDeadline, CreatedAt: run.CreatedAt, FinishedAt: run.FinishedAt}
+		// 列表在派生过期前使用同一行的数据库时钟校验实际终态，不逐条查询详情。
 		if approvalID != nil {
 			if approvalStatus == nil || approvalCreated == nil || approvalExpires == nil || draftDeadline == nil ||
 				!validWorkflowApprovalTime(*approvalCreated, run.CreatedAt, *draftDeadline, now) {
 				return nil, ErrInvalidApprovalData
 			}
-			run.Approval = &RunApproval{ApprovalID: *approvalID, Status: ApprovalStatus(*approvalStatus), ExpiresAt: approvalExpires.UTC()}
+			a := Approval{Status: ApprovalStatus(*approvalStatus), ExpiresAt: approvalExpires.UTC()}
+			if !validWorkflowPair(&full, &a, now) {
+				return nil, ErrInvalidApprovalData
+			}
+			full.Approval = &RunApproval{ApprovalID: *approvalID, Status: a.Status, ExpiresAt: a.ExpiresAt}
+		} else if run.Mode == RunModeCreateIssue && (run.ErrorCode == "APPROVAL_EXPIRED" || run.ErrorCode == issueWriteNotCommitted) {
+			return nil, ErrInvalidApprovalData
 		}
-		full := Run{Status: run.Status, Mode: run.Mode, ErrorCode: run.ErrorCode, ApproverUserID: run.ApproverUserID,
-			DraftDeadlineAt: draftDeadline, Approval: run.Approval, CreatedAt: run.CreatedAt, FinishedAt: run.FinishedAt}
 		if err := deriveRunStatus(&full, now); err != nil {
 			return nil, err
 		}

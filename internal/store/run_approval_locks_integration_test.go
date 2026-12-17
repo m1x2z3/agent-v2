@@ -101,8 +101,10 @@ func tracedWorkflowStore(t *testing.T, st *Store, tr *workflowTrace) *Store {
 }
 
 func testRunApprovalLocks(t *testing.T) {
-	for _, name := range []string{"pause_revoked", "A_revoked", "B_revoked", "B_occupied", "B_conflict", "B_expired", "insert_expired", "timeout"} {
+	for _, name := range []string{"pause_revoked", "A_revoked", "B_revoked", "B_occupied", "B_conflict", "B_expired", "insert_expired", "timeout",
+		"historical_B_expired", "historical_insert_expired", "B_owner_revoked", "B_owner_disabled", "B_owner_removed", "B_disabled", "B_removed"} {
 		t.Run(name, func(t *testing.T) {
+			name, historical := strings.CutPrefix(name, "historical_")
 			st, p := workflowFixture(t)
 			ctx, holder := documentTestTx(t, st)
 			if name == "pause_revoked" {
@@ -116,8 +118,14 @@ func testRunApprovalLocks(t *testing.T) {
 				requireApprovalCount(t, st, 0)
 				return
 			}
-			a := workflowPause(t, st, p)
-			if name == "B_expired" || name == "insert_expired" {
+			// 历史单从第一次插入就使用合法绑定；原有改时钟夹具仅作回归对照。
+			var a Approval
+			if historical {
+				p, a = historicalApproval(t, st, 1)
+			} else {
+				a = workflowPause(t, st, p)
+			}
+			if !historical && (name == "B_expired" || name == "insert_expired") {
 				a = nearApprovalDeadline(t, st, a)
 			}
 			if name == "timeout" {
@@ -159,6 +167,9 @@ func testRunApprovalLocks(t *testing.T) {
 			}
 			tr := &workflowTrace{}
 			traced := tracedWorkflowStore(t, st, tr)
+			if historical {
+				traced.timeout = 8 * time.Second
+			}
 			switch name {
 			case "B_conflict":
 				// 已有同操作、同内容也不能让 B 补写成功。
@@ -180,7 +191,7 @@ func testRunApprovalLocks(t *testing.T) {
 					}
 				}
 			case "B_expired":
-				if _, err := holder.Exec(ctx, `select id from conversations where id='conv_1' for update`); err != nil {
+				if _, err := holder.Exec(ctx, `select id from conversations where id=$1 for update`, p.ConversationID); err != nil {
 					t.Fatal("锁会话失败")
 				}
 			default:
@@ -191,8 +202,22 @@ func testRunApprovalLocks(t *testing.T) {
 					if _, err := holder.Exec(ctx, `insert into issues(tenant_id,issue_id,title,description,kind,status,source) select tenant_id,issue_id,title,description,kind,'open','seed' from approvals`); err != nil {
 						t.Fatal("占用目标失败")
 					}
-				} else if _, err := holder.Exec(ctx, `update memberships set role='viewer' where tenant_id=$1 and user_id=$2`, p.TenantID, p.ApproverUserID); err != nil {
-					t.Fatal("撤权失败")
+				} else {
+					// 在团队锁内修改双方之一，等请求确实排队才提交撤权。
+					user := p.ApproverUserID
+					if strings.HasPrefix(name, "B_owner_") {
+						user = p.UserID
+					}
+					query := `update memberships set role='viewer' where tenant_id=$1 and user_id=$2`
+					switch {
+					case strings.HasSuffix(name, "removed"):
+						query = `delete from memberships where tenant_id=$1 and user_id=$2`
+					case strings.HasSuffix(name, "disabled"):
+						query = `update users set disabled=true where id=$2 and exists(select 1 from memberships where tenant_id=$1 and user_id=$2)`
+					}
+					if tag, err := holder.Exec(ctx, query, p.TenantID, user); err != nil || tag.RowsAffected() != 1 {
+						t.Fatal("撤权失败")
+					}
 				}
 			}
 			done := make(chan error, 1)
@@ -230,6 +255,15 @@ func testRunApprovalLocks(t *testing.T) {
 			if err != nil {
 				t.Fatalf("B 前提失败未正常收尾：%T", err)
 			}
+			// 本人被移除或禁用时不能直接查结果，先观察拒绝，再恢复读取资格。
+			if name == "B_owner_removed" || name == "B_owner_disabled" {
+				if _, err := st.GetRunResult(ctx, p.TenantID, p.UserID, p.RunID); !errors.Is(err, ErrRunNotFound) {
+					t.Fatal("失效账号仍可查结果")
+				}
+				if st.SetUserDisabled(ctx, p.UserID, false) != nil || st.SetMembership(ctx, p.UserID, p.TenantID, RoleDeveloper) != nil {
+					t.Fatal("恢复读取资格失败")
+				}
+			}
 			r := workflowResult(t, st, p, RunStatusFailed)
 			code := "ISSUE_EXECUTION_PRECONDITION_FAILED"
 			if name == "B_expired" || name == "insert_expired" {
@@ -251,39 +285,71 @@ func testRunApprovalLocks(t *testing.T) {
 	}
 }
 
+func checkExpiredReplay(t *testing.T, st *Store, p StartRunParams, code string) {
+	t.Helper()
+	before := reconciliationSnapshot(t, st, "")
+	detail := workflowResult(t, st, p, RunStatusFailed)
+	rows, err := st.ListRuns(t.Context(), ListRunsParams{TenantID: p.TenantID, UserID: p.UserID, ConversationID: p.ConversationID, Limit: 3})
+	if err != nil || len(rows) == 0 || rows[0].ID != p.RunID || rows[0].Status != RunStatusFailed || rows[0].ErrorCode != code ||
+		detail.Run.ErrorCode != code || detail.Run.FinishedAt == nil || rows[0].FinishedAt == nil || !rows[0].FinishedAt.Equal(*detail.Run.FinishedAt) {
+		t.Fatal("过期详情与列表不一致")
+	}
+	// 同键命中后按 HTTP 的查询链读取原结果，不得重启草拟或写回派生状态。
+	r, fresh, err := st.StartRun(t.Context(), p)
+	if err != nil || fresh || r.ID != p.RunID || !reflect.DeepEqual(detail, workflowResult(t, st, p, RunStatusFailed)) || before != reconciliationSnapshot(t, st, "") {
+		t.Fatal("过期重放改变原结果")
+	}
+}
+
 func testRunApprovalSnapshot(t *testing.T) {
-	t.Run("execution", func(t *testing.T) {
-		st, p := workflowFixture(t)
-		a := nearApprovalDeadline(t, st, workflowPause(t, st, p))
-		ref := workflowApprove(t, st, a)
-		ctx, tx := documentTestTx(t, st)
-		if !ref.consume() || lockTeamMemberTenant(ctx, tx, p.TenantID) != nil {
-			t.Fatal("准备执行事务失败")
-		}
-		// B 已经写完但尚未提交：详情只能看见待核对，重放则必须等待团队锁释放。
-		if _, err := executeApprovalTx(ctx, tx, ref); err != nil {
-			t.Fatal("执行事务未完成")
-		}
-		workflowResult(t, st, p, RunStatusPendingVerification)
-		done := make(chan bool, 1)
-		go func() {
-			r, fresh, err := st.StartRun(ctx, p)
-			done <- err == nil && !fresh && r.Status == RunStatusSucceeded
-		}()
-		if workflowBarrier(ctx, tx, 1, time.Time{}) != nil || tx.Commit(ctx) != nil || !<-done {
-			t.Fatal("重放未等待完整的执行结果")
-		}
-		if workflowBarrier(ctx, st.pool, 0, a.ExpiresAt) != nil {
-			t.Fatal("等待已执行单到期失败")
-		}
-		if d, err := st.DecideApproval(ctx, approvalDecision(a, ApprovalStatusApproved)); err != nil || d.Changed || d.Resume != nil {
-			t.Fatal("原决定在跨期后不能安全重放")
-		}
-		if st.RemoveMembership(ctx, p.ApproverUserID, p.TenantID) != nil {
-			t.Fatal("移除原审批人失败")
-		}
-		workflowResult(t, st, p, RunStatusSucceeded)
+	t.Run("historical_waiting", func(t *testing.T) {
+		st, _ := workflowFixture(t)
+		p, a := historicalApproval(t, st, 1)
+		waitForReconciliation(t, st.pool, 0, a.ExpiresAt)
+		checkExpiredReplay(t, st, p, "APPROVAL_EXPIRED")
 	})
+	deadlineFixture := func(t *testing.T, historical bool) (*Store, StartRunParams, Approval) {
+		st, p := workflowFixture(t)
+		if historical {
+			p, a := historicalApproval(t, st, 1)
+			return st, p, a
+		}
+		return st, p, nearApprovalDeadline(t, st, workflowPause(t, st, p))
+	}
+	for _, name := range []string{"execution", "historical_execution"} {
+		t.Run(name, func(t *testing.T) {
+			st, p, a := deadlineFixture(t, name == "historical_execution")
+			ref := workflowApprove(t, st, a)
+			ctx, tx := documentTestTx(t, st)
+			if !ref.consume() || lockTeamMemberTenant(ctx, tx, p.TenantID) != nil {
+				t.Fatal("准备执行事务失败")
+			}
+			// B 已经写完但尚未提交：详情只能看见待核对，重放则必须等待团队锁释放。
+			if _, err := executeApprovalTx(ctx, tx, ref); err != nil {
+				t.Fatal("执行事务未完成")
+			}
+			workflowResult(t, st, p, RunStatusPendingVerification)
+			done := make(chan bool, 1)
+			go func() {
+				r, fresh, err := st.StartRun(ctx, p)
+				done <- err == nil && !fresh && r.Status == RunStatusSucceeded
+			}()
+			if workflowBarrier(ctx, tx, 1, time.Time{}) != nil || tx.Commit(ctx) != nil || !<-done {
+				t.Fatal("重放未等待完整的执行结果")
+			}
+			// 已提交的执行跨过期限后仍须返回成功，不能再生成执行引用。
+			if workflowBarrier(ctx, st.pool, 0, a.ExpiresAt) != nil {
+				t.Fatal("等待已执行单到期失败")
+			}
+			if d, err := st.DecideApproval(ctx, approvalDecision(a, ApprovalStatusApproved)); err != nil || d.Changed || d.Resume != nil {
+				t.Fatal("原决定在跨期后不能安全重放")
+			}
+			if st.RemoveMembership(ctx, p.ApproverUserID, p.TenantID) != nil {
+				t.Fatal("移除原审批人失败")
+			}
+			workflowResult(t, st, p, RunStatusSucceeded)
+		})
+	}
 	t.Run("unavailable", func(t *testing.T) {
 		st, p := workflowFixture(t)
 		a := workflowPause(t, st, p)
@@ -355,6 +421,7 @@ func testRunApprovalSnapshot(t *testing.T) {
 				t.Fatal("草拟超时派生错误")
 			}
 		}
+		checkExpiredReplay(t, st, p, "ISSUE_DRAFT_TIMEOUT")
 		if _, err := st.PauseIssueRun(ctx, workflowProposal(p), rand.Reader); !errors.Is(err, ErrIssueDraftExpired) {
 			t.Fatal("迟到结果挂单")
 		}
@@ -362,33 +429,36 @@ func testRunApprovalSnapshot(t *testing.T) {
 			t.Fatal("到期派生改写数据")
 		}
 	})
-	t.Run("inflight", func(t *testing.T) {
-		st, p := workflowFixture(t)
-		a := nearApprovalDeadline(t, st, workflowPause(t, st, p))
-		ctx, tx := documentTestTx(t, st)
-		if lockTeamMemberTenant(ctx, tx, p.TenantID) != nil {
-			t.Fatal("加锁失败")
-		}
-		d, err := decideApprovalTx(ctx, tx, approvalDecision(a, ApprovalStatusApproved), 1)
-		if err != nil || !d.Changed || workflowBarrier(ctx, tx, 0, a.ExpiresAt) != nil {
-			t.Fatal("未在期限内决定并跨期持锁")
-		}
-		results := make(chan bool, 2)
-		go func() {
-			r, err := st.GetRunResult(ctx, p.TenantID, p.UserID, p.RunID)
-			results <- err == nil && r.Run.Status == RunStatusPendingVerification
-		}()
-		go func() {
-			rows, err := st.ListRuns(ctx, ListRunsParams{TenantID: p.TenantID, UserID: p.UserID, ConversationID: p.ConversationID, Limit: 2})
-			results <- err == nil && len(rows) == 1 && rows[0].Status == RunStatusPendingVerification
-		}()
-		if workflowBarrier(ctx, tx, 2, time.Time{}) != nil || tx.Commit(ctx) != nil {
-			t.Fatal("详情和列表未等待在途决定")
-		}
-		for range cap(results) {
-			if !<-results {
-				t.Error("已批准的决定被误报为过期")
+	for _, name := range []string{"inflight", "historical_inflight"} {
+		t.Run(name, func(t *testing.T) {
+			st, p, a := deadlineFixture(t, name == "historical_inflight")
+			ctx, tx := documentTestTx(t, st)
+			// 在期限内完成决定，但把提交延迟到审批过期后。
+			if lockTeamMemberTenant(ctx, tx, p.TenantID) != nil {
+				t.Fatal("加锁失败")
 			}
-		}
-	})
+			d, err := decideApprovalTx(ctx, tx, approvalDecision(a, ApprovalStatusApproved), 1)
+			if err != nil || !d.Changed || workflowBarrier(ctx, tx, 0, a.ExpiresAt) != nil {
+				t.Fatal("未在期限内决定并跨期持锁")
+			}
+			// 两个查询都排队后再提交，验证锁后重读能看到已同意的决定。
+			results := make(chan bool, 2)
+			go func() {
+				r, err := st.GetRunResult(ctx, p.TenantID, p.UserID, p.RunID)
+				results <- err == nil && r.Run.Status == RunStatusPendingVerification
+			}()
+			go func() {
+				rows, err := st.ListRuns(ctx, ListRunsParams{TenantID: p.TenantID, UserID: p.UserID, ConversationID: p.ConversationID, Limit: 2})
+				results <- err == nil && len(rows) == 1 && rows[0].Status == RunStatusPendingVerification
+			}()
+			if workflowBarrier(ctx, tx, 2, time.Time{}) != nil || tx.Commit(ctx) != nil {
+				t.Fatal("详情和列表未等待在途决定")
+			}
+			for range cap(results) {
+				if !<-results {
+					t.Error("已批准的决定被误报为过期")
+				}
+			}
+		})
+	}
 }

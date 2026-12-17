@@ -73,7 +73,7 @@ func TestMCPRecoveryDebugFlow(t *testing.T) {
 func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bool) {
 	t.Helper()
 	var children []*restartProcess
-	st, _, isolated := restartDatabase(t, dsn, &children)
+	st, observer, isolated := restartDatabase(t, dsn, &children)
 	checkResearchAPILogsOnExit(t, &children, isolated)
 	embed := &documentAgentFake{}
 	var block atomic.Bool
@@ -210,6 +210,8 @@ func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bo
 			t.Fatal("快照读取触发额外模型或 MCP 请求")
 		}
 	}
+	// 在种子写完后校准双表计数，覆盖中断、同址重启以及历史重放的整个窗口。
+	checkWrites := workflowWriteProbe(t, observer)
 	run("docs-before", true, true)
 	run("issue-before", false, true)
 	want := documentAgentCounts{tags: 2, embeds: 2}
@@ -248,6 +250,7 @@ func runMCPRecovery(t *testing.T, dsn, apiBinary, mcpBinary string, interrupt bo
 	embed.assertCounts(t, want.plus(0, 1, 1))
 	replay()
 	second.stop(t)
+	checkWrites("recovery")
 }
 
 func assertInterruptedMCP(t *testing.T, p *mcpTestProcess) {

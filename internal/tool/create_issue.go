@@ -57,6 +57,7 @@ func (CreateIssueArguments) GoString() string { return "tool.CreateIssueArgument
 
 // ParseCreateIssueArguments 只做参数解析与校验，不查身份、随机源或数据库。
 func ParseCreateIssueArguments(raw json.RawMessage) (CreateIssueArguments, error) {
+	// 先限制原始参数大小及编码，严格解码时只允许三项业务字段。
 	if len(raw) > maxArgumentBytes || !utf8.Valid(raw) {
 		return CreateIssueArguments{}, ErrInvalidArguments
 	}
@@ -68,6 +69,7 @@ func ParseCreateIssueArguments(raw json.RawMessage) (CreateIssueArguments, error
 	if err := decodeArguments(raw, &wire); err != nil {
 		return CreateIssueArguments{}, ErrInvalidArguments
 	}
+	// 标题按字符、描述按字节计量；只判断是否全空白，不改写待审批原文。
 	if strings.ContainsRune(wire.Title, '\x00') || strings.ContainsRune(wire.Description, '\x00') {
 		return CreateIssueArguments{}, ErrInvalidArguments
 	}
@@ -100,6 +102,7 @@ func prepareCreateIssue(ctx context.Context, rechecker IdentityRechecker, raw js
 	if err != nil {
 		return CreateIssueProposal{}, err
 	}
+	// 用复查后的身份重新授权，申请人与团队不能来自工具参数。
 	identity, err := rechecker.Recheck(ctx)
 	if err != nil {
 		return CreateIssueProposal{}, &createIssueDependencyError{cause: err}
@@ -112,6 +115,7 @@ func prepareCreateIssue(ctx context.Context, rechecker IdentityRechecker, raw js
 	if err != nil {
 		return CreateIssueProposal{}, err
 	}
+	// 只为提案生成操作和目标编号；此处既不记录批准，也不写入 Issue。
 	request, err := store.NewCreateIssueRequest(
 		authorized.Membership.TenantID, authorized.UserID,
 		args.Title, args.Description, args.Kind, random)

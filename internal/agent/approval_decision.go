@@ -65,11 +65,12 @@ type ApprovalDecisionRunner struct {
 func (ApprovalDecisionRunner) String() string   { return "agent.ApprovalDecisionRunner{redacted}" }
 func (ApprovalDecisionRunner) GoString() string { return "agent.ApprovalDecisionRunner{redacted}" }
 
-// NewApprovalDecisionRunner 编译决定与恢复两节点图；构造时不访问数据库。
+// NewApprovalDecisionRunner 编译决定、执行和结束三个节点；构造时不访问数据库。
 func NewApprovalDecisionRunner(ctx context.Context, decisions ApprovalDecisionStore) (*ApprovalDecisionRunner, error) {
 	if ctx == nil || decisions == nil {
 		return nil, errors.New("agent: approval decision store must not be nil")
 	}
+	// 将审批决定和实际创建分成两个独立事务，最后由结束节点统一返回决定结果。
 	graph := compose.NewGraph[ApprovalDecisionInput, ApprovalDecisionOutput]()
 	if err := graph.AddLambdaNode(approvalDecisionNodeDecide, compose.InvokableLambda(decideApprovalNode(decisions))); err != nil {
 		return nil, fmt.Errorf("agent: add approval decide node: %w", err)
@@ -89,6 +90,7 @@ func NewApprovalDecisionRunner(ctx context.Context, decisions ApprovalDecisionSt
 	if err := graph.AddEdge(approvalDecisionNodeFinish, compose.END); err != nil {
 		return nil, fmt.Errorf("agent: add approval finish edge: %w", err)
 	}
+	// 只有首次批准已提交并取得一次性引用才允许创建；手工单、拒绝和重放直接结束。
 	branch := compose.NewGraphBranch(func(_ context.Context, state approvalDecisionState) (string, error) {
 		if state.decision.Resume != nil {
 			return approvalDecisionNodeExecute, nil

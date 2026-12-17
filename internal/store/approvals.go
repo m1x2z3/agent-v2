@@ -165,6 +165,7 @@ func writeApprovalField(hasher interface{ Write([]byte) (int, error) }, value []
 // 只有通过这里，摘要才具有“合法审批绑定”的含义；非法字段不能借编码后
 // 得到一个看似有效的摘要。
 func validateApprovalBinding(binding ApprovalBinding) error {
+	// 先核对双方身份和服务端编号，禁止同一人申请并批准。
 	if !validIdentityID(binding.TenantID) || !validIdentityID(binding.RequesterUserID) || !validIdentityID(binding.ApproverUserID) {
 		return ErrInvalidApprovalData
 	}
@@ -172,6 +173,7 @@ func validateApprovalBinding(binding ApprovalBinding) error {
 		!validCreateID(binding.OperationID, "op_") || !validCreateID(binding.IssueID, "NEW-") {
 		return ErrInvalidApprovalData
 	}
+	// v1 只允许创建未占用、未指派、初始为 open 的本地 Issue。
 	if binding.ToolName != "create_issue" || binding.ToolVersion != 1 ||
 		binding.TargetKind != "local_issue" || !binding.RequireAbsent {
 		return ErrInvalidApprovalData
@@ -186,6 +188,7 @@ func validateApprovalBinding(binding ApprovalBinding) error {
 		!binding.ExpiresAt.Equal(binding.CreatedAt.Add(24*time.Hour)) {
 		return ErrInvalidApprovalData
 	}
+	// 手工单没有执行版本；Workflow 单必须同时绑定合法 Run 和执行版本。
 	if binding.RunID == "" {
 		if binding.ExecutionVersion != 0 {
 			return ErrInvalidApprovalData

@@ -530,6 +530,22 @@ curl -i -X POST "$BASE/conversations/$CONVERSATION_ID/runs" \
 
 双账号复演：申请人保存 `run_id`，把 `approval.approval_id` 交给指定审批人。收到 `202` 后可停止 API，以同一数据库重启，无需配置模型或 MCP。审批人用自己的账号登录，先 `GET /approvals/{id}` 核对来源、完整提案和风险，再按上文提交决定。申请人用自己的账号 `GET /runs/{run_id}` 核对结果。自动化复演入口为 `cmd/server` 的 `TestApprovalResumeDebugFlow`，使用隔离 PostgreSQL 和 HTTP Fake 模型。
 
+#### 本机人工复演
+
+仅使用已通过向量预检的本机专用 `DATABASE_TEST_URL`，不要指向开发库。通过受保护的环境变量提供两个不同的临时密码 `WEEK6_APPLICANT_PASSWORD`、`WEEK6_REVIEWER_PASSWORD`（各 15～128 字符），不要把密码或 Token 写进命令历史。按上面的合成问题操作，夹具只准备一次固定草稿，不会替你登录或决定。
+
+```bash
+env -u GOROOT GOTOOLCHAIN=local WEEK6_MANUAL=1 \
+  /Users/mengxiangzhi/sdk/go1.25.1/bin/go test -mod=readonly ./cmd/server \
+  -run '^TestApprovalManualRehearsal$' -count=1 -v -timeout=14m
+```
+
+重启前后请分别使用夹具输出的本机转发地址。夹具按登录身份、原单、决定方向、`changed` 和原 Run 结果核对步骤；错人、错单或缺少重放都不能完成复演。
+
+1. 在输出的首个回环地址，以 `demo-applicant` 登录 `local`，创建会话并按上例发起申请，指定 `demo-maintainer`。收到 `202` 后保留原 Run 和审批编号。
+2. 夹具自动重启 API，关闭模型并更换签名密钥。使用新地址，在两个独立会话中分别重新登录。`demo-maintainer` 查原审批详情，核对完整提案、目标与风险，自行选择 `approve` 或 `reject`，仅提交本单 `binding_hash`。
+3. 申请人查原 Run，指定人重复同一决定（`changed=false`），申请人再查原 Run。批准成功应两次取回同一 `issue_id`；拒绝应为 `canceled`，批准演示需另起新申请。等待上限 10 分钟，正常结束后自动清理临时服务及本轮 schema。超时、中断或跳过不算完成。
+
 真实 PostgreSQL 集成测试（默认跳过，避免普通测试依赖数据库）：
 
 ```bash
