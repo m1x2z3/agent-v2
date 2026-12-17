@@ -33,6 +33,11 @@ func TestAuthorizeRoleMatrix(t *testing.T) {
 		{store.RoleDeveloper, OperationRequestCreateIssue, true},
 		{store.RoleMaintainer, OperationRequestCreateIssue, true},
 		{store.RoleAdmin, OperationRequestCreateIssue, true},
+		// 核对会写入失败终态，Viewer 虽能读取本人历史也不能核对。
+		{store.RoleViewer, OperationReconcileIssueRun, false},
+		{store.RoleDeveloper, OperationReconcileIssueRun, true},
+		{store.RoleMaintainer, OperationReconcileIssueRun, true},
+		{store.RoleAdmin, OperationReconcileIssueRun, true},
 		{store.RoleViewer, OperationReadApproval, false},
 		{store.RoleDeveloper, OperationReadApproval, true},
 		{store.RoleMaintainer, OperationReadApproval, true},

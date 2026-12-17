@@ -221,7 +221,7 @@ func TestIntegrationIdentityMigrationUpgradeAndRollback(t *testing.T) {
 		if err := st.Migrate(ctx); err != nil {
 			t.Fatal("identity upgrade or repeat migration failed")
 		}
-		if countMigrations(t, st) != 12 || !reflect.DeepEqual(before, snapshot()) {
+		if countMigrations(t, st) != expectedMigrationCount || !reflect.DeepEqual(before, snapshot()) {
 			t.Fatal("identity migration changed v3 data or migration history")
 		}
 		var unchanged bool

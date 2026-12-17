@@ -219,30 +219,36 @@ func scanApproval(ctx context.Context, tx pgx.Tx, row pgx.Row) (Approval, error)
 		}
 		return Approval{}, createIssueError(ctx, "read approval", err)
 	}
+	// 手工单必须有幂等键且不关联 Run，Workflow 单只关联 Run。两者同时存在或缺失都拒读。
 	if (key == nil) != (a.RunID != nil) {
 		return Approval{}, ErrInvalidApprovalData
 	}
 	if key != nil {
 		a.RequestKey = *key
 	} else {
-		var status RunStatus
-		var code string
-		var started, deadline, now time.Time
+		// 按原团队、申请人和审批人查找同一张单的 Run，取回绑定所需的执行版本和实际收尾字段。
+		var run Run
+		var deadline, now time.Time
 		err := tx.QueryRow(ctx, `select execution_version, status, coalesce(error_code,''),
+			coalesce(error_stage,''), coalesce(error_op,''), finished_at,
 			created_at, draft_deadline_at, clock_timestamp() from agent_runs
 			where tenant_id=$1 and id=$2 and mode='create_issue' and created_by=$3 and approver_user_id=$4`,
 			a.TenantID, *a.RunID, a.RequesterUserID, a.ApproverUserID).
-			Scan(&a.ExecutionVersion, &status, &code, &started, &deadline, &now)
+			Scan(&a.ExecutionVersion, &run.Status, &run.ErrorCode, &run.ErrorStage, &run.ErrorOp,
+				&run.FinishedAt, &run.CreatedAt, &deadline, &now)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Approval{}, ErrInvalidApprovalData
 		}
 		if err != nil {
 			return Approval{}, createIssueError(ctx, "read approval run", err)
 		}
-		if !validWorkflowApprovalTime(a.CreatedAt, started, deadline, now) || !validWorkflowPair(status, code, a.Status) {
+		// 先确认挂单发生在草拟期限内，再核对决定与 Run 状态。未提交结论必须来自
+		// reconciliation/verify，且完成时间不能早于原审批到期时间。
+		if !validWorkflowApprovalTime(a.CreatedAt, run.CreatedAt, deadline, now) || !validWorkflowPair(&run, &a) {
 			return Approval{}, ErrInvalidApprovalData
 		}
 	}
+	// 按原提案重算绑定摘要，并验证决定人和决定时间，防止损坏的审批被读取或重放。
 	if err := ValidateApproval(a); err != nil {
 		return Approval{}, err
 	}
@@ -254,16 +260,24 @@ func validWorkflowApprovalTime(created, started, deadline, now time.Time) bool {
 	return !created.Before(started) && created.Before(deadline) && !created.After(now)
 }
 
+const issueWriteNotCommitted = "ISSUE_WRITE_NOT_COMMITTED"
+
 // 仅核对持久化组合；过期是读取时派生的状态，不能用于重放决定。
-func validWorkflowPair(status RunStatus, code string, decision ApprovalStatus) bool {
-	switch decision {
+func validWorkflowPair(r *Run, a *Approval) bool {
+	// 核对结论必须来自已批准的执行，完成时刻恰好等于原审批期限也算到期。
+	if r.ErrorCode == issueWriteNotCommitted {
+		return a.Status == ApprovalStatusApproved && r.Status == RunStatusFailed &&
+			r.ErrorStage == "reconciliation" && r.ErrorOp == "verify" &&
+			r.FinishedAt != nil && !a.ExpiresAt.IsZero() && !r.FinishedAt.Before(a.ExpiresAt)
+	}
+	switch a.Status {
 	case ApprovalStatusPending:
-		return status == RunStatusWaitingApproval
+		return r.Status == RunStatusWaitingApproval
 	case ApprovalStatusRejected:
-		return status == RunStatusCanceled && code == "APPROVAL_REJECTED"
+		return r.Status == RunStatusCanceled && r.ErrorCode == "APPROVAL_REJECTED"
 	case ApprovalStatusApproved:
-		return status == RunStatusPendingVerification || status == RunStatusSucceeded ||
-			status == RunStatusFailed && (code == "APPROVAL_EXPIRED" || code == "ISSUE_EXECUTION_PRECONDITION_FAILED")
+		return r.Status == RunStatusPendingVerification || r.Status == RunStatusSucceeded ||
+			r.Status == RunStatusFailed && (r.ErrorCode == "APPROVAL_EXPIRED" || r.ErrorCode == "ISSUE_EXECUTION_PRECONDITION_FAILED")
 	default:
 		return false
 	}

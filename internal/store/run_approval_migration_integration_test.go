@@ -115,7 +115,7 @@ func testRunApprovalUpgrade(t *testing.T) {
 			t.Error("并发升级失败")
 		}
 	}
-	if st.Migrate(ctx) != nil || countMigrations(t, st) != 12 || snapshot() != before {
+	if st.Migrate(ctx) != nil || countMigrations(t, st) != expectedMigrationCount || snapshot() != before {
 		t.Fatal("升级改变了旧数据或历史校验和")
 	}
 	if docs, err := st.GetRunResult(ctx, "issue-team", "issue-user", "docs"); err != nil || docs.Run.DocumentAnswer == nil || docs.Run.DocumentAnswer.Reason != "no_results" {

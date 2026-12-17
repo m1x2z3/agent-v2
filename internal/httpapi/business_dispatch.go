@@ -73,6 +73,13 @@ func (h *Handler) serveAuthenticatedBusiness(scope *requestScope, r *http.Reques
 			return
 		}
 		h.handleQueryRun(scope, r, id)
+	case routeRunReconcile:
+		// 复用认证时建立的持久化预算，核对不依赖模型或审批恢复流程。
+		scope.state.msg = "run reconciliation"
+		if !h.prepareAuthenticatedJSON(scope, r) {
+			return
+		}
+		h.handleReconcileIssueRun(scope, r, id)
 	case routeTeamMembers:
 		if r.Method == http.MethodGet {
 			scope.state.msg = "team members query"

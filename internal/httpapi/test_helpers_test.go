@@ -65,6 +65,7 @@ type fakeConversationStore struct {
 	getResultCalls int
 	getResultErr   error
 	getResult      store.RunResult
+	reconcile      func(context.Context, string, string, string) (store.ReconcileIssueRunResult, error)
 
 	queryCalls         []fakeQueryCall
 	queryErr           error
@@ -246,6 +247,17 @@ func (f *fakeConversationStore) GetRunResult(ctx context.Context, tenant, user, 
 		return store.RunResult{}, f.getResultErr
 	}
 	return f.getResult, nil
+}
+
+func (f *fakeConversationStore) ReconcileIssueRun(ctx context.Context, tenant, user, id string) (store.ReconcileIssueRunResult, error) {
+	f.mu.Lock()
+	f.queryCalls = append(f.queryCalls, fakeQueryCall{method: "reconcile", tenant: tenant, user: user, id: id, ctx: ctx})
+	run := f.reconcile
+	f.mu.Unlock()
+	if run == nil {
+		return store.ReconcileIssueRunResult{}, store.ErrRunNotFound
+	}
+	return run(ctx, tenant, user, id)
 }
 
 func (f *fakeConversationStore) GetConversation(ctx context.Context, tenant, user, id string) (store.Conversation, error) {

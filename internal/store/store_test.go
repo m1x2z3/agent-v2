@@ -228,6 +228,9 @@ func TestMigrateRequiresStore(t *testing.T) {
 	}
 }
 
+// 完整升级的预期版本独立于嵌入目录；部分升级和回滚仍断言各自的历史版本。
+const expectedMigrationCount = 13
+
 func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	files, err := migrationFS()
 	if err != nil {
@@ -238,8 +241,14 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(embedded) error = %v, want nil", err)
 	}
-	if len(migrations) != 12 {
-		t.Fatalf("embedded migrations = %d, want 12", len(migrations))
+	if len(migrations) != expectedMigrationCount {
+		t.Fatalf("embedded migrations = %d, want %d", len(migrations), expectedMigrationCount)
+	}
+	// 新迁移必须更新原有的延迟校验函数，不能删掉历史触发器的检查。
+	if migrations[12].version != 13 || migrations[12].name != "0013_run_reconciliation.sql" ||
+		!strings.Contains(migrations[12].sql, "create or replace function check_workflow_pair()") ||
+		!strings.Contains(migrations[12].sql, "ISSUE_WRITE_NOT_COMMITTED") {
+		t.Fatal("第十三项迁移必须支持已批准但确认未提交的 Run")
 	}
 	if migrations[11].version != 12 || migrations[11].name != "0012_run_approvals.sql" ||
 		!strings.Contains(migrations[11].sql, "create constraint trigger workflow_run_pair") ||

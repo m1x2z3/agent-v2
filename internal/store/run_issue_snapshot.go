@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -87,17 +88,46 @@ const issueSnapshotSQL = `
 	) tools on true
 	where r.tenant_id=$1 and r.id=$2 and r.created_by=$3 and r.mode='create_issue'`
 
+// issueRunEvidence 保留同一条语句读取的持久化状态和原单，不把派生过期当作执行结果。
+type issueRunEvidence struct {
+	result         RunResult
+	approval       *Approval
+	now            time.Time
+	operationFound bool
+	targetFound    bool
+	targetMatches  bool
+}
+
+func (issueRunEvidence) String() string   { return "store.issueRunEvidence{redacted}" }
+func (issueRunEvidence) GoString() string { return "store.issueRunEvidence{redacted}" }
+
 func readIssueSnapshot(ctx context.Context, q rowQuerier, tenant, owner, id string) (RunResult, error) {
-	var result RunResult
-	r := &result.Run
+	e, err := readIssueEvidence(ctx, q, tenant, owner, id)
+	if err != nil {
+		return RunResult{}, err
+	}
+	// 只有详情投影使用派生状态；审批摘要与原单分开，不能修改原决定。
+	result := e.result
+	if a := e.approval; a != nil {
+		result.Run.Approval = &RunApproval{ApprovalID: a.ApprovalID, Status: a.Status, ExpiresAt: a.ExpiresAt.UTC()}
+	}
+	if err := deriveRunStatus(&result.Run, e.now); err != nil {
+		return RunResult{}, err
+	}
+	return result, nil
+}
+
+func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id string) (*issueRunEvidence, error) {
+	var e issueRunEvidence
+	r := &e.result.Run
 	var a Approval
-	var now time.Time
 	var created, expires *time.Time
 	var prompt, completion, total, count *int64
 	var assistant, summary, answer, approvalID, key, toolID *string
-	var userOK, assistantOK, operation, target, matches bool
+	var userOK, assistantOK bool
 	var toolOK *bool
 	var call ToolCall
+	// 在同一快照读取原申请、审批、目标和执行结果，避免把并发提交前后的记录拼成一次结论。
 	err := q.QueryRow(ctx, issueSnapshotSQL, tenant, id, owner).Scan(
 		&r.ID, &r.ConversationID, &r.UserMessageID, &r.RequestID, &r.Status, &r.Model, &r.Mode,
 		&r.CreatedAt, &r.FinishedAt, &r.ApproverUserID, &r.DraftDeadlineAt, &r.ExecutionVersion,
@@ -106,69 +136,93 @@ func readIssueSnapshot(ctx context.Context, q rowQuerier, tenant, owner, id stri
 		&approvalID, &key, &a.RunID, &a.RequesterUserID, &a.ApproverUserID,
 		&a.OperationID, &a.ToolName, &a.ToolVersion, &a.TargetKind, &a.RequireAbsent, &a.IssueID,
 		&a.Title, &a.Description, &a.Kind, &a.InitialStatus, &a.Assignee, &a.BindingHash, &a.Status,
-		&created, &expires, &a.DecidedAt, &a.DecidedBy, &operation, &target, &matches,
-		&count, &toolOK, &toolID, &call.Arguments, &call.Output, &now)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return RunResult{}, ErrRunNotFound
+		&created, &expires, &a.DecidedAt, &a.DecidedBy, &e.operationFound, &e.targetFound, &e.targetMatches,
+		&count, &toolOK, &toolID, &call.Arguments, &call.Output, &e.now)
+	if ctx.Err() == nil && errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrRunNotFound
 	}
 	if err != nil {
-		return RunResult{}, createIssueError(ctx, "read workflow snapshot", err)
+		return nil, createIssueError(ctx, "read workflow snapshot", err)
 	}
+	// 先检查原用户消息和执行版本，再按落库状态核实完成时间、失败码及用量是否完整。
 	if !userOK || r.ExecutionVersion != 1 || r.DraftDeadlineAt == nil || r.ApproverUserID == owner ||
 		!validTeamMemberID(r.ApproverUserID) || !workflowRunID.MatchString(r.ID) {
-		return RunResult{}, ErrInvalidApprovalData
+		return nil, ErrInvalidApprovalData
 	}
 	unfinished := r.Status == RunStatusRunning || r.Status == RunStatusWaitingApproval || r.Status == RunStatusPendingVerification
 	if unfinished != (r.FinishedAt == nil) || (r.Status == RunStatusFailed || r.Status == RunStatusCanceled) != (r.ErrorCode != "") ||
 		r.FinishedAt != nil && r.FinishedAt.Before(r.CreatedAt) {
-		return RunResult{}, ErrInvalidApprovalData
+		return nil, ErrInvalidApprovalData
 	}
 	if prompt != nil || completion != nil || total != nil {
 		if prompt == nil || completion == nil || total == nil || r.Status == RunStatusRunning {
-			return RunResult{}, ErrInvalidApprovalData
+			return nil, ErrInvalidApprovalData
 		}
 		r.TokenUsage = &TokenUsage{PromptTokens: *prompt, CompletionTokens: *completion, TotalTokens: *total}
 		if validateStoredUsage(*r.TokenUsage) != nil {
-			return RunResult{}, ErrInvalidApprovalData
+			return nil, ErrInvalidApprovalData
 		}
 	}
+	// 有单时校验双方身份和挂单、决定、完成的先后顺序；无单时不能出现审批或执行结论。
 	if approvalID != nil {
 		if key != nil || a.RunID == nil || *a.RunID != id || created == nil || expires == nil ||
 			a.RequesterUserID != owner || a.ApproverUserID != r.ApproverUserID ||
-			!validWorkflowApprovalTime(*created, r.CreatedAt, *r.DraftDeadlineAt, now) ||
-			a.DecidedAt != nil && r.FinishedAt != nil && r.FinishedAt.Before(*a.DecidedAt) ||
-			!validWorkflowPair(r.Status, r.ErrorCode, a.Status) {
-			return RunResult{}, ErrInvalidApprovalData
+			!validWorkflowApprovalTime(*created, r.CreatedAt, *r.DraftDeadlineAt, e.now) ||
+			a.DecidedAt != nil && r.FinishedAt != nil && r.FinishedAt.Before(*a.DecidedAt) {
+			return nil, ErrInvalidApprovalData
 		}
 		a.TenantID, a.ApprovalID, a.ExecutionVersion = tenant, *approvalID, r.ExecutionVersion
 		a.CreatedAt, a.ExpiresAt = *created, *expires
-		if err := ValidateApproval(a); err != nil {
-			return RunResult{}, err
+		// 核对持久化的决定与 Run 终态，并按原提案和执行版本重算摘要，不能用派生过期代替批准。
+		if !validWorkflowPair(r, &a) {
+			return nil, ErrInvalidApprovalData
 		}
-		r.Approval = &RunApproval{ApprovalID: a.ApprovalID, Status: a.Status, ExpiresAt: a.ExpiresAt.UTC()}
+		if err := ValidateApproval(a); err != nil {
+			return nil, err
+		}
+		e.approval = &a
 	} else if r.Status != RunStatusRunning && r.Status != RunStatusNeedInput &&
 		r.Status != RunStatusFailed && r.Status != RunStatusCanceled ||
-		r.ErrorCode == "APPROVAL_REJECTED" || r.ErrorCode == "APPROVAL_EXPIRED" || r.ErrorCode == "ISSUE_EXECUTION_PRECONDITION_FAILED" {
-		return RunResult{}, ErrInvalidApprovalData
+		r.ErrorCode == "APPROVAL_REJECTED" || r.ErrorCode == "APPROVAL_EXPIRED" ||
+		r.ErrorCode == "ISSUE_EXECUTION_PRECONDITION_FAILED" || r.ErrorCode == issueWriteNotCommitted {
+		return nil, ErrInvalidApprovalData
 	}
-	// 非成功也要查库排除工具及原操作，不能以空 DTO 代替。已明确失败允许其他操作占号。
+	// 比对按操作 ID 和目标编号找到的记录。待核对时即使是其他操作占号，也不能判为未提交。
+	if err := e.validateTarget(); err != nil {
+		return nil, err
+	}
+	// 非成功也要检查实际的工具行和消息关联，不能以空 DTO 代替。
 	if r.Status != RunStatusSucceeded {
-		if assistant != nil || summary != nil || count != nil || operation ||
-			r.Status == RunStatusPendingVerification && target {
-			return RunResult{}, ErrApprovalResumeState
+		if assistant != nil || summary != nil || count != nil {
+			return nil, fmt.Errorf("%w: unexpected workflow result", ErrApprovalResumeState)
 		}
-		if err := deriveRunStatus(r, now); err != nil {
-			return RunResult{}, err
-		}
-		return result, nil
+		return &e, nil
 	}
-	if !matches || !assistantOK || assistant == nil || summary == nil || *summary != issueSuccessSummary ||
+	// 目标存在还不能证明整次执行成功。固定回复和唯一工具记录也必须指向原审批及同一 Issue。
+	if !assistantOK || assistant == nil || summary == nil || *summary != issueSuccessSummary ||
 		answer == nil || *answer != "已创建 Issue："+a.IssueID ||
 		count == nil || *count != 1 || toolOK == nil || !*toolOK || toolID == nil {
-		return RunResult{}, ErrApprovalResumeState
+		return nil, fmt.Errorf("%w: incomplete workflow result", ErrApprovalResumeState)
 	}
 	r.AssistantMessageID, r.AnalysisSummary = *assistant, *summary
 	call.ID, call.Sequence, call.ToolName = *toolID, 1, a.ToolName
-	result.Answer, result.IssueID, result.ToolCalls = *answer, a.IssueID, []ToolCall{call}
-	return result, nil
+	e.result.Answer, e.result.IssueID, e.result.ToolCalls = *answer, a.IssueID, []ToolCall{call}
+	return &e, nil
+}
+
+// 原操作命中时必须与目标和成功结果相符。其他操作占号不否定已确认的失败，
+// 但待核对时不能把占号解释成原操作未提交。
+func (e *issueRunEvidence) validateTarget() error {
+	status := e.result.Run.Status
+	switch {
+	case e.operationFound && !e.targetMatches:
+		return errors.Join(ErrApprovalResumeState, ErrCreateIssueOperationConflict)
+	case e.operationFound && status != RunStatusSucceeded:
+		return fmt.Errorf("%w: unexpected workflow operation", ErrApprovalResumeState)
+	case e.targetFound && !e.operationFound && (status == RunStatusPendingVerification || status == RunStatusSucceeded):
+		return errors.Join(ErrApprovalResumeState, ErrCreateIssueTargetConflict)
+	case status == RunStatusSucceeded && (!e.operationFound || !e.targetFound || !e.targetMatches):
+		return fmt.Errorf("%w: missing workflow target", ErrApprovalResumeState)
+	}
+	return nil
 }

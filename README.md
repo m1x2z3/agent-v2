@@ -4,7 +4,9 @@
 
 ## 当前状态
 
-**第四周第六阶段“团队成员管理授权”8/8 步及复审整改已完成，修复回归通过。** 普通团队 Admin 可通过 `GET/POST /team/members`、`POST /team/members/set-role`、`POST /team/members/remove` 管理当前团队成员；只能添加已有启用账号，不能自降级或自移除，也不能读取其他成员私有会话/Run。写接口拒绝查询参数，团队与操作者只来自认证身份；生产处理器缺少成员 Store 时构造失败。`cmd/server` 启动时应用 0001～0012 嵌入迁移；所有业务 CLI 都不自动迁移。可信 Owner 的本机 `auth-admin` 命令保留维护与恢复权限。
+第六周第五阶段 [Issue 创建结果核对](#核对-issue-创建结果)已通过[阶段复审](z_docs/code_review/week6-stage5-write-reliability.md#独立复审)，整周验收尚未开始。升级前请先阅读 [0013 升级顺序](#0013-升级顺序)。
+
+**第四周第六阶段“团队成员管理授权”8/8 步及复审整改已完成，修复回归通过。** 普通团队 Admin 可通过 `GET/POST /team/members`、`POST /team/members/set-role`、`POST /team/members/remove` 管理当前团队成员；只能添加已有启用账号，不能自降级或自移除，也不能读取其他成员私有会话/Run。写接口拒绝查询参数，团队与操作者只来自认证身份；生产处理器缺少成员 Store 时构造失败。所有业务 CLI 都不自动迁移。可信 Owner 的本机 `auth-admin` 命令保留维护与恢复权限。
 
 第六阶段当前验证：总体审查发现的写接口查询串未拒绝、并发测试随机失败、关键测试缺口和文档状态矛盾已整改。原并发用例连续 50 次、新增契约/锁用例连续 10 轮通过；带/不带隔离 PostgreSQL 的全量普通与 race、vet、构建及格式检查通过。真实进程验收使用 PostgreSQL 17.12 和 Fake 模型，覆盖重启持久化、权限变化及私有资源隔离。开发库未迁移，未创建真实账号，未调用真实模型；第四周整体验收仍待 Owner 确认。
 
@@ -39,7 +41,7 @@ env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go test \
 
 ### 第四周第二至六阶段运行顺序
 
-1. **数据库结构**：启动 `cmd/server` 会按版本应用 `0001`～`0012` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
+1. **数据库结构**：启动 `cmd/server` 或 `cmd/mcp-server` 会按版本应用 `0001`～`0013` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
 2. **历史归属认领**：仅当库中存在旧会话/Run 且 `created_by` 为 `NULL` 时执行；目标用户只从 `tenants(id='local').created_by` 推导，没有目标用户参数，也不会覆盖已有归属：
    ```bash
    env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/auth-admin claim-local-conversations
@@ -71,7 +73,7 @@ env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go test \
 7. **模型外发白名单**：`DOCUMENT_MODEL_ACCESS_ALLOWLIST` 只控制文档检索；`ISSUE_MODEL_ACCESS_ALLOWLIST` 只控制 Issue 外发；`GIT_MODEL_ACCESS_ALLOWLIST` 只控制提交摘要外发；`ERROR_LOG_MODEL_ACCESS_ALLOWLIST` 只控制日志外发，`[]` 表示不批准。本地 `docs-search` 与预览不受影响。格式见 `.env.example`。
 8. **人工批准并重启**：核对 `docs-import` 输出的文档版本或 `issues-seed`、`git-commits-preview`、`error-logs-seed` 输出的候选后，填入对应白名单。新增、更新或撤销批准都要重启执行工具的进程：文档和 Issue 需重启 MCP Server，仅重启 API 无效；Git 和日志的 Agent 本地路径需重启 API，MCP 路径需重启 MCP Server。仓库登记和启停无需重启。
 9. **CLI Token**：`docs-import`、`docs-search`、`agent-smoke`、`issues-seed`、`git-commits-preview`、`error-logs-seed` 只从进程环境读取 `AGENT_ACCESS_TOKEN`；不接受命令行 Token，也不从 `.env` 补齐。
-10. **业务 HTTP**：所有业务路径需要 `Authorization: Bearer <token>`；无模型 Key 时认证、查询和审批恢复可用，`POST /agent` 和 Run 创建或重放返回 `503 MODEL_NOT_CONFIGURED`。`get_issue`、`list_recent_commits` 与 `search_error_logs` 只通过 `POST /agent` 或 Run 的 `auto` 模式调用。
+10. **业务 HTTP**：所有业务路径需要 `Authorization: Bearer <token>`；无模型 Key 时认证、查询、审批恢复和 [Issue 创建结果核对](#核对-issue-创建结果)可用，`POST /agent` 和 Run 创建或重放返回 `503 MODEL_NOT_CONFIGURED`。`get_issue`、`list_recent_commits` 与 `search_error_logs` 只通过 `POST /agent` 或 Run 的 `auto` 模式调用。
 11. **人工审批**：Developer、Maintainer 或 Admin 可用 `POST /approvals` 申请创建 Issue，提供一个 `Idempotency-Key`、同团队另一位 Maintainer 或 Admin 的 `approver_user_id` 和 `arguments`（`title`、`description`、`kind`）。申请人或指定审批人可在仍有相应权限时用 `GET /approvals/{id}` 查看详情。指定人须在 24 小时内向 `POST /approvals/{id}/approve` 或 `POST /approvals/{id}/reject` 提交 `{"binding_hash":"<详情中的 approval.binding_hash>"}`。首次同意会复查申请资格和目标是否空闲。手工单只记录决定，不创建 Issue；[由 Run 发起的 Workflow 单](#创建-issue-申请等待审批)首次同意会尝试创建本地 Issue。手工单创建结果未知时用原键、原内容核对，决定结果未知时查详情。
 
 本机数据库准备（已经安装、启动或创建的项目不要重复执行）：
@@ -125,7 +127,7 @@ Content-Type: application/json
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://agent_v2:agent_v2_local@127.0.0.1:5432/agent_v2?sslmode=disable` | 连接串；连接或迁移失败会导致服务在监听端口前退出。真实 DSN 只放本地 `.env`，不提交 |
-| `DATABASE_TIMEOUT` | `10s` | 单次数据库操作与迁移上限，也用于普通持久化请求预算；必须大于 0 |
+| `DATABASE_TIMEOUT` | `10s` | 数据库操作与迁移上限；核对事务从取连接到提交共用一次预算，不能超过整请求剩余时间；必须大于 0 |
 | `DATABASE_MAX_CONNS` | `10` | 连接池最大连接数，必须为正整数 |
 
 连接串不会出现在错误信息或日志里（`String`/`GoString` 只显示是否设置）。
@@ -232,7 +234,8 @@ config.Load -> config.LoadJWT -> auth.NewTokenManager -> signal.NotifyContext
   -> store.Migrate（首次建表，重复启动幂等）
   -> auth.NewLoginService（共享 LoginGuard，读取身份 Store）
   -> auth.NewIdentityService（复用同一 Store/TokenManager，每次重新检查身份）
-  -> httpapi.NewAuthenticationHandler（不注入业务 Store，不构造 Agent 或模型客户端）
+  -> buildAgentWithMCP（无模型 Key 时返回 nil）-> agent.NewApprovalDecisionRunner
+  -> httpapi.NewAuthenticationHandler（复用同一 Store，核对不依赖 Agent）
   -> ListenAndServe
 ```
 
@@ -256,11 +259,26 @@ config.Load -> config.LoadJWT -> auth.NewTokenManager -> signal.NotifyContext
 | `0010_issue_creation.sql` | 给 `issues` 增加来源、创建者、操作 ID 和工具版本；存量标记 `seed`，`created` 要求标准新编号、版本 1、`open`、未指派及完整创建证据，团队内操作 ID 唯一。 |
 | `0011_approvals.sql` | 创建人工审批表；固定 `create_issue` v1、24 小时有效期。同团队内按申请人和幂等键去重，操作 ID 唯一。绑定字段不可变，只允许从待审转为同意或拒绝一次，不创建 Issue。 |
 | `0012_run_approvals.sql` | 为持久化 Run 增加 Workflow 审批关联：Run 候选/期限/执行版本字段、`waiting_approval`/`pending_verification` 状态、审批来源互斥、同一 Run 最多一单及不可变保护。手工审批摘要和键空间保持不变。 |
+| `0013_run_reconciliation.sql` | 更新审批与 Run 的延迟约束，允许已批准的 Run 在原审批到期后以 `failed/ISSUE_WRITE_NOT_COMMITTED` 结束。检查旧数据冲突，不改写业务行。 |
 | `0002_documents.sql` | 首次创建 `documents`、`document_versions`、`chunks` 三张文档表，要求预先安装 `public.vector 0.8.7`。 |
 | `0003_document_answer.sql` | 仅给 `agent_runs` 增加 `mode`、`document_answer` 和模式/状态约束；历史 Run 为 `auto`、引用快照为 SQL NULL。 |
 | `0004_identity.sql` | 创建 `users`、`tenants`、`memberships` 三张身份表；不创建账号或团队，不向旧业务表追加外键。 |
 
 应用 `0010` 前须确认旧 Issue 均为合成种子，来源不明时先停下核实。`0011` 的手工审批只记录决定。`0012` 增加持久化 Run 发起的 Workflow 审批，首次同意会尝试创建本地 Issue。`cmd/server` 和 `cmd/mcp-server` 都会迁移，首笔业务写入前须确保所有读写进程已升级。`issues-seed` 仅核对本批同号种子，与新建记录撞号则整批回滚，其他编号不受影响。
+
+### 0013 升级顺序
+
+1. 从 `0012` 升级时，先暂停写入并停止旧版 API、MCP 等读写进程。由 Owner 在目标库执行下方只读检查。若返回 `true`，停止升级并核查历史数据，不要修改原记录或跳过迁移。
+   ```sql
+   SELECT EXISTS (
+     SELECT 1 FROM agent_runs
+     WHERE mode = 'create_issue' AND error_code = 'ISSUE_WRITE_NOT_COMMITTED'
+   ) AS conflicting_history;
+   ```
+2. 启动新版 API 或 MCP 执行迁移。`0013` 持有 `agent_runs` 共享表锁时会阻塞写入，并再次检查冲突。若失败，先排查原因，不开放核对。
+3. 确认 `schema_migrations` 已登记 `version=13`、`name='0013_run_reconciliation.sql'`，再启动其余新版进程并恢复业务。旧版不能解释新的失败终态，不可混用。
+
+### 身份与团队
 
 身份表的基本关系为：用户可加入多个团队，角色属于成员关系；每个团队记录创建者用户 ID。`users` 保存唯一的小写 ASCII 用户名、密码哈希文本和禁用状态；身份读取、初始化、维护、密码模块及账号命令已通过对应单测与隔离数据库验收，未创建实际账号。数据库只检查哈希非空，密码格式及参数验证由认证模块承担。
 
@@ -423,10 +441,10 @@ psql agent_v2 -c '\dt'
 | `POST /conversations` | 建会话；`title` 可选（≤200 runes），返回 `conv_` ID |
 | `POST /conversations/{id}/messages` | 追加一条 `role=user` 消息；`content` 必填（≤4000 runes），序号由服务端分配 |
 
-- 租户固定为 `local`（第 4 周接入真实身份后替换），客户端不能指定 `tenant_id`、ID、`sequence` 或 `role`。
+- 团队和用户来自认证身份，客户端不能在正文中指定 `tenant_id`、ID、`sequence` 或 `role`。
 - 追加消息在一个事务里完成：锁会话行 → 分配 `sequence` → 插入消息 → 更新 `updated_at`；并发追加不会重号。
 - 两个写接口都**不是幂等操作**：客户端重试会创建第二个会话或第二条消息；创建 Run 已支持独立的幂等键协议。
-- 会话/消息写请求使用 `DATABASE_TIMEOUT`（默认 10s）作为整请求上限，与 `/agent` 的 15m 默认预算独立。
+- 生产会话/消息写请求与 Run 核对使用 `DOCUMENT_SEARCH_TIMEOUT`（默认 90s）作为整请求上限，与 `/agent` 的 15m 默认预算独立。
 - 会话与消息可通过下方 GET 查询；历史消息目前只持久化，不会自动进入后续 Run 的 Prompt。
 
 ### 创建 Run（同步执行 + 幂等）
@@ -508,7 +526,7 @@ curl -i -X POST "$BASE/conversations/$CONVERSATION_ID/runs" \
 - 审批人通过 `POST /approvals/{id}/approve|reject` 决定；只有首次同意 Workflow 单才会尝试执行一次本地写入，结果写回原申请人的 Run。拒绝只会把 Run 置为 `canceled/APPROVAL_REJECTED`。
 - 审批人不能读取申请人的 Run 内容；完整提案仍只通过审批详情查看。Workflow 单详情包含 `source=workflow`、`execution_version=1` 和 `risk_notice`。重复相同决定返回 `200 changed=false`，相反决定返回 `409`，均不再执行。
 - `RUN_COMMIT_UNKNOWN` 时先查原会话的 Run 列表或已知 Run 的详情，不自动重发申请。`APPROVAL_COMMIT_UNKNOWN` 时查原审批详情。申请人从成功 Run 的 `issue_id` 确认创建结果，审批接口的 `200` 只代表决定已记录。
-- 执行未确认返回 `500 APPROVAL_EXECUTION_UNCONFIRMED`，不会自动重试；Run 可保留 `pending_verification` 供只读核对。
+- 执行未确认返回 `500 APPROVAL_EXECUTION_UNCONFIRMED`，不会自动重试。申请人先查原 Run；若仍为 `pending_verification`，按下文显式核对。
 
 双账号复演：申请人保存 `run_id`，把 `approval.approval_id` 交给指定审批人。收到 `202` 后可停止 API，以同一数据库重启，无需配置模型或 MCP。审批人用自己的账号登录，先 `GET /approvals/{id}` 核对来源、完整提案和风险，再按上文提交决定。申请人用自己的账号 `GET /runs/{run_id}` 核对结果。自动化复演入口为 `cmd/server` 的 `TestApprovalResumeDebugFlow`，使用隔离 PostgreSQL 和 HTTP Fake 模型。
 
@@ -520,6 +538,37 @@ DATABASE_TEST_URL='postgres://localhost:5432/agent_v2_test?sslmode=disable' \
 ```
 
 集成测试只接受回环地址，每个测试使用唯一 schema，结束后只删除该 schema。
+
+### 核对 Issue 创建结果
+
+**已批准不代表已创建。** 审批响应丢失、执行未确认或服务重启后，审批人查原审批决定，申请人先 `GET /runs/{run_id}`。若已 `succeeded`，从详情的 `issue_id` 取回原编号；若仍为 `pending_verification`，再用申请人自己的 Token 核对：
+
+```bash
+# RUN_ID 使用原申请返回的 run_id。先查详情，只有需要核对时才单独执行第二条。
+curl -i -H "Authorization: Bearer $AGENT_ACCESS_TOKEN" "$BASE/runs/$RUN_ID"
+
+curl -i -X POST "$BASE/runs/$RUN_ID/reconcile" \
+  -H "Authorization: Bearer $AGENT_ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{}'
+```
+
+核对仅限原团队中仍有申请资格的本人（Developer、Maintainer、Admin）。审批人和其他 Admin 不能代办，Viewer 只能查本人历史。请求只接受一个 JSON 空对象、一个 `Content-Type`，不带查询串（包括裸 `?`）或 `Idempotency-Key`。不需要模型或 MCP，也不会再次执行创建。
+
+`200` 表示核对得到结果。响应带 `request_id`、`run_id`、`status`、`changed`，仅失败时带 `error_code`。`changed` 表示本次是否把待核对的 Run 更新为失败，不表示是否创建了 Issue。
+
+| 核对结果 | 下一步 |
+| --- | --- |
+| `succeeded`，`changed=false` | 已创建，查原 Run 详情取编号。不要重新申请。 |
+| `pending_verification`，`changed=false` | 原执行仍可能到达。等到原单的 `approval.expires_at` 后再显式核对。期限从审批单创建起算 24 小时，不从批准时重算，也不会自动收尾。 |
+| `failed/ISSUE_WRITE_NOT_COMMITTED` | 到期后在锁内确认原操作未提交，首次收尾 `changed=true`，再次核对为 `false`。原审批仍为 `approved`。如仍需创建，使用新键重新申请并重新审批。 |
+| `failed`，其他原失败码，`changed=false` | 保留已批准后执行时的失败原因，例如 `APPROVAL_EXPIRED` 或 `ISSUE_EXECUTION_PRECONDITION_FAILED`，不覆盖为未提交。 |
+
+GET、列表、原申请同键重放和重复同意都不会触发核对或重新创建。详情和重放保留原失败码、阶段、操作、完成时间和已有用量；列表仅返回摘要。无模型时 GET 和核对仍可用，原申请 POST 重放仍需模型配置。
+
+- `409 RUN_NOT_RECONCILABLE`：本人的 Run 不适用，例如普通 Run、未获批准或未决定就已到期。先查原单，不强制执行。其他人、跨团队或不存在的 Run 返回 `404 RUN_NOT_FOUND`。
+- 核对响应丢失、`500 RUN_COMMIT_UNKNOWN` 或 `504 REQUEST_TIMEOUT`：先查原 Run，仍待核对才再次核对。不能据此推断创建失败。
+- `500 INTERNAL_ERROR` 可能是数据库故障、局部超时或证据冲突。停止重试并将请求 ID 和已知的本人 Run ID 交给 Owner 核查；不要补写结果、修改审批或重发原操作。
 
 ### 查询与无 Key 重启
 
@@ -551,7 +600,7 @@ curl -fsS -H "Authorization: Bearer $AGENT_ACCESS_TOKEN" "$BASE/runs/$RUN_ID"
 - 最近 Run 列表也支持 `limit=1..100`、默认 20，但**没有游标，不支持遍历完整历史**。
 - 两种详情不接受查询参数；列表不接受未知、重复或空参数。不存在的会话/Run 返回 404，输入非法返回 400。整请求超时返回 504；父请求仍有效时，Run 快照读取或 Workflow 审批的数据库局部超时返回 500。
 - `GET running` 返回 200 快照，不恢复执行；配置模型时同 key `POST running` 返回 409。failed/canceled 的 GET 也返回 200 快照，不重试上游。
-- 租户仍固定为 `local`，不是已实现身份认证；客户端不能通过参数或 Header 切换租户。
+- 团队和用户来自当前认证身份，客户端不能通过查询参数或额外 Header 切换归属。
 
 手动演示使用编译后的真实服务，便于给准确的服务 PID 发送信号。以下在项目根目录、同一个终端执行；选一个未占用的回环端口，数据库配置保持不变：
 
@@ -882,7 +931,9 @@ HTTP/1.1 200 OK
 
 生产业务请求在认证前建立整请求预算，认证、body 读取和业务共享剩余时间；请求头另受 `HTTP_READ_HEADER_TIMEOUT` 约束。
 
-`AGENT_REQUEST_TIMEOUT` 是单个 `POST /agent` 或创建 Run 的整请求上限，默认 `15m`：覆盖默认配置下 10 次模型调用 × 30s 加 6 次检索 × 90s，并留出余量。所有轮次共享预算，不在每轮重置；显式环境配置和本地 `.env` 的原值仍优先生效。超过后返回 504 并取消在途的模型/工具工作。该上限同时约束**请求体读取**（连接级读超时），慢速上传的 body 不会无限期占住请求。单次模型调用仍受 `LLM_TIMEOUT` 独立约束。Run 收尾使用脱离请求取消、受 `DATABASE_TIMEOUT` 约束的数据库操作。四个 GET 使用独立的 `DATABASE_TIMEOUT`，不执行 Agent。搜索自身超时或 Embedding 429 属于工具失败，返回 `502 AGENT_FAILED`，不是对话模型限流。
+`AGENT_REQUEST_TIMEOUT` 是单个 `POST /agent` 或创建 Run 的整请求上限，默认 `15m`：覆盖默认配置下 10 次模型调用 × 30s 加 6 次检索 × 90s，并留出余量。所有轮次共享预算，不在每轮重置；显式环境配置和本地 `.env` 的原值仍优先生效。超过后返回 504 并取消在途的模型/工具工作。该上限同时约束**请求体读取**（连接级读超时），慢速上传的 body 不会无限期占住请求。单次模型调用仍受 `LLM_TIMEOUT` 独立约束。普通 Run 收尾使用脱离请求取消、受 `DATABASE_TIMEOUT` 约束的数据库操作。搜索自身超时或 Embedding 429 属于工具失败，返回 `502 AGENT_FAILED`，不是对话模型限流。
+
+会话、消息和 Run 查询及 `POST /runs/{run_id}/reconcile` 不执行 Agent。生产入口用 `DOCUMENT_SEARCH_TIMEOUT` 作为这些请求的整请求上限。核对事务受请求剩余时间和 `DATABASE_TIMEOUT` 两者中更短的期限限制。核对时仅数据库局部超时返回 `500 INTERNAL_ERROR`，提交前整请求到期返回 `504 REQUEST_TIMEOUT`；已尝试提交但结果未知时优先返回 `500 RUN_COMMIT_UNKNOWN`。
 
 
 ## 独立 MCP Server 与 Agent 接入
@@ -918,7 +969,7 @@ API 配置了模型但 MCP 配置缺失或冲突时，启动在连接数据库�
 MCP 配置校验
 → MCP 专用验签器
 → PostgreSQL 连接
-→ 0001～0010 迁移
+→ 0001～0013 迁移
 → IdentityService
 → 文档 Searcher / Issue Reader / Git Reader / ErrorLog Reader
 → 四工具 Executor

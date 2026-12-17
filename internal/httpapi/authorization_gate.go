@@ -162,6 +162,13 @@ func (h *Handler) beginBusinessAuthorization(w http.ResponseWriter, r *http.Requ
 	identity, err := h.identity.Authenticate(scope.ctx, token)
 	if err != nil {
 		closeUnreadBody(scope.recorder, r)
+		// 核对请求只按整请求的状态判断超时和断开。认证查库先耗尽自己的预算时，
+		// 即使错误链中有 DeadlineExceeded，也要按局部故障返回 500。
+		if route == routeRunReconcile && (scope.ctx.Err() != nil ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			scope.writeReconciliationError(err)
+			return scope, false
+		}
 		scope.writeAuthenticationError(err, auth.LoginResult{})
 		return scope, false
 	}
@@ -220,6 +227,12 @@ func businessRouteOperation(route routeKind, method string) (allow string, opera
 			return http.MethodGet, "", false
 		}
 		return http.MethodGet, auth.OperationReadRun, true
+	case routeRunReconcile:
+		// 核对可能写入失败终态，不能沿用 Viewer 可用的详情读取权限。
+		if method != http.MethodPost {
+			return http.MethodPost, "", false
+		}
+		return http.MethodPost, auth.OperationReconcileIssueRun, true
 	case routeTeamMembers:
 		switch method {
 		case http.MethodGet:

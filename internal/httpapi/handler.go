@@ -58,6 +58,7 @@ const (
 	routeMessages
 	routeRuns
 	routeRun
+	routeRunReconcile
 	routeTeamMembers
 	routeTeamMemberSetRole
 	routeTeamMemberRemove
@@ -105,6 +106,7 @@ type persistenceStore interface {
 	FinishRun(context.Context, store.FinishRunParams) (store.Run, error)
 	FailRun(context.Context, store.FailRunParams) (store.Run, error)
 	GetRunResult(context.Context, string, string, string) (store.RunResult, error)
+	ReconcileIssueRun(context.Context, string, string, string) (store.ReconcileIssueRunResult, error)
 	GetConversation(context.Context, string, string, string) (store.Conversation, error)
 	ListMessages(context.Context, store.ListMessagesParams) (store.MessagePage, error)
 	ListRuns(context.Context, store.ListRunsParams) ([]store.RunSummary, error)
@@ -253,6 +255,10 @@ func routeForPath(path string) (routeKind, string) {
 	}
 	if id, ok := queryDetailPath(path, conversationsPath); ok {
 		return routeConversation, id
+	}
+	// 核对只接受服务端生成的 Run ID，历史详情仍沿用原有的单段路径规则。
+	if id, ok := runReconcilePath(path); ok {
+		return routeRunReconcile, id
 	}
 	if id, ok := queryDetailPath(path, runsPath); ok {
 		return routeRun, id

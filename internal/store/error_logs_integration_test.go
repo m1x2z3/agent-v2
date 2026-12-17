@@ -311,7 +311,7 @@ func TestIntegrationErrorLogMigrationUpgrade(t *testing.T) {
 		if err := st.Migrate(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if countMigrations(t, st) != 12 || snapshot() != before {
+		if countMigrations(t, st) != expectedMigrationCount || snapshot() != before {
 			t.Fatal("upgrade changed history")
 		}
 	}

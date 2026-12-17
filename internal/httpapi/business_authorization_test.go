@@ -57,6 +57,7 @@ func TestBusinessAuthorizationPipeline(t *testing.T) {
 		{"missing token", http.MethodGet, "/conversations/conv_1", "", "", 401, codeUnauthenticated},
 		{"invalid token", http.MethodGet, "/conversations/conv_1", "bad-token", "", 401, codeUnauthenticated},
 		{"viewer read", http.MethodGet, "/conversations/conv_1", "viewer-token", "", 200, ""},
+		{"viewer reconcile", http.MethodPost, reconcileTestPath, "viewer-token", "{}", 403, codePermissionDenied},
 		{"viewer create", http.MethodPost, "/conversations", "viewer-token", "{}", 403, codePermissionDenied},
 		{"developer create", http.MethodPost, "/conversations", "developer-token", "{}", 201, ""},
 		{"developer agent without model", http.MethodPost, "/agent", "developer-token", `{"question":"hi"}`, 503, codeModelNotConfigured},

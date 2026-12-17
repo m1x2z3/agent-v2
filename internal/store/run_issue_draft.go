@@ -292,7 +292,9 @@ func (s *Store) FailIssueDraft(ctx context.Context, params FailIssueDraftParams)
 		TenantID: params.TenantID, UserID: params.UserID, RunID: params.RunID, Status: RunStatusFailed,
 		ErrorCode: params.ErrorCode, ErrorStage: params.ErrorStage, ErrorOp: params.ErrorOp,
 	})
+	// 草拟阶段还没有审批，不能冒用获批后核对未提交的结论。
 	if err != nil || validated.RunID != params.RunID || validated.ErrorCode != params.ErrorCode ||
+		params.ErrorCode == issueWriteNotCommitted ||
 		validated.ErrorStage != params.ErrorStage || validated.ErrorOp != params.ErrorOp {
 		return ErrInvalidInput
 	}
