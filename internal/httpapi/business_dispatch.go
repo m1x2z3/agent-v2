@@ -51,7 +51,9 @@ func (h *Handler) serveAuthenticatedBusiness(scope *requestScope, r *http.Reques
 			if !h.prepareAuthenticatedJSON(scope, r) {
 				return
 			}
-			h.handleCreateRun(scope, r, id)
+			// 只有已完成认证和角色检查的生产请求才能获得挂单能力。
+			drafts, _ := h.store.(issueDraftRunStore)
+			h.handleCreateRun(scope, r, id, drafts)
 			return
 		}
 		scope.state.msg = "runs query"

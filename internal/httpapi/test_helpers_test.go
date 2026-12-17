@@ -604,3 +604,28 @@ func (*fakeApprovalStore) GetApproval(context.Context, string, string, string) (
 func (*fakeApprovalStore) DecideApproval(context.Context, store.DecideApprovalRequest) (store.DecideApprovalResult, error) {
 	return store.DecideApprovalResult{}, store.ErrInvalidInput
 }
+
+// fakeApprovalDecisionRunner 供旧构造器测试使用；正式审批路由测试会替换成真实图。
+type approvalDecisionStore interface {
+	DecideApproval(context.Context, store.DecideApprovalRequest) (store.DecideApprovalResult, error)
+}
+
+type fakeApprovalDecisionRunner struct{ store any }
+
+func (f *fakeApprovalDecisionRunner) Run(ctx context.Context, in agent.ApprovalDecisionInput) (agent.ApprovalDecisionOutput, error) {
+	if f == nil || f.store == nil {
+		return agent.ApprovalDecisionOutput{}, store.ErrInvalidInput
+	}
+	source, ok := f.store.(approvalDecisionStore)
+	if !ok {
+		return agent.ApprovalDecisionOutput{}, store.ErrInvalidInput
+	}
+	result, err := source.DecideApproval(ctx, store.DecideApprovalRequest{
+		TenantID: in.TenantID, ApprovalID: in.ApprovalID,
+		ApproverUserID: in.ApproverUserID, BindingHash: in.BindingHash, Decision: in.Decision,
+	})
+	if err != nil {
+		return agent.ApprovalDecisionOutput{}, err
+	}
+	return agent.ApprovalDecisionOutput{Approval: result.Approval, Changed: result.Changed}, nil
+}

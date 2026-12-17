@@ -179,10 +179,14 @@ func decodeAgentRequest(ctx context.Context, w http.ResponseWriter, r *http.Requ
 // executeAgent 只接受已校验的模式；两个 HTTP 入口都在模型配置检查之后调用。
 // 文档模式直接进入固定文档链，不经过自动工具决策，也不在失败后回退。
 func (h *Handler) executeAgent(ctx context.Context, question string, mode store.RunMode) (agent.Result, error) {
-	if mode == store.RunModeDocuments {
+	switch mode {
+	case store.RunModeDocuments:
 		return h.agent.RunDocuments(ctx, question)
+	case store.RunModeAuto:
+		return h.agent.Run(ctx, question)
+	default:
+		return agent.Result{}, store.ErrInvalidInput
 	}
-	return h.agent.Run(ctx, question)
 }
 
 // parseRunMode 不修剪或宽松匹配；RawMessage 让省略与显式 null 保持可区分。
@@ -337,7 +341,7 @@ func classifyAgentFailure(ctx context.Context, err error) agentFailure {
 
 	// 身份、成员关系或角色在本次执行中失效：返回稳定的 401/403，不归为上游故障。
 	switch {
-	case errors.Is(err, auth.ErrUnauthenticated):
+	case errors.Is(err, auth.ErrUnauthenticated), errors.Is(err, agent.ErrIssueDraftIdentityChanged):
 		return agentFailure{
 			Status: http.StatusUnauthorized, Code: codeUnauthenticated, Message: "authentication required",
 			Stage: failure.Stage, Op: failure.Op,
@@ -414,4 +418,37 @@ func toToolCalls(calls []agent.ToolCall) []toolCall {
 		})
 	}
 	return converted
+}
+
+// parseRunModeForRun 与 /agent 的 parseRunMode 分开：只有持久化 Run 接受 create_issue。
+// parseRunModeForRun 解析 POST /conversations/{id}/runs 的 mode 字段，
+// 允许 auto、documents、create_issue。
+func parseRunModeForRun(raw json.RawMessage) (store.RunMode, *requestProblem) {
+	if len(raw) == 0 {
+		return store.RunModeAuto, nil
+	}
+	var mode store.RunMode
+	if isJSONNull(raw) || json.Unmarshal(raw, &mode) != nil ||
+		(mode != store.RunModeAuto && mode != store.RunModeDocuments && mode != store.RunModeCreateIssue) {
+		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "mode must be auto, documents or create_issue"}
+	}
+	return mode, nil
+}
+
+// parseApproverForRun 只接受 create_issue 的精确候选 ID；旧模式即使传 null 也拒绝。
+func parseApproverForRun(raw json.RawMessage, mode store.RunMode) (string, *requestProblem) {
+	if mode != store.RunModeCreateIssue {
+		if len(raw) != 0 {
+			return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "approver_user_id is only allowed for create_issue"}
+		}
+		return "", nil
+	}
+	if len(raw) == 0 || isJSONNull(raw) {
+		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "approver_user_id is required"}
+	}
+	var id string
+	if json.Unmarshal(raw, &id) != nil || !validTeamMemberHTTPID(id) {
+		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "approver_user_id is invalid"}
+	}
+	return id, nil
 }

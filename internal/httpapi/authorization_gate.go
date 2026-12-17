@@ -9,6 +9,7 @@ import (
 
 	"agent-v2/internal/agent"
 	"agent-v2/internal/auth"
+	"agent-v2/internal/tool"
 )
 
 const codeAuthorizationNotReady = "AUTHORIZATION_NOT_READY"
@@ -21,6 +22,7 @@ func NewAuthenticationHandler(
 	persistence persistenceStore,
 	members teamMemberStore,
 	approvals approvalStore,
+	approvalDecisions approvalDecisionRunner,
 	agentRunner *agent.Agent,
 	logger *slog.Logger,
 	config HandlerConfig,
@@ -34,6 +36,9 @@ func NewAuthenticationHandler(
 	if approvals == nil {
 		return nil, errors.New("httpapi: approval store must not be nil")
 	}
+	if approvalDecisions == nil {
+		return nil, errors.New("httpapi: approval decision runner must not be nil")
+	}
 	h, err := newHandler(agentRunner, persistence, logger, config)
 	if err != nil {
 		return nil, err
@@ -42,6 +47,15 @@ func NewAuthenticationHandler(
 	h.identity = identity
 	h.members = members
 	h.approvals = approvals
+	h.approvalDecisions = approvalDecisions
+	// 只有持久化 Store 具备草拟能力时才装配，必须复用认证所用的同一身份服务。
+	if _, enabled := persistence.(issueDraftRunStore); enabled {
+		rechecker, ok := identity.(tool.IdentityRechecker)
+		if !ok {
+			return nil, errors.New("httpapi: issue workflow requires identity recheck")
+		}
+		h.issueRechecker = rechecker
+	}
 	return http.HandlerFunc(h.serveRestrictedHTTP), nil
 }
 

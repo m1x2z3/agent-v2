@@ -188,7 +188,8 @@ func TestIntegrationIdentityMigrationUpgradeAndRollback(t *testing.T) {
 				where = " where version <= 3"
 			}
 			var row string
-			if err := st.pool.QueryRow(ctx, `select coalesce(jsonb_agg(to_jsonb(t)-'created_by'
+			// 只比较 v3 已有列；升级新增的归属和 Workflow 列另验 SQL NULL。
+			if err := st.pool.QueryRow(ctx, `select coalesce(jsonb_agg(to_jsonb(t)-'created_by'-'approver_user_id'-'draft_deadline_at'-'execution_version'
 				order by to_jsonb(t)::text),'[]'::jsonb)::text from `+table+" t"+where,
 			).Scan(&row); err != nil {
 				t.Fatal("cannot snapshot v3 data")
@@ -220,8 +221,13 @@ func TestIntegrationIdentityMigrationUpgradeAndRollback(t *testing.T) {
 		if err := st.Migrate(ctx); err != nil {
 			t.Fatal("identity upgrade or repeat migration failed")
 		}
-		if countMigrations(t, st) != 11 || !reflect.DeepEqual(before, snapshot()) {
+		if countMigrations(t, st) != 12 || !reflect.DeepEqual(before, snapshot()) {
 			t.Fatal("identity migration changed v3 data or migration history")
+		}
+		var unchanged bool
+		if st.pool.QueryRow(ctx, `select num_nonnulls(created_by,approver_user_id,draft_deadline_at,execution_version)=0
+			from agent_runs where tenant_id='local' and id='run'`).Scan(&unchanged) != nil || !unchanged {
+			t.Fatal("旧 Run 被错误认领或填入了审批字段")
 		}
 		for _, table := range []string{"users", "tenants", "memberships"} {
 			var count int

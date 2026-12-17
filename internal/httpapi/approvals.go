@@ -10,27 +10,34 @@ import (
 	"strings"
 	"time"
 
+	"agent-v2/internal/agent"
+	"agent-v2/internal/auth"
 	"agent-v2/internal/store"
 	"agent-v2/internal/tool"
 )
 
 const (
-	codeApprovalNotFound        = "APPROVAL_NOT_FOUND"
-	codeApprovalBindingMismatch = "APPROVAL_BINDING_MISMATCH"
-	codeApprovalAlreadyDecided  = "APPROVAL_ALREADY_DECIDED"
-	codeApprovalExpired         = "APPROVAL_EXPIRED"
-	codeApprovalPrecondition    = "APPROVAL_PRECONDITION_FAILED"
-	codeApprovalSelf            = "SELF_APPROVAL_FORBIDDEN"
-	codeApproverNotAvailable    = "APPROVER_NOT_AVAILABLE"
-	codeApprovalCommitUnknown   = "APPROVAL_COMMIT_UNKNOWN"
-	approvalRiskHigh            = "high"
+	codeApprovalNotFound             = "APPROVAL_NOT_FOUND"
+	codeApprovalBindingMismatch      = "APPROVAL_BINDING_MISMATCH"
+	codeApprovalAlreadyDecided       = "APPROVAL_ALREADY_DECIDED"
+	codeApprovalExpired              = "APPROVAL_EXPIRED"
+	codeApprovalPrecondition         = "APPROVAL_PRECONDITION_FAILED"
+	codeApprovalSelf                 = "SELF_APPROVAL_FORBIDDEN"
+	codeApproverNotAvailable         = "APPROVER_NOT_AVAILABLE"
+	codeApprovalCommitUnknown        = "APPROVAL_COMMIT_UNKNOWN"
+	codeApprovalExecutionUnconfirmed = "APPROVAL_EXECUTION_UNCONFIRMED"
+	approvalRiskHigh                 = "high"
 )
 
 // approvalStore 是审批 HTTP 层需要的最小能力；不得为 nil 时放行。
 type approvalStore interface {
 	CreateApproval(context.Context, store.CreateApprovalRequest, io.Reader) (store.CreateApprovalResult, error)
 	GetApproval(context.Context, string, string, string) (store.Approval, error)
-	DecideApproval(context.Context, store.DecideApprovalRequest) (store.DecideApprovalResult, error)
+}
+
+// approvalDecisionRunner 是决定路由的唯一入口；不再直接调用 Store.DecideApproval。
+type approvalDecisionRunner interface {
+	Run(context.Context, agent.ApprovalDecisionInput) (agent.ApprovalDecisionOutput, error)
 }
 
 type createApprovalHTTPRequest struct {
@@ -84,12 +91,15 @@ type approvalDetailResponse struct {
 
 type approvalDetail struct {
 	approvalSummaryResponse
-	TenantID        string                   `json:"tenant_id"`
-	RequesterUserID string                   `json:"requester_user_id"`
-	ApproverUserID  string                   `json:"approver_user_id"`
-	DecidedBy       *string                  `json:"decided_by"`
-	BindingHash     string                   `json:"binding_hash"`
-	Proposal        approvalProposalResponse `json:"proposal"`
+	Source           string                   `json:"source,omitempty"`
+	ExecutionVersion int                      `json:"execution_version,omitempty"`
+	RiskNotice       string                   `json:"risk_notice,omitempty"`
+	TenantID         string                   `json:"tenant_id"`
+	RequesterUserID  string                   `json:"requester_user_id"`
+	ApproverUserID   string                   `json:"approver_user_id"`
+	DecidedBy        *string                  `json:"decided_by"`
+	BindingHash      string                   `json:"binding_hash"`
+	Proposal         approvalProposalResponse `json:"proposal"`
 }
 
 func summarizeApproval(approval store.Approval) approvalSummaryResponse {
@@ -101,7 +111,7 @@ func summarizeApproval(approval store.Approval) approvalSummaryResponse {
 }
 
 func detailApproval(approval store.Approval) approvalDetail {
-	return approvalDetail{
+	detail := approvalDetail{
 		approvalSummaryResponse: summarizeApproval(approval),
 		TenantID:                approval.TenantID, RequesterUserID: approval.RequesterUserID,
 		ApproverUserID: approval.ApproverUserID, DecidedBy: approval.DecidedBy,
@@ -115,6 +125,12 @@ func detailApproval(approval store.Approval) approvalDetail {
 			Assignee: approval.Assignee, Risk: approvalRiskHigh,
 		},
 	}
+	if approval.RunID != nil {
+		detail.Source = "workflow"
+		detail.ExecutionVersion = approval.ExecutionVersion
+		detail.RiskNotice = "同意会触发创建本地 Issue。"
+	}
+	return detail
 }
 
 func utcTimePointer(value *time.Time) *time.Time {
@@ -231,7 +247,12 @@ func (h *Handler) serveDecideApproval(scope *requestScope, r *http.Request, appr
 	if !ok {
 		return
 	}
-	result, err := h.approvals.DecideApproval(scope.ctx, store.DecideApprovalRequest{
+	if h.approvalDecisions == nil {
+		scope.state.code = codeAuthorizationNotReady
+		writeError(scope.recorder, http.StatusServiceUnavailable, scope.requestID, "", codeAuthorizationNotReady, "approval decision runner is not ready")
+		return
+	}
+	result, err := h.approvalDecisions.Run(scope.ctx, agent.ApprovalDecisionInput{
 		TenantID: identity.Membership.TenantID, ApprovalID: approvalID,
 		ApproverUserID: identity.UserID, BindingHash: request.BindingHash, Decision: decision,
 	})
@@ -285,7 +306,8 @@ func (scope *requestScope) writeApprovalProblem(r *http.Request, problem *reques
 func (scope *requestScope) writeApprovalError(err error) {
 	failure := approvalFailureFor(err, scope.ctx.Err())
 	scope.state.code = failure.code
-	if failure.status == 0 {
+	// 决定或执行未确认仍须记录原分类，但连接已断开时不再尝试返回错误体。
+	if failure.status == 0 || errors.Is(scope.ctx.Err(), context.Canceled) {
 		return
 	}
 	if failure.status == http.StatusUnauthorized {
@@ -301,6 +323,11 @@ type approvalHTTPFailure struct {
 }
 
 func approvalFailureFor(err, ctxErr error) approvalHTTPFailure {
+	// B 也复用了审批提交原语，必须先保留 A 已明确批准这一事实。
+	if errors.Is(err, store.ErrApprovalExecutionUnconfirmed) {
+		return approvalHTTPFailure{status: http.StatusInternalServerError, code: codeApprovalExecutionUnconfirmed,
+			message: "approval recorded; execution needs verification"}
+	}
 	// 提交未知优先于超时/取消，提示核对，不自动重试。
 	if errors.Is(err, store.ErrApprovalCommitUnknown) {
 		return approvalHTTPFailure{status: http.StatusInternalServerError, code: codeApprovalCommitUnknown, message: "approval outcome is unknown"}
@@ -316,11 +343,11 @@ func approvalFailureFor(err, ctxErr error) approvalHTTPFailure {
 		return approvalHTTPFailure{status: http.StatusForbidden, code: codeApprovalSelf, message: "self approval is forbidden"}
 	case errors.Is(err, store.ErrApprovalApproverUnavailable):
 		return approvalHTTPFailure{status: http.StatusNotFound, code: codeApproverNotAvailable, message: "approver is not available"}
-	case errors.Is(err, store.ErrTeamMemberOperatorUnauthenticated):
+	case errors.Is(err, store.ErrTeamMemberOperatorUnauthenticated), errors.Is(err, auth.ErrUnauthenticated):
 		return approvalHTTPFailure{status: http.StatusUnauthorized, code: codeUnauthenticated, message: "authentication required"}
 	case errors.Is(err, store.ErrTeamMemberTenantAccessDenied):
 		return approvalHTTPFailure{status: http.StatusForbidden, code: codeTenantAccessDenied, message: "tenant access denied"}
-	case errors.Is(err, store.ErrTeamMemberPermissionDenied):
+	case errors.Is(err, store.ErrTeamMemberPermissionDenied), errors.Is(err, auth.ErrPermissionDenied):
 		return approvalHTTPFailure{status: http.StatusForbidden, code: codePermissionDenied, message: "permission denied"}
 	case errors.Is(err, store.ErrApprovalNotFound):
 		return approvalHTTPFailure{status: http.StatusNotFound, code: codeApprovalNotFound, message: "approval not found"}
@@ -336,9 +363,8 @@ func approvalFailureFor(err, ctxErr error) approvalHTTPFailure {
 		return approvalHTTPFailure{status: http.StatusConflict, code: codeApprovalPrecondition, message: "approval precondition failed"}
 	case errors.Is(err, store.ErrInvalidInput):
 		return approvalHTTPFailure{status: http.StatusBadRequest, code: codeInvalidRequest, message: "invalid approval request"}
-	case errors.Is(err, store.ErrInvalidApprovalData):
-		return approvalHTTPFailure{status: http.StatusInternalServerError, code: codeInternalError, message: "could not complete the request"}
-	case errors.Is(err, store.ErrApprovalIDGeneration):
+	case errors.Is(err, store.ErrInvalidApprovalData), errors.Is(err, store.ErrApprovalIDGeneration),
+		errors.Is(err, store.ErrRunSnapshotTimeout), errors.Is(err, store.ErrWorkflowDecisionTimeout):
 		return approvalHTTPFailure{status: http.StatusInternalServerError, code: codeInternalError, message: "could not complete the request"}
 	case errors.Is(err, context.Canceled):
 		return approvalHTTPFailure{code: codeRequestCanceled}

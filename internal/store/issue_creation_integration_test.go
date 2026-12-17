@@ -337,7 +337,7 @@ func testIssueCreationUpgrade(t *testing.T) {
 		t.Fatal("injected failure did not roll back migration")
 	}
 	for range 2 {
-		if err := st.Migrate(ctx); err != nil || countMigrations(t, st) != 11 || snapshot() != before {
+		if err := st.Migrate(ctx); err != nil || countMigrations(t, st) != 12 || snapshot() != before {
 			t.Fatal("upgrade changed old data or migration history")
 		}
 		var valid bool

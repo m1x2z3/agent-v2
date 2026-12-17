@@ -98,7 +98,9 @@ func validateCreateApprovalRequest(req CreateApprovalRequest) error {
 }
 
 // 与申请键索引使用相同表达式，按原始团队、申请人和幂等键逐项比较。
-const approvalByKey = ` where array[tenant_id, requester_user_id, idempotency_key] = array[$1::text, $2::text, $3::text]`
+// 手工审批只查手工空间；Workflow 单的 idempotency_key 为 NULL，不能进入
+// 手工键重放或冲突比较。
+const approvalByKey = ` where run_id is null and array[tenant_id, requester_user_id, idempotency_key] = array[$1::text, $2::text, $3::text]`
 
 func createApprovalTx(ctx context.Context, tx pgx.Tx, req CreateApprovalRequest, random io.Reader) (CreateApprovalResult, error) {
 	// 预查仅用于确定锁集合。命中时即使请求改了指定人，也不探测新候选账号。
@@ -139,7 +141,7 @@ func createApprovalTx(ctx context.Context, tx pgx.Tx, req CreateApprovalRequest,
 }
 
 func replayApproval(ctx context.Context, tx pgx.Tx, req CreateApprovalRequest) (Approval, error) {
-	existing, err := scanApproval(ctx, tx.QueryRow(ctx, approvalColumns+approvalByKey+` for share`,
+	existing, err := scanApproval(ctx, tx, tx.QueryRow(ctx, approvalColumns+approvalByKey+` for share`,
 		req.TenantID, req.RequesterUserID, req.RequestKey))
 	if errors.Is(err, ErrApprovalNotFound) {
 		// 已命中或碰到唯一约束却没有原单，不能当作新申请或普通的资源不存在。

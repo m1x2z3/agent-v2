@@ -117,6 +117,22 @@ func canApprove(role MembershipRole) bool {
 	return role == RoleMaintainer || role == RoleAdmin
 }
 
+// 详情和决定共用两种来源的路由。等团队锁以前只辨认本人参与的手工单，
+// 用于保留旧超时语义。预查不加行锁、不取提案，不能代替事务内的授权和重读。
+func manualApprovalForTimeout(ctx context.Context, q rowQuerier, tenantID, approvalID, actorID string) (bool, error) {
+	var manual bool
+	err := q.QueryRow(ctx, `select exists(select 1 from approvals`+approvalByID+`
+		and run_id is null and (requester_user_id=$3 or approver_user_id=$3)
+		and exists (select 1 from memberships m join users u on u.id=m.user_id
+			where m.tenant_id=$1 and m.user_id=$3 and not u.disabled
+			and (m.role in ('maintainer','admin') or (m.role='developer' and requester_user_id=$3))))`,
+		tenantID, approvalID, actorID).Scan(&manual)
+	if err != nil {
+		return false, createIssueError(ctx, "check approval source", err)
+	}
+	return manual, nil
+}
+
 // GetApproval 先复查操作者，再用参与关系限制读取，避免无关成员探知损坏的原单。
 func (s *Store) GetApproval(ctx context.Context, tenantID, approvalID, actorUserID string) (result Approval, retErr error) {
 	if s == nil || s.pool == nil || s.timeout <= 0 || ctx == nil {
@@ -129,14 +145,22 @@ func (s *Store) GetApproval(ctx context.Context, tenantID, approvalID, actorUser
 	defer cancel()
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return Approval{}, createIssueError(ctx, "begin approval read", err)
+		return Approval{}, runSnapshotError(createIssueError(ctx, "begin approval read", err))
 	}
+	var manual bool
 	defer func() {
 		// 详情不写库，独立 5 秒预算回滚释放共享锁；清理失败不能交付正文。
 		if err := rollbackTeamMemberTx(tx, "approval read"); err != nil {
 			result, retErr = Approval{}, errors.Join(retErr, errApprovalRollback, err)
 		}
+		if !manual {
+			retErr = runSnapshotError(retErr)
+		}
 	}()
+	manual, err = manualApprovalForTimeout(ctx, tx, tenantID, approvalID, actorUserID)
+	if err != nil {
+		return Approval{}, err
+	}
 	var id string
 	if err := tx.QueryRow(ctx, `select id from tenants where id=$1 for share`, tenantID).Scan(&id); err != nil {
 		if ctx.Err() == nil && errors.Is(err, pgx.ErrNoRows) {
@@ -152,7 +176,7 @@ func (s *Store) GetApproval(ctx context.Context, tenantID, approvalID, actorUser
 	if err := actor.requireRequester(); err != nil {
 		return Approval{}, err
 	}
-	approval, err := scanApproval(ctx, tx.QueryRow(ctx, approvalColumns+approvalByID+`
+	approval, err := scanApproval(ctx, tx, tx.QueryRow(ctx, approvalColumns+approvalByID+`
 		and (requester_user_id=$3 or (approver_user_id=$3 and $4)) for share`,
 		tenantID, approvalID, actorUserID, canApprove(actor.role)))
 	if err != nil {
@@ -178,14 +202,15 @@ const approvalByID = ` where array[tenant_id, approval_id] = array[$1::text, $2:
 
 const approvalColumns = `
 	select approval_id, tenant_id, requester_user_id, approver_user_id, idempotency_key,
-	       operation_id, tool_name, tool_version, target_kind, require_absent, issue_id,
+	       run_id, operation_id, tool_name, tool_version, target_kind, require_absent, issue_id,
 	       title, description, kind, initial_status, assignee, binding_hash, status,
 	       created_at, expires_at, decided_at, decided_by
 	from approvals`
 
-func scanApproval(ctx context.Context, row pgx.Row) (Approval, error) {
+func scanApproval(ctx context.Context, tx pgx.Tx, row pgx.Row) (Approval, error) {
 	var a Approval
-	if err := row.Scan(&a.ApprovalID, &a.TenantID, &a.RequesterUserID, &a.ApproverUserID, &a.RequestKey,
+	var key *string
+	if err := row.Scan(&a.ApprovalID, &a.TenantID, &a.RequesterUserID, &a.ApproverUserID, &key, &a.RunID,
 		&a.OperationID, &a.ToolName, &a.ToolVersion, &a.TargetKind, &a.RequireAbsent, &a.IssueID,
 		&a.Title, &a.Description, &a.Kind, &a.InitialStatus, &a.Assignee, &a.BindingHash, &a.Status,
 		&a.CreatedAt, &a.ExpiresAt, &a.DecidedAt, &a.DecidedBy); err != nil {
@@ -194,8 +219,52 @@ func scanApproval(ctx context.Context, row pgx.Row) (Approval, error) {
 		}
 		return Approval{}, createIssueError(ctx, "read approval", err)
 	}
+	if (key == nil) != (a.RunID != nil) {
+		return Approval{}, ErrInvalidApprovalData
+	}
+	if key != nil {
+		a.RequestKey = *key
+	} else {
+		var status RunStatus
+		var code string
+		var started, deadline, now time.Time
+		err := tx.QueryRow(ctx, `select execution_version, status, coalesce(error_code,''),
+			created_at, draft_deadline_at, clock_timestamp() from agent_runs
+			where tenant_id=$1 and id=$2 and mode='create_issue' and created_by=$3 and approver_user_id=$4`,
+			a.TenantID, *a.RunID, a.RequesterUserID, a.ApproverUserID).
+			Scan(&a.ExecutionVersion, &status, &code, &started, &deadline, &now)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Approval{}, ErrInvalidApprovalData
+		}
+		if err != nil {
+			return Approval{}, createIssueError(ctx, "read approval run", err)
+		}
+		if !validWorkflowApprovalTime(a.CreatedAt, started, deadline, now) || !validWorkflowPair(status, code, a.Status) {
+			return Approval{}, ErrInvalidApprovalData
+		}
+	}
 	if err := ValidateApproval(a); err != nil {
 		return Approval{}, err
 	}
 	return a, nil
+}
+
+// 草拟期限只限制挂单时间，已挂单的决定和执行使用审批单自己的期限。
+func validWorkflowApprovalTime(created, started, deadline, now time.Time) bool {
+	return !created.Before(started) && created.Before(deadline) && !created.After(now)
+}
+
+// 仅核对持久化组合；过期是读取时派生的状态，不能用于重放决定。
+func validWorkflowPair(status RunStatus, code string, decision ApprovalStatus) bool {
+	switch decision {
+	case ApprovalStatusPending:
+		return status == RunStatusWaitingApproval
+	case ApprovalStatusRejected:
+		return status == RunStatusCanceled && code == "APPROVAL_REJECTED"
+	case ApprovalStatusApproved:
+		return status == RunStatusPendingVerification || status == RunStatusSucceeded ||
+			status == RunStatusFailed && (code == "APPROVAL_EXPIRED" || code == "ISSUE_EXECUTION_PRECONDITION_FAILED")
+	default:
+		return false
+	}
 }

@@ -31,7 +31,7 @@ func TestBusinessAuthorizationPipeline(t *testing.T) {
 	logger, logs := capturedLogger()
 	h, err := NewAuthenticationHandler(loginServiceFunc(func(context.Context, auth.LoginInput) (auth.LoginResult, error) {
 		return auth.LoginResult{}, auth.ErrInvalidCredentials
-	}), identity, fake, &fakeTeamMemberStore{}, &fakeApprovalStore{}, nil, logger, handlerTestConfig(time.Minute))
+	}), identity, fake, &fakeTeamMemberStore{}, &fakeApprovalStore{}, &fakeApprovalDecisionRunner{}, nil, logger, handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}

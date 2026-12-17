@@ -6,7 +6,19 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
+
+// ErrRunSnapshotTimeout 标记快照读取被中断。保留底层错误链，由 HTTP 层检查父请求是否也已结束。
+var ErrRunSnapshotTimeout = errors.New("store: run snapshot timed out")
+
+func runSnapshotError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return errors.Join(ErrRunSnapshotTimeout, err)
+	}
+	return err
+}
 
 type ListRunsParams struct {
 	TenantID string
@@ -16,18 +28,21 @@ type ListRunsParams struct {
 	Limit          int
 }
 
-// RunSummary is the recent-list projection, not a complete execution result.
+// RunSummary 只承载列表投影，不读取提案和工具正文。
 type RunSummary struct {
-	ID         string
-	Status     RunStatus
-	Model      string
-	ErrorCode  string
-	CreatedAt  time.Time
-	FinishedAt *time.Time
+	ID             string
+	Status         RunStatus
+	Mode           RunMode
+	Model          string
+	ErrorCode      string
+	ApproverUserID string
+	Approval       *RunApproval
+	CreatedAt      time.Time
+	FinishedAt     *time.Time
 }
 
-// ListRuns returns at most Limit recent runs; it does not paginate all history.
-func (s *Store) ListRuns(ctx context.Context, params ListRunsParams) ([]RunSummary, error) {
+// ListRuns 按原排序返回最近一页，只有跨期候选需要批量加锁重读。
+func (s *Store) ListRuns(ctx context.Context, params ListRunsParams) (out []RunSummary, retErr error) {
 	params.ConversationID = strings.TrimSpace(params.ConversationID)
 	if err := validateConversationQuery(params.TenantID, params.ConversationID); err != nil {
 		return nil, err
@@ -47,17 +62,65 @@ func (s *Store) ListRuns(ctx context.Context, params ListRunsParams) ([]RunSumma
 	if s.pool == nil {
 		return nil, errors.New("store: list runs failed")
 	}
+	// 会话归属检查与列表共用一次读取预算，此时尚不能判断列表中有哪些模式。
+	defer func() { retErr = runSnapshotError(retErr) }()
 	if err := s.requireOwnedConversation(opCtx, params.TenantID, params.UserID, params.ConversationID, "list runs"); err != nil {
 		return nil, err
 	}
 
-	rows, err := s.pool.Query(opCtx, `
-		select id, status, model, coalesce(error_code, ''), created_at, finished_at
-		from agent_runs
-		where tenant_id = $1 and conversation_id = $2 and created_by = $3
-		order by created_at desc, id desc
+	var expired []string
+	runs, err := readRunPage(opCtx, s.pool, params, nil, &expired)
+	if err != nil || len(expired) == 0 {
+		return runs, err
+	}
+	tx, err := s.pool.BeginTx(opCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, createIssueError(opCtx, "begin list snapshot", err)
+	}
+	defer func() {
+		if err := rollbackTeamMemberTx(tx, "list snapshot"); err != nil {
+			out, retErr = nil, errors.Join(retErr, err)
+		}
+	}()
+	if err := lockSnapshotRuns(opCtx, tx, params.TenantID, params.UserID, expired); err != nil {
+		return nil, err
+	}
+	rechecked, err := readRunPage(opCtx, tx, params, expired, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(rechecked) != len(expired) {
+		return nil, ErrRunNotFound
+	}
+	// 两次都按不可变的创建时间和 ID 排序，不把并发新建记录挤入原页。
+	for i, j := 0, 0; i < len(runs) && j < len(rechecked); i++ {
+		if runs[i].ID == rechecked[j].ID {
+			runs[i] = rechecked[j]
+			j++
+		}
+	}
+	return runs, nil
+}
+
+func readRunPage(opCtx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, params ListRunsParams, ids []string, expired *[]string) ([]RunSummary, error) {
+	rows, err := q.Query(opCtx, `
+		select r.id, r.status, r.mode, r.model, coalesce(r.error_code, ''),
+		       coalesce(r.approver_user_id, ''), r.draft_deadline_at,
+		       r.created_at, r.finished_at,
+		       a.approval_id, a.status, a.created_at, a.expires_at, clock_timestamp()
+		from agent_runs r
+		left join approvals a
+		  on a.run_id is not null and array[a.tenant_id,a.run_id]=array[r.tenant_id,r.id]
+		where r.tenant_id = $1 and r.conversation_id = $2 and r.created_by = $3
+		  and ($5::text[] is null or r.id=any($5))
+		  and (r.mode <> 'create_issue' or exists (
+		    select 1 from memberships m join users u on u.id=m.user_id
+		    where m.tenant_id=$1 and m.user_id=$3 and not u.disabled))
+		order by r.created_at desc, r.id desc
 		limit $4`,
-		params.TenantID, params.ConversationID, params.UserID, params.Limit,
+		params.TenantID, params.ConversationID, params.UserID, params.Limit, ids,
 	)
 	if err != nil {
 		return nil, storeOpError(opCtx, "list runs")
@@ -68,11 +131,32 @@ func (s *Store) ListRuns(ctx context.Context, params ListRunsParams) ([]RunSumma
 	for rows.Next() {
 		var run RunSummary
 		var status string
-		if err := rows.Scan(&run.ID, &status, &run.Model, &run.ErrorCode,
-			&run.CreatedAt, &run.FinishedAt); err != nil {
+		var draftDeadline *time.Time
+		var approvalID, approvalStatus *string
+		var approvalCreated, approvalExpires *time.Time
+		var now time.Time
+		if err := rows.Scan(&run.ID, &status, &run.Mode, &run.Model, &run.ErrorCode,
+			&run.ApproverUserID, &draftDeadline, &run.CreatedAt, &run.FinishedAt,
+			&approvalID, &approvalStatus, &approvalCreated, &approvalExpires, &now); err != nil {
 			return nil, storeOpError(opCtx, "list runs")
 		}
 		run.Status = RunStatus(status)
+		if approvalID != nil {
+			if approvalStatus == nil || approvalCreated == nil || approvalExpires == nil || draftDeadline == nil ||
+				!validWorkflowApprovalTime(*approvalCreated, run.CreatedAt, *draftDeadline, now) {
+				return nil, ErrInvalidApprovalData
+			}
+			run.Approval = &RunApproval{ApprovalID: *approvalID, Status: ApprovalStatus(*approvalStatus), ExpiresAt: approvalExpires.UTC()}
+		}
+		full := Run{Status: run.Status, Mode: run.Mode, ErrorCode: run.ErrorCode, ApproverUserID: run.ApproverUserID,
+			DraftDeadlineAt: draftDeadline, Approval: run.Approval, CreatedAt: run.CreatedAt, FinishedAt: run.FinishedAt}
+		if err := deriveRunStatus(&full, now); err != nil {
+			return nil, err
+		}
+		if expired != nil && full.Status != run.Status {
+			*expired = append(*expired, run.ID)
+		}
+		run.Status, run.ErrorCode, run.FinishedAt, run.Approval = full.Status, full.ErrorCode, full.FinishedAt, full.Approval
 		runs = append(runs, run)
 	}
 	if err := rows.Err(); err != nil {

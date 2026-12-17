@@ -103,7 +103,7 @@ func TestBusinessAuthorizationDebugFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := &businessDebugStore{fakeConversationStore: newFakeConversationStore()}
-	h, err := NewAuthenticationHandler(login, identity, st, &fakeTeamMemberStore{}, &fakeApprovalStore{}, runner, discardLogger(), handlerTestConfig(time.Minute))
+	h, err := NewAuthenticationHandler(login, identity, st, &fakeTeamMemberStore{}, &fakeApprovalStore{}, &fakeApprovalDecisionRunner{}, runner, discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}

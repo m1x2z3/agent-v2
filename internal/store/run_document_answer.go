@@ -12,8 +12,9 @@ import (
 type RunMode string
 
 const (
-	RunModeAuto      RunMode = "auto"
-	RunModeDocuments RunMode = "documents"
+	RunModeAuto        RunMode = "auto"
+	RunModeDocuments   RunMode = "documents"
+	RunModeCreateIssue RunMode = "create_issue"
 
 	maxDocumentAnswerBytes = 32 << 10
 )
@@ -41,7 +42,7 @@ func normalizeRunMode(mode RunMode) (RunMode, error) {
 	if mode == "" {
 		return RunModeAuto, nil
 	}
-	if mode != RunModeAuto && mode != RunModeDocuments {
+	if mode != RunModeAuto && mode != RunModeDocuments && mode != RunModeCreateIssue {
 		return "", invalidInput("mode")
 	}
 	return mode, nil
@@ -118,6 +119,12 @@ func cloneDocumentAnswer(answer *DocumentAnswer) *DocumentAnswer {
 // jsonb 输出会增加排版空格；32 KiB 按与写入相同的规范 JSON 编码计量。
 func decodeRunDocumentAnswer(mode RunMode, status RunStatus, raw []byte) (*DocumentAnswer, error) {
 	bad := errors.New("store: get run document answer is invalid")
+	if mode == RunModeCreateIssue {
+		if raw != nil {
+			return nil, bad
+		}
+		return nil, nil
+	}
 	if mode != RunModeAuto && mode != RunModeDocuments {
 		return nil, bad
 	}

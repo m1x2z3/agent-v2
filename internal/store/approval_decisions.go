@@ -12,7 +12,16 @@ var (
 	ErrApprovalAlreadyDecided     = errors.New("store: approval already decided")
 	ErrApprovalExpired            = errors.New("store: approval expired")
 	ErrApprovalPreconditionFailed = errors.New("store: approval precondition failed")
+	// ErrWorkflowDecisionTimeout 标记 Workflow 或尚未识别来源的决定中断，父请求状态由 HTTP 层判断。
+	ErrWorkflowDecisionTimeout = errors.New("store: workflow decision timed out")
 )
+
+func workflowDecisionError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return errors.Join(ErrWorkflowDecisionTimeout, err)
+	}
+	return err
+}
 
 // DecideApprovalRequest 的审批人身份和路径 ID 都来自可信入口。
 type DecideApprovalRequest struct {
@@ -29,6 +38,8 @@ func (DecideApprovalRequest) GoString() string { return "store.DecideApprovalReq
 type DecideApprovalResult struct {
 	Approval Approval
 	Changed  bool
+	// Resume 只在本次请求首次同意 Workflow 单且 A 明确提交后非 nil。
+	Resume *ApprovalResume
 }
 
 // DecideApproval 只记录一次决定，不执行提案。每次重放也要复查当前审批资格。
@@ -41,14 +52,26 @@ func (s *Store) DecideApproval(ctx context.Context, req DecideApprovalRequest) (
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
+	manual, err := manualApprovalForTimeout(ctx, s.pool, req.TenantID, req.ApprovalID, req.ApproverUserID)
+	if err != nil {
+		return DecideApprovalResult{}, workflowDecisionError(err)
+	}
 	var result DecideApprovalResult
-	err := s.approvalWrite(ctx, req.TenantID, func(tx pgx.Tx) error {
+	err = s.approvalWrite(ctx, req.TenantID, func(tx pgx.Tx) error {
 		var err error
 		result, err = decideApprovalTx(ctx, tx, req, createIssueToolVersion)
 		return err
 	})
 	if err != nil {
+		// 覆盖取得连接、团队锁和提交前的整段预算，提交未知始终优先。
+		if !manual && !errors.Is(err, ErrApprovalCommitUnknown) {
+			err = workflowDecisionError(err)
+		}
 		return DecideApprovalResult{}, err
+	}
+	if result.Changed && result.Approval.Status == ApprovalStatusApproved && result.Approval.RunID != nil {
+		result.Resume = newApprovalResume(result.Approval.TenantID, result.Approval.ApprovalID,
+			*result.Approval.RunID, result.Approval.ApproverUserID)
 	}
 	return result, nil
 }
@@ -56,9 +79,10 @@ func (s *Store) DecideApproval(ctx context.Context, req DecideApprovalRequest) (
 func decideApprovalTx(ctx context.Context, tx pgx.Tx, req DecideApprovalRequest, supportedVersion int) (DecideApprovalResult, error) {
 	// 预查只确定参与关系及需要锁的账号。即使没有命中，仍先复查操作者当前权限。
 	var requester string
-	err := tx.QueryRow(ctx, `select requester_user_id from approvals`+approvalByID+`
+	var linkedRun *string
+	err := tx.QueryRow(ctx, `select requester_user_id, run_id from approvals`+approvalByID+`
 		and (requester_user_id=$3 or approver_user_id=$3)`,
-		req.TenantID, req.ApprovalID, req.ApproverUserID).Scan(&requester)
+		req.TenantID, req.ApprovalID, req.ApproverUserID).Scan(&requester, &linkedRun)
 	found := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return DecideApprovalResult{}, createIssueError(ctx, "precheck approval decision", err)
@@ -80,11 +104,27 @@ func decideApprovalTx(ctx context.Context, tx pgx.Tx, req DecideApprovalRequest,
 	if requester == req.ApproverUserID {
 		return DecideApprovalResult{}, ErrApprovalSelfApproval
 	}
+	if linkedRun != nil {
+		// Workflow A 先锁 Run，再锁审批行；手工单没有 Run 关联。
+		var id string
+		if err := tx.QueryRow(ctx, `select id from agent_runs
+			where tenant_id=$1 and id=$2 and created_by=$3 and approver_user_id=$4 and mode='create_issue' for update`,
+			req.TenantID, *linkedRun, requester, req.ApproverUserID).Scan(&id); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return DecideApprovalResult{}, ErrApprovalResumeState
+			}
+			return DecideApprovalResult{}, createIssueError(ctx, "lock workflow decision run", err)
+		}
+	}
 
 	// 必须按已锁定的双方重读并校验存量，不能把损坏的记录当作客户端摘要错误。
 	a, err := readApprovalForUpdate(ctx, tx, req, requester)
 	if err != nil {
 		return DecideApprovalResult{}, err
+	}
+	// scanApproval 已复核原 Run 与审批的状态组合。终态重放不再要求等待或目标空闲。
+	if (linkedRun == nil) != (a.RunID == nil) || linkedRun != nil && *linkedRun != *a.RunID {
+		return DecideApprovalResult{}, ErrInvalidApprovalData
 	}
 	if a.Status == req.Decision {
 		return DecideApprovalResult{Approval: a}, nil
@@ -126,11 +166,26 @@ func decideApprovalTx(ctx context.Context, tx pgx.Tx, req DecideApprovalRequest,
 	if a.Status != req.Decision || ValidateApproval(a) != nil {
 		return DecideApprovalResult{}, ErrInvalidApprovalData
 	}
+	if a.RunID != nil {
+		res, err := tx.Exec(ctx, `update agent_runs
+			set status=case when $5 then 'pending_verification' else 'canceled' end,
+			    error_code=case when not $5 then 'APPROVAL_REJECTED' end,
+			    finished_at=case when not $5 then clock_timestamp() end
+			where tenant_id=$1 and id=$2 and created_by=$3 and approver_user_id=$4
+			  and mode='create_issue' and status='waiting_approval'`,
+			req.TenantID, *a.RunID, requester, req.ApproverUserID, req.Decision == ApprovalStatusApproved)
+		if err != nil {
+			return DecideApprovalResult{}, createIssueError(ctx, "apply workflow decision", err)
+		}
+		if res.RowsAffected() != 1 {
+			return DecideApprovalResult{}, ErrApprovalResumeState
+		}
+	}
 	return DecideApprovalResult{Approval: a, Changed: true}, nil
 }
 
 func readApprovalForUpdate(ctx context.Context, tx pgx.Tx, req DecideApprovalRequest, requester string) (Approval, error) {
-	a, err := scanApproval(ctx, tx.QueryRow(ctx, approvalColumns+approvalByID+`
+	a, err := scanApproval(ctx, tx, tx.QueryRow(ctx, approvalColumns+approvalByID+`
 		and approver_user_id=$3 and requester_user_id=$4 for update`,
 		req.TenantID, req.ApprovalID, req.ApproverUserID, requester))
 	if err != nil {
@@ -159,7 +214,7 @@ func checkApprovalPreconditions(ctx context.Context, tx pgx.Tx, a Approval, requ
 		}
 		return errors.Join(ErrApprovalPreconditionFailed, ErrApprovalRequesterUnavailable)
 	}
-	if a.ToolVersion != supportedVersion {
+	if a.ToolVersion != supportedVersion || a.RunID != nil && a.ExecutionVersion != 1 {
 		return errors.Join(ErrApprovalPreconditionFailed, ErrCreateIssueUnsupportedVersion)
 	}
 	occupied, err := issueTargetOccupied(ctx, tx, a.TenantID, a.IssueID, a.OperationID)

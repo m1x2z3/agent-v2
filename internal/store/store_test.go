@@ -238,8 +238,13 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(embedded) error = %v, want nil", err)
 	}
-	if len(migrations) != 11 {
-		t.Fatalf("embedded migrations = %d, want 11", len(migrations))
+	if len(migrations) != 12 {
+		t.Fatalf("embedded migrations = %d, want 12", len(migrations))
+	}
+	if migrations[11].version != 12 || migrations[11].name != "0012_run_approvals.sql" ||
+		!strings.Contains(migrations[11].sql, "create constraint trigger workflow_run_pair") ||
+		!strings.Contains(migrations[11].sql, "create constraint trigger workflow_approval_pair") {
+		t.Fatal("第十二项迁移必须保护 Run 和审批的最终状态组合")
 	}
 	if migrations[10].version != 11 || migrations[10].name != "0011_approvals.sql" ||
 		!strings.Contains(migrations[10].sql, "create table approvals") {

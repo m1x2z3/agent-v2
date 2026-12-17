@@ -153,7 +153,11 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	handler, err := httpapi.NewAuthenticationHandler(login, identity, storeDB, storeDB, storeDB, agentRunner, logger,
+	approvalDecisions, err := agent.NewApprovalDecisionRunner(ctx, storeDB)
+	if err != nil {
+		return err
+	}
+	handler, err := httpapi.NewAuthenticationHandler(login, identity, storeDB, storeDB, storeDB, approvalDecisions, agentRunner, logger,
 		httpapi.HandlerConfig{
 			AgentRequestTimeout: cfg.AgentRequestTimeout,
 			// 持久化请求复用文档检索预算作为上限，均远小于整请求预算。

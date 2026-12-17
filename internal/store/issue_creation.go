@@ -127,6 +127,17 @@ func createIssueTx(ctx context.Context, tx pgx.Tx, req CreateIssueRequest) (Crea
 		return CreateIssueResult{}, err
 	}
 
+	// B 已按序锁定并复核双方、Run、原单、会话及目标。这里只接受同事务原单的
+	// 完整请求，不反向重取账号锁，也不允许已批准的请求退回无期限写入。
+	if locked, ok := tx.(*lockedApprovalTx); ok {
+		a := locked.approval
+		if a.RunID == nil || a.Status != ApprovalStatusApproved || ValidateApproval(a) != nil ||
+			req != approvedIssueRequest(a) {
+			return CreateIssueResult{}, ErrInvalidApprovalData
+		}
+		return insertIssueTx(ctx, locked.Tx, req, &a.ExpiresAt)
+	}
+
 	// 与成员维护共用锁顺序；团队锁串行化同团队写入，账号锁阻止检查后禁用。
 	if err := lockTeamMemberTenant(ctx, tx, req.TenantID); err != nil {
 		if errors.Is(err, ErrTeamMemberTenantAccessDenied) {
@@ -165,15 +176,21 @@ func createIssueTx(ctx context.Context, tx pgx.Tx, req CreateIssueRequest) (Crea
 		return CreateIssueResult{}, ErrCreateIssueTargetConflict
 	}
 
+	return insertIssueTx(ctx, tx, req, nil)
+}
+
+// 两条路径都已持有团队锁、完成授权及目标检查。Workflow 还必须在插入语句内核对原期限。
+func insertIssueTx(ctx context.Context, tx pgx.Tx, req CreateIssueRequest, expiresAt *time.Time) (CreateIssueResult, error) {
 	var createdAt time.Time
-	err = tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		insert into issues
 			(tenant_id, issue_id, title, description, kind, status, assignee, source,
 			 created_by, create_operation_id, create_tool_version)
-		values ($1, $2, $3, $4, $5, $6, null, 'created', $7, $8, $9)
+		select $1, $2, $3, $4, $5, $6, null, 'created', $7, $8, $9
+		where $10::timestamptz is null or clock_timestamp() < $10
 		returning created_at`,
 		req.TenantID, req.IssueID, req.Title, req.Description, string(req.Kind), string(req.Status),
-		req.CreatedBy, req.OperationID, req.ToolVersion,
+		req.CreatedBy, req.OperationID, req.ToolVersion, expiresAt,
 	).Scan(&createdAt)
 	if err != nil {
 		return CreateIssueResult{}, classifyCreateIssueInsertError(ctx, err)

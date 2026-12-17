@@ -15,6 +15,7 @@ import (
 
 	"agent-v2/internal/agent"
 	"agent-v2/internal/store"
+	"agent-v2/internal/tool"
 )
 
 // 路由层稳定错误码。客户端按 code 分支处理，message 只用于人阅读。
@@ -128,7 +129,9 @@ type Handler struct {
 	// members 是团队成员管理入口；生产构造器保证其非 nil。
 	members teamMemberStore
 	// approvals 是审批入口；第 6 步装配生产构造器。
-	approvals approvalStore
+	approvals         approvalStore
+	approvalDecisions approvalDecisionRunner
+	issueRechecker    tool.IdentityRechecker
 	// login 仅供认证入口使用；原业务组件和独立门禁组件不装配它。
 	login loginService
 	// identity 完成验签和当前身份检查，不提供业务资源授权或缓存权限。

@@ -97,6 +97,9 @@ func (s *Store) FinishRun(ctx context.Context, params FinishRunParams) (Run, err
 	if err != nil {
 		return Run{}, err
 	}
+	if run.Mode == RunModeCreateIssue {
+		return Run{}, ErrRunWorkflowManaged
+	}
 	// 必须以已锁定的 Run 模式为准，不能把另一种执行结果写进此 Run。
 	// 在追加消息之前拒绝，避免模式不一致产生任何部分写入。
 	if run.Mode != params.Mode {
@@ -205,6 +208,9 @@ func (s *Store) FailRun(ctx context.Context, params FailRunParams) (Run, error) 
 	if err != nil {
 		return Run{}, err
 	}
+	if run.Mode == RunModeCreateIssue {
+		return Run{}, ErrRunWorkflowManaged
+	}
 
 	var errorStage, errorOp any
 	if params.ErrorStage != "" {
@@ -292,6 +298,9 @@ func validateFinishRun(params FinishRunParams) (FinishRunParams, error) {
 		return params, err
 	}
 	params.Mode = mode
+	if mode == RunModeCreateIssue {
+		return params, ErrRunWorkflowManaged
+	}
 	if (mode == RunModeDocuments) != (params.DocumentAnswer != nil) {
 		return params, invalidInput("document_answer")
 	}

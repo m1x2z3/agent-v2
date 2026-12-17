@@ -240,6 +240,15 @@ func (s *requestScope) writeQueryError(err error) {
 	s.state.err = err
 	status, code, message := http.StatusInternalServerError, codeInternalError, "could not read the requested resource"
 	switch {
+	case errors.Is(err, store.ErrRunSnapshotTimeout):
+		// 局部超时保留存储错误；只有父请求也结束时才按取消或请求超时处理。
+		if errors.Is(s.ctx.Err(), context.Canceled) {
+			s.state.code = codeRequestCanceled
+			return
+		}
+		if errors.Is(s.ctx.Err(), context.DeadlineExceeded) {
+			status, code, message = http.StatusGatewayTimeout, codeRequestTimeout, "the request timed out"
+		}
 	case errors.Is(err, context.Canceled):
 		s.state.code = codeRequestCanceled
 		return

@@ -150,7 +150,7 @@ func testApprovalUpgrade(t *testing.T) {
 			t.Errorf("并发升级失败：%v", err)
 		}
 	}
-	if st.Migrate(ctx) != nil || countMigrations(t, st) != 11 || snapshot() != before {
+	if st.Migrate(ctx) != nil || countMigrations(t, st) != 12 || snapshot() != before {
 		t.Fatal("升级改变历史数据或校验和")
 	}
 	requireApprovalCount(t, st, 0)

@@ -75,7 +75,7 @@ func approvalHTTPHandler(t *testing.T, f approvalStore, budget time.Duration) (h
 	logger, logs := capturedLogger()
 	cfg := handlerTestConfig(time.Minute)
 	cfg.PersistenceTimeout = budget
-	h, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), &fakeTeamMemberStore{}, f, nil, logger, cfg)
+	h, err := NewAuthenticationHandler(login, identity, newFakeConversationStore(), &fakeTeamMemberStore{}, f, &fakeApprovalDecisionRunner{store: f}, nil, logger, cfg)
 	if f == nil {
 		if h != nil || err == nil || err.Error() != "httpapi: approval store must not be nil" {
 			t.Fatal("缺少审批存储仍可装配")

@@ -20,9 +20,12 @@ const RunStatusRunning RunStatus = "running"
 
 // 其余终态由第 4 阶段的收尾流程写入。
 const (
-	RunStatusSucceeded RunStatus = "succeeded"
-	RunStatusFailed    RunStatus = "failed"
-	RunStatusCanceled  RunStatus = "canceled"
+	RunStatusSucceeded           RunStatus = "succeeded"
+	RunStatusFailed              RunStatus = "failed"
+	RunStatusCanceled            RunStatus = "canceled"
+	RunStatusWaitingApproval     RunStatus = "waiting_approval"
+	RunStatusPendingVerification RunStatus = "pending_verification"
+	RunStatusNeedInput           RunStatus = "need_input"
 )
 
 // StartRunParams 是创建 Run 的入参。
@@ -41,7 +44,14 @@ type StartRunParams struct {
 	Model          string
 	Question       string
 	Mode           RunMode
+	// ApproverUserID 仅 create_issue 使用；其他模式必须为空。
+	ApproverUserID string
+	// ParentDeadline 是本次申请请求的绝对期限；仅 create_issue 用于固定草拟期限。
+	ParentDeadline time.Time
 }
+
+func (StartRunParams) String() string   { return "store.StartRunParams{redacted}" }
+func (StartRunParams) GoString() string { return "store.StartRunParams{redacted}" }
 
 // Run 是 Run 的只读模型；收尾字段在未成功/未结束时保持零值。
 type Run struct {
@@ -59,8 +69,22 @@ type Run struct {
 	ErrorOp            string
 	TokenUsage         *TokenUsage
 	DocumentAnswer     *DocumentAnswer
+	ApproverUserID     string
+	DraftDeadlineAt    *time.Time
+	ExecutionVersion   int
+	Approval           *RunApproval
 	CreatedAt          time.Time
 	FinishedAt         *time.Time
+}
+
+func (Run) String() string   { return "store.Run{redacted}" }
+func (Run) GoString() string { return "store.Run{redacted}" }
+
+// RunApproval 是 Run 详情中允许展示的最小审批关联；不包含提案正文。
+type RunApproval struct {
+	ApprovalID string
+	Status     ApprovalStatus
+	ExpiresAt  time.Time
 }
 
 // TokenUsage 是一次 Run 的汇总 token 计量。
@@ -85,18 +109,32 @@ type ToolCall struct {
 	Output    json.RawMessage
 }
 
+func (ToolCall) String() string   { return "store.ToolCall{redacted}" }
+func (ToolCall) GoString() string { return "store.ToolCall{redacted}" }
+
 // RunResult 是重放所需的完整 Run 结果。
 type RunResult struct {
 	Run       Run
+	IssueID   string
 	Answer    string
 	ToolCalls []ToolCall
 }
+
+func (RunResult) String() string   { return "store.RunResult{redacted}" }
+func (RunResult) GoString() string { return "store.RunResult{redacted}" }
 
 // ErrIdempotencyConflict 表示同 tenant 下幂等键已存在，但会话、问题或模式不同。
 var ErrIdempotencyConflict = errors.New("store: idempotency key conflict")
 
 // ErrRunNotFound 表示 Run 不存在，或不属于当前 tenant。
 var ErrRunNotFound = errors.New("store: run not found")
+
+// create_issue 启动与普通收尾相关错误。
+var (
+	ErrRunDraftBudget     = errors.New("store: run draft budget unavailable")
+	ErrRunWorkflowManaged = errors.New("store: run is managed by workflow")
+	ErrRunCommitUnknown   = errors.New("store: run start commit outcome unknown")
+)
 
 // 幂等唯一约束名：只有该约束冲突才允许按「已存在」重查。
 const idempotencyUniqueConstraint = "agent_runs_idempotency_unique"
@@ -112,7 +150,7 @@ type rowQuerier interface {
 // 关键顺序：校验 -> 锁会话 -> 查幂等键 -> 追加消息 + 插入 Run -> 提交。
 // 返回 created=false 表示命中完全相同的已有请求（不会插入任何新行）；
 // 同 tenant 下幂等键已存在但会话、问题或模式不同时返回 ErrIdempotencyConflict。
-func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool, error) {
+func (s *Store) StartRun(ctx context.Context, params StartRunParams) (out Run, created bool, retErr error) {
 	// 1. 参数校验：错误只带字段名，不回显问题、幂等键等原值。
 	params, err := validateStartRun(params)
 	if err != nil {
@@ -137,7 +175,19 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 	if err != nil {
 		return Run{}, false, storeOpError(opCtx, "start run")
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(opCtx)) }()
+	defer func() {
+		if err := rollbackTeamMemberTx(tx, "start run"); err != nil {
+			out, created, retErr = Run{}, false, errors.Join(retErr, err)
+		}
+	}()
+
+	var actors map[string]approvalActor
+	if params.Mode == RunModeCreateIssue {
+		actors, err = lockRunApplicants(opCtx, tx, params, false)
+		if err != nil {
+			return Run{}, false, err
+		}
+	}
 
 	// 2. 锁目标会话，同时完成三件事：
 	//    - 存在性检查：没有行就是会话不存在；
@@ -164,13 +214,24 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 		return Run{}, false, storeOpError(opCtx, "start run")
 	}
 	if found {
-		if existing.ConversationID == params.ConversationID && existingQuestion == params.Question && existing.Mode == params.Mode {
+		if existing.ConversationID == params.ConversationID && existingQuestion == params.Question &&
+			existing.Mode == params.Mode && existing.ApproverUserID == params.ApproverUserID {
 			// 同会话 + 同问题 + 同模式才是同一个逻辑请求的重试：返回原 Run，零写入。
 			// 这里只做了只读查询，defer 会把空事务回滚。
 			return existing, false, nil
 		}
 		// 键相同但会话、问题或模式不同，不能返回旧结果。
 		return Run{}, false, ErrIdempotencyConflict
+	}
+
+	// create_issue 新建时先确认双方当前资格；重放不探测后来的候选变化。
+	if params.Mode == RunModeCreateIssue {
+		if err := actors[params.ApproverUserID].requireApprover(); err != nil {
+			if errors.Is(err, ErrInvalidIdentityData) {
+				return Run{}, false, err
+			}
+			return Run{}, false, ErrApprovalApproverUnavailable
+		}
 	}
 
 	// 4. 新请求：在同一事务里追加 user 消息。
@@ -187,26 +248,53 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 		return Run{}, false, err
 	}
 
-	// Run 使用本次候选 ID；重放路径不会走到这里，因此候选 ID 不会覆盖原记录。
+	// Workflow 的草拟期限必须在锁后、插入前固定；它不从客户端或 DB 超时生成。
+	var draftDeadline any
+	var executionVersion any
+	var draftDeadlineAt *time.Time
+	if params.Mode == RunModeCreateIssue {
+		var dbNow time.Time
+		if err := tx.QueryRow(opCtx, `select clock_timestamp()`).Scan(&dbNow); err != nil {
+			return Run{}, false, storeOpError(opCtx, "start run")
+		}
+		remaining := time.Until(params.ParentDeadline)
+		if remaining <= 0 {
+			return Run{}, false, ErrRunDraftBudget
+		}
+		deadline := dbNow.Add(remaining).UTC().Truncate(time.Microsecond)
+		draftDeadline = deadline
+		draftDeadlineAt = &deadline
+		executionVersion = 1
+	}
+	// Run 使用本次候选 ID；重放路径不会走到这里，因此候选 ID 不会覆盖本记录。
 	run := Run{
-		ID:             params.RunID,
-		ConversationID: params.ConversationID,
-		UserMessageID:  params.UserMessageID,
-		RequestID:      params.RequestID,
-		Status:         RunStatusRunning,
-		Model:          params.Model,
-		Mode:           params.Mode,
+		ID:              params.RunID,
+		ConversationID:  params.ConversationID,
+		UserMessageID:   params.UserMessageID,
+		RequestID:       params.RequestID,
+		Status:          RunStatusRunning,
+		Model:           params.Model,
+		Mode:            params.Mode,
+		ApproverUserID:  params.ApproverUserID,
+		DraftDeadlineAt: draftDeadlineAt,
+		ExecutionVersion: func() int {
+			if executionVersion != nil {
+				return 1
+			}
+			return 0
+		}(),
 	}
 	// 插入 running Run：created_at 由数据库生成；
 	// finished_at、assistant_message_id、error_code 保持 NULL，满足 CHECK 约束。
 	err = tx.QueryRow(opCtx, `
 		insert into agent_runs
-			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, mode, created_by)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, mode, created_by,
+			 approver_user_id, draft_deadline_at, execution_version)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		returning created_at`,
 		params.TenantID, params.RunID, params.ConversationID, params.UserMessageID,
 		params.RequestID, params.IdempotencyKey, string(RunStatusRunning), params.Model, params.Mode,
-		params.UserID,
+		params.UserID, nullableString(params.ApproverUserID), draftDeadline, executionVersion,
 	).Scan(&run.CreatedAt)
 	if err != nil {
 		if isIdempotencyConflict(err) {
@@ -214,15 +302,24 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 			//    不同会话不共享父行锁，可能同时通过「尚未存在」检查，
 			//    失败方在这里整体回滚，再用同一个操作 Context 有界重查一次。
 			//    request_id 等其他唯一冲突属于安全失败，不重查、不重放。
-			_ = tx.Rollback(context.WithoutCancel(opCtx))
+			if rollbackErr := rollbackTeamMemberTx(tx, "run conflict"); rollbackErr != nil {
+				return Run{}, false, errors.Join(createIssueError(opCtx, "start run conflict", err), rollbackErr)
+			}
 			return s.replayAfterConflict(opCtx, params)
 		}
 		return Run{}, false, storeOpError(opCtx, "start run")
 	}
 
 	// 6. 提交后 user 消息与 Run 同时生效；任一步失败都会由 defer 回滚。
+	if err := opCtx.Err(); err != nil {
+		return Run{}, false, err
+	}
 	if err := tx.Commit(opCtx); err != nil {
-		return Run{}, false, storeOpError(opCtx, "start run")
+		failure := createIssueError(opCtx, "commit run", err)
+		if knownCommitRollback(err) || params.Mode != RunModeCreateIssue {
+			return Run{}, false, failure
+		}
+		return Run{}, false, errors.Join(ErrRunCommitUnknown, failure)
 	}
 	return run, true, nil
 }
@@ -231,19 +328,45 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (Run, bool,
 //
 // 只重查一次、不循环；查到后仍然要比较会话、问题与模式，
 // 不能因为键相同就把另一个会话的 Run 当作本次请求的成功重放。
-func (s *Store) replayAfterConflict(ctx context.Context, params StartRunParams) (Run, bool, error) {
+func (s *Store) replayAfterConflict(ctx context.Context, params StartRunParams) (out Run, created bool, retErr error) {
 	mode, err := normalizeRunMode(params.Mode)
 	if err != nil {
 		return Run{}, false, err
 	}
-	existing, existingQuestion, found, err := findRunByKey(ctx, s.pool, params.TenantID, params.UserID, params.IdempotencyKey)
+	var q rowQuerier = s.pool
+	if mode == RunModeCreateIssue {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return Run{}, false, createIssueError(ctx, "begin run replay", err)
+		}
+		defer func() {
+			if err := rollbackTeamMemberTx(tx, "run replay"); err != nil {
+				out, retErr = Run{}, errors.Join(retErr, err)
+			}
+		}()
+		if _, err := lockRunApplicants(ctx, tx, params, true); err != nil {
+			return Run{}, false, err
+		}
+		var id string
+		err = tx.QueryRow(ctx, `select id from conversations where tenant_id=$1 and id=$2 and created_by=$3 for share`,
+			params.TenantID, params.ConversationID, params.UserID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Run{}, false, ErrConversationNotFound
+		}
+		if err != nil {
+			return Run{}, false, createIssueError(ctx, "lock replay conversation", err)
+		}
+		q = tx
+	}
+	existing, existingQuestion, found, err := findRunByKey(ctx, q, params.TenantID, params.UserID, params.IdempotencyKey)
 	if err != nil {
 		return Run{}, false, storeOpError(ctx, "start run")
 	}
 	if !found {
 		return Run{}, false, errors.New("store: start run failed")
 	}
-	if existing.ConversationID == params.ConversationID && existingQuestion == params.Question && existing.Mode == mode {
+	if existing.ConversationID == params.ConversationID && existingQuestion == params.Question &&
+		existing.Mode == mode && existing.ApproverUserID == params.ApproverUserID {
 		return existing, false, nil
 	}
 	return Run{}, false, ErrIdempotencyConflict
@@ -256,7 +379,8 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, userID, idempoten
 	var question string
 
 	err := q.QueryRow(ctx, `
-		select r.id, r.conversation_id, r.user_message_id, r.request_id, r.status, r.model, r.mode, r.created_at, m.content
+		select r.id, r.conversation_id, r.user_message_id, r.request_id, r.status, r.model, r.mode,
+		       coalesce(r.approver_user_id, ''), r.created_at, m.content
 		from agent_runs r
 		join messages m
 		  on m.tenant_id = r.tenant_id
@@ -264,7 +388,7 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, userID, idempoten
 		 and m.id = r.user_message_id
 		where r.tenant_id = $1 and r.created_by = $2 and r.idempotency_key = $3`,
 		tenantID, userID, idempotencyKey,
-	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID, &status, &run.Model, &run.Mode, &run.CreatedAt, &question)
+	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID, &status, &run.Model, &run.Mode, &run.ApproverUserID, &run.CreatedAt, &question)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, "", false, nil
 	}
@@ -283,6 +407,37 @@ func isIdempotencyConflict(err error) bool {
 		return false
 	}
 	return pgErr.Code == "23505" && pgErr.ConstraintName == idempotencyUniqueConstraint
+}
+
+func nullableString(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
+// 预查只决定锁集合。命中原键不探测候选，锁住会话后仍需重新比较完整请求。
+func lockRunApplicants(ctx context.Context, tx pgx.Tx, p StartRunParams, replay bool) (map[string]approvalActor, error) {
+	if err := lockTeamMemberTenant(ctx, tx, p.TenantID); err != nil {
+		return nil, err
+	}
+	if !replay {
+		err := tx.QueryRow(ctx, `select exists(select 1 from agent_runs
+			where tenant_id=$1 and created_by=$2 and idempotency_key=$3)`,
+			p.TenantID, p.UserID, p.IdempotencyKey).Scan(&replay)
+		if err != nil {
+			return nil, createIssueError(ctx, "precheck run key", err)
+		}
+	}
+	ids := []string{p.UserID}
+	if !replay {
+		ids = append(ids, p.ApproverUserID)
+	}
+	actors, err := lockApprovalActors(ctx, tx, p.TenantID, ids...)
+	if err != nil {
+		return nil, err
+	}
+	return actors, actors[p.UserID].requireRequester()
 }
 
 // validateStartRun 校验并规范化入参；错误只含字段名，不回显值。
@@ -328,6 +483,19 @@ func validateStartRun(params StartRunParams) (StartRunParams, error) {
 	}
 	if !validIdempotencyKey(params.IdempotencyKey) {
 		return params, invalidInput("idempotency_key")
+	}
+	if params.Mode == RunModeCreateIssue {
+		if !workflowRunID.MatchString(params.RunID) {
+			return params, invalidInput("run_id")
+		}
+		if !validTeamMemberID(params.ApproverUserID) || params.ApproverUserID == params.UserID {
+			return params, invalidInput("approver_user_id")
+		}
+		if params.ParentDeadline.IsZero() {
+			return params, invalidInput("parent_deadline")
+		}
+	} else if params.ApproverUserID != "" {
+		return params, invalidInput("approver_user_id")
 	}
 	return params, nil
 }
@@ -382,6 +550,7 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	var answer string
 	var documentAnswer []byte
 
+	var executionVersion *int
 	err := s.pool.QueryRow(opCtx, `
 		select r.id, r.conversation_id, r.user_message_id,
 		       coalesce(r.assistant_message_id, ''),
@@ -391,6 +560,7 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 		       coalesce(r.error_stage, ''),
 		       coalesce(r.error_op, ''),
 		       r.prompt_tokens, r.completion_tokens, r.total_tokens,
+		       coalesce(r.approver_user_id, ''), r.draft_deadline_at, r.execution_version,
 		       r.created_at, r.finished_at,
 		       coalesce(m.content, '')
 		from agent_runs r
@@ -407,6 +577,7 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 		&result.Run.AnalysisSummary,
 		&result.Run.ErrorCode, &result.Run.ErrorStage, &result.Run.ErrorOp,
 		&promptTokens, &completionTokens, &totalTokens,
+		&result.Run.ApproverUserID, &result.Run.DraftDeadlineAt, &executionVersion,
 		&result.Run.CreatedAt, &result.Run.FinishedAt,
 		&answer,
 	)
@@ -414,10 +585,18 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 		return RunResult{}, ErrRunNotFound
 	}
 	if err != nil {
-		return RunResult{}, storeOpError(opCtx, "get run")
+		// 首查失败时尚未取得模式，不能等到 Workflow 分流后才标记快照超时。
+		return RunResult{}, runSnapshotError(storeOpError(opCtx, "get run"))
 	}
-
 	result.Run.Status = RunStatus(status)
+	if result.Run.Mode == RunModeCreateIssue {
+		// 此处只做模式分流，不能拼接两次读取的字段。完整证据由同一条语句重新取得。
+		snapshot, err := s.getIssueRun(opCtx, tenantID, userID, runID)
+		return snapshot, runSnapshotError(err)
+	}
+	if executionVersion != nil || result.Run.ApproverUserID != "" || result.Run.DraftDeadlineAt != nil {
+		return RunResult{}, ErrInvalidApprovalData
+	}
 	// 只读已存快照；即使文档已更新，也不能用新检索结果替换历史引用。
 	result.Run.DocumentAnswer, err = decodeRunDocumentAnswer(result.Run.Mode, result.Run.Status, documentAnswer)
 	if err != nil {
@@ -455,6 +634,39 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	}
 	result.ToolCalls = toolCalls
 	return result, nil
+}
+
+// deriveRunStatus 用数据库时钟派生草拟/审批超时，不写回数据库。
+func deriveRunStatus(run *Run, now time.Time) error {
+	if run.Mode != RunModeCreateIssue {
+		return nil
+	}
+	if run.Status == RunStatusRunning {
+		if run.DraftDeadlineAt == nil {
+			return ErrInvalidApprovalData
+		}
+		if !now.Before(*run.DraftDeadlineAt) {
+			run.Status = RunStatusFailed
+			run.ErrorCode = "ISSUE_DRAFT_TIMEOUT"
+			run.FinishedAt = run.DraftDeadlineAt
+		}
+		return nil
+	}
+	if run.Status == RunStatusWaitingApproval {
+		if run.Approval == nil {
+			return ErrInvalidApprovalData
+		}
+		if run.Approval.Status != ApprovalStatusPending {
+			return ErrInvalidApprovalData
+		}
+		if !now.Before(run.Approval.ExpiresAt) {
+			run.Status = RunStatusFailed
+			run.ErrorCode = "APPROVAL_EXPIRED"
+			run.FinishedAt = &run.Approval.ExpiresAt
+			run.Approval.Status = ApprovalStatusExpired
+		}
+	}
+	return nil
 }
 
 // loadToolCalls 读取一次 Run 的工具记录，并按 sequence 升序返回。

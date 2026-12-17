@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"agent-v2/internal/agent"
 	"agent-v2/internal/auth"
 	"agent-v2/internal/config"
 	"agent-v2/internal/errorlog"
@@ -159,7 +160,11 @@ func TestErrorLogsAgentDebugFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := httpapi.NewAuthenticationHandler(login, identity, st, st, st, runner, logger, httpapi.HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: 5 * time.Second, RunModel: cfg.LLM.Model})
+	decisions, err := agent.NewApprovalDecisionRunner(t.Context(), st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := httpapi.NewAuthenticationHandler(login, identity, st, st, st, decisions, runner, logger, httpapi.HandlerConfig{AgentRequestTimeout: time.Minute, PersistenceTimeout: 5 * time.Second, RunModel: cfg.LLM.Model})
 	if err != nil {
 		t.Fatal(err)
 	}

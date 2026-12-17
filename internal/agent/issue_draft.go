@@ -127,6 +127,12 @@ var ErrInvalidIssueDraftQuestion = errors.New("agent: invalid issue draft questi
 // ErrIssueDraftIdentityChanged 表示两次身份复查与原始请求不一致。
 var ErrIssueDraftIdentityChanged = errors.New("agent: issue draft identity changed")
 
+// IssueDraftResult 是窄入口结果；NeedInput 与 ApprovalRequired 恰一非空。
+type IssueDraftResult struct {
+	NeedInput        *IssueDraftClarification
+	ApprovalRequired *IssueDraftApproval
+}
+
 // prepareIssueDraft 在模型调用前后各复查一次身份；两次都要求原用户、原团队及两项权限。
 func (a *Agent) prepareIssueDraft(ctx context.Context, rechecker tool.IdentityRechecker, question string) (workflowOutcome, error) {
 	if ctx == nil {
@@ -203,4 +209,16 @@ func recheckIssueDraftIdentity(ctx context.Context, rechecker tool.IdentityReche
 		return nil, err
 	}
 	return newCtx, nil
+}
+
+// PrepareIssueDraft 是 HTTP/持久化层唯一的草拟入口；不暴露 workflowOutcome。
+func (a *Agent) PrepareIssueDraft(ctx context.Context, rechecker tool.IdentityRechecker, question string) (IssueDraftResult, error) {
+	outcome, err := a.prepareIssueDraft(ctx, rechecker, question)
+	if err != nil {
+		return IssueDraftResult{}, err
+	}
+	if outcome.NeedInput == nil && outcome.ApprovalRequired == nil {
+		return IssueDraftResult{}, errors.New("agent: issue draft produced an empty outcome")
+	}
+	return IssueDraftResult{NeedInput: outcome.NeedInput, ApprovalRequired: outcome.ApprovalRequired}, nil
 }

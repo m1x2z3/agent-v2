@@ -84,7 +84,7 @@ func TestGitCommitsAgentDebugFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := NewAuthenticationHandler(login, identity, st, &fakeTeamMemberStore{}, &fakeApprovalStore{}, runner, discardLogger(), handlerTestConfig(time.Minute))
+	h, err := NewAuthenticationHandler(login, identity, st, &fakeTeamMemberStore{}, &fakeApprovalStore{}, &fakeApprovalDecisionRunner{}, runner, discardLogger(), handlerTestConfig(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
