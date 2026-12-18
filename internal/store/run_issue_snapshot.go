@@ -57,7 +57,9 @@ const issueSnapshotSQL = `
 	       coalesce(r.error_code,''),coalesce(r.error_stage,''),coalesce(r.error_op,''),
 	       r.prompt_tokens,r.completion_tokens,r.total_tokens,
 	       r.assistant_message_id,r.analysis_summary,m.content,
-	       (u.role='user' and r.document_answer is null) is true,
+	       (u.role='user' and r.document_answer is null) is true,u.content,
+	       r.async_contract_version,r.async_deadline_at,r.async_profile_hash,
+	       r.async_input_hash,r.async_dispatch_status,
 	       (m.role='assistant' and m.sequence>u.sequence) is true,
 	       a.approval_id,a.idempotency_key,a.run_id,
 	       coalesce(a.requester_user_id,''),coalesce(a.approver_user_id,''),
@@ -127,6 +129,10 @@ func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id stri
 	var prompt, completion, total, count *int64
 	var assistant, summary, answer, approvalID, key, toolID *string
 	var userOK, assistantOK bool
+	var userContent *string
+	var asyncContractVersion *int
+	var asyncDeadline *time.Time
+	var asyncProfileHash, asyncInputHash, asyncDispatchStatus *string
 	var toolOK *bool
 	var call ToolCall
 	// 在同一快照读取原申请、审批、目标和执行结果，避免把并发提交前后的记录拼成一次结论。
@@ -134,7 +140,9 @@ func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id stri
 		&r.ID, &r.ConversationID, &r.UserMessageID, &r.RequestID, &r.Status, &r.Model, &r.Mode,
 		&r.CreatedAt, &r.FinishedAt, &r.ApproverUserID, &r.DraftDeadlineAt, &r.ExecutionVersion,
 		&r.ErrorCode, &r.ErrorStage, &r.ErrorOp, &prompt, &completion, &total,
-		&assistant, &summary, &answer, &userOK, &assistantOK,
+		&assistant, &summary, &answer, &userOK, &userContent,
+		&asyncContractVersion, &asyncDeadline, &asyncProfileHash, &asyncInputHash, &asyncDispatchStatus,
+		&assistantOK,
 		&approvalID, &key, &a.RunID, &a.RequesterUserID, &a.ApproverUserID,
 		&a.OperationID, &a.ToolName, &a.ToolVersion, &a.TargetKind, &a.RequireAbsent, &a.IssueID,
 		&a.Title, &a.Description, &a.Kind, &a.InitialStatus, &a.Assignee, &a.BindingHash, &a.Status,
@@ -146,12 +154,23 @@ func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id stri
 	if err != nil {
 		return nil, createIssueError(ctx, "read workflow snapshot", err)
 	}
+	asyncSnapshot, err := asyncSnapshotFromColumns(r.Status, r.CreatedAt, asyncContractVersion,
+		asyncDeadline, asyncProfileHash, asyncInputHash, asyncDispatchStatus)
+	if err != nil {
+		return nil, err
+	}
+	r.Async = asyncSnapshot
 	// 先检查原用户消息和执行版本，再按落库状态核实完成时间、失败码及用量是否完整。
 	if !userOK || r.ExecutionVersion != 1 || r.DraftDeadlineAt == nil || r.ApproverUserID == owner ||
 		!validTeamMemberID(r.ApproverUserID) || !workflowRunID.MatchString(r.ID) {
 		return nil, ErrInvalidApprovalData
 	}
-	unfinished := r.Status == RunStatusRunning || r.Status == RunStatusWaitingApproval || r.Status == RunStatusPendingVerification
+	if r.Async != nil && (userContent == nil ||
+		asyncInputHashForStored(tenant, owner, r.ConversationID, r.Mode, r.ApproverUserID, *userContent) != r.Async.InputHash) {
+		return nil, ErrInvalidAsyncRunData
+	}
+	unfinished := r.Status == RunStatusQueued || r.Status == RunStatusRunning ||
+		r.Status == RunStatusWaitingApproval || r.Status == RunStatusPendingVerification
 	if unfinished != (r.FinishedAt == nil) || (r.Status == RunStatusFailed || r.Status == RunStatusCanceled) != (r.ErrorCode != "") ||
 		r.FinishedAt != nil && r.FinishedAt.Before(r.CreatedAt) {
 		return nil, ErrInvalidApprovalData
@@ -183,7 +202,7 @@ func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id stri
 			return nil, err
 		}
 		e.approval = &a
-	} else if r.Status != RunStatusRunning && r.Status != RunStatusNeedInput &&
+	} else if r.Status != RunStatusQueued && r.Status != RunStatusRunning && r.Status != RunStatusNeedInput &&
 		r.Status != RunStatusFailed && r.Status != RunStatusCanceled ||
 		r.ErrorCode == "APPROVAL_REJECTED" || r.ErrorCode == "APPROVAL_EXPIRED" ||
 		r.ErrorCode == "ISSUE_EXECUTION_PRECONDITION_FAILED" || r.ErrorCode == issueWriteNotCommitted {

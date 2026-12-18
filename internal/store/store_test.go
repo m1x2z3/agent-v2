@@ -229,7 +229,7 @@ func TestMigrateRequiresStore(t *testing.T) {
 }
 
 // 完整升级的预期版本独立于嵌入目录；部分升级和回滚仍断言各自的历史版本。
-const expectedMigrationCount = 13
+const expectedMigrationCount = 14
 
 func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	files, err := migrationFS()
@@ -243,6 +243,12 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	}
 	if len(migrations) != expectedMigrationCount {
 		t.Fatalf("embedded migrations = %d, want %d", len(migrations), expectedMigrationCount)
+	}
+	if migrations[13].version != 14 || migrations[13].name != "0014_async_runs.sql" ||
+		!strings.Contains(migrations[13].sql, "async_contract_version") ||
+		!strings.Contains(migrations[13].sql, "tool_calls_queued_guard") ||
+		!strings.Contains(migrations[13].sql, "create or replace function check_workflow_pair()") {
+		t.Fatal("第十四项迁移必须创建异步 Run 快照并保护 queued 的工作流组合")
 	}
 	// 新迁移必须更新原有的延迟校验函数，不能删掉历史触发器的检查。
 	if migrations[12].version != 13 || migrations[12].name != "0013_run_reconciliation.sql" ||

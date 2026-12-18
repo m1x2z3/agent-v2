@@ -12,14 +12,15 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// RunStatus 是 Run 的状态。本阶段只创建 running，收尾状态属于第 4 阶段。
+// RunStatus 是 Run 的持久化状态。
 type RunStatus string
 
 // RunStatusRunning 表示 Run 已创建、尚未执行完成。
 const RunStatusRunning RunStatus = "running"
 
-// 其余终态由第 4 阶段的收尾流程写入。
 const (
+	// RunStatusQueued 表示异步 Run 已提交数据库，但尚未领取或投递确认。
+	RunStatusQueued              RunStatus = "queued"
 	RunStatusSucceeded           RunStatus = "succeeded"
 	RunStatusFailed              RunStatus = "failed"
 	RunStatusCanceled            RunStatus = "canceled"
@@ -73,6 +74,7 @@ type Run struct {
 	DraftDeadlineAt    *time.Time
 	ExecutionVersion   int
 	Approval           *RunApproval
+	Async              *AsyncExecutionSnapshot
 	CreatedAt          time.Time
 	FinishedAt         *time.Time
 }
@@ -214,8 +216,7 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (out Run, c
 		return Run{}, false, storeOpError(opCtx, "start run")
 	}
 	if found {
-		if existing.ConversationID == params.ConversationID && existingQuestion == params.Question &&
-			existing.Mode == params.Mode && existing.ApproverUserID == params.ApproverUserID {
+		if existing.Status != RunStatusQueued && sameRunRequest(existing, params, existingQuestion) {
 			// 同会话 + 同问题 + 同模式才是同一个逻辑请求的重试：返回原 Run，零写入。
 			// 这里只做了只读查询，defer 会把空事务回滚。
 			return existing, false, nil
@@ -366,21 +367,25 @@ func (s *Store) replayAfterConflict(ctx context.Context, params StartRunParams) 
 		return Run{}, false, errors.New("store: start run failed")
 	}
 	if existing.ConversationID == params.ConversationID && existingQuestion == params.Question &&
-		existing.Mode == mode && existing.ApproverUserID == params.ApproverUserID {
+		existing.Status != RunStatusQueued && sameRunRequest(existing, params, existingQuestion) {
 		return existing, false, nil
 	}
 	return Run{}, false, ErrIdempotencyConflict
 }
 
-// findRunByKey 按 tenant + 幂等键查找已有 Run，并 JOIN 出用户消息内容用于比较问题。
+// findRunByKey 按 tenant + 用户 + 幂等键查找已有 Run，并读出重放比较所需的绑定快照。
 func findRunByKey(ctx context.Context, q rowQuerier, tenantID, userID, idempotencyKey string) (Run, string, bool, error) {
 	var run Run
 	var status string
 	var question string
+	var draftDeadlineAt *time.Time
+	var executionVersion *int
 
+	// 只按租户、创建者和幂等键读取；用户消息原文只用于事务内的精确重放比较。
 	err := q.QueryRow(ctx, `
 		select r.id, r.conversation_id, r.user_message_id, r.request_id, r.status, r.model, r.mode,
-		       coalesce(r.approver_user_id, ''), r.created_at, m.content
+		       coalesce(r.approver_user_id, ''), r.draft_deadline_at, r.execution_version,
+		       r.created_at, m.content
 		from agent_runs r
 		join messages m
 		  on m.tenant_id = r.tenant_id
@@ -388,7 +393,8 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, userID, idempoten
 		 and m.id = r.user_message_id
 		where r.tenant_id = $1 and r.created_by = $2 and r.idempotency_key = $3`,
 		tenantID, userID, idempotencyKey,
-	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID, &status, &run.Model, &run.Mode, &run.ApproverUserID, &run.CreatedAt, &question)
+	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID, &status, &run.Model, &run.Mode,
+		&run.ApproverUserID, &draftDeadlineAt, &executionVersion, &run.CreatedAt, &question)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, "", false, nil
 	}
@@ -396,8 +402,21 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, userID, idempoten
 		return Run{}, "", false, err
 	}
 
+	// 将 Workflow 字段恢复到内部模型；异步快照由异步入口在确认 queued 后单独读取。
 	run.Status = RunStatus(status)
+	run.DraftDeadlineAt = draftDeadlineAt
+	if executionVersion != nil {
+		run.ExecutionVersion = *executionVersion
+	}
 	return run, question, true, nil
+}
+
+// sameRunRequest 比较幂等重放的业务绑定，不比较新候选 ID、模型或服务端预算。
+func sameRunRequest(existing Run, params StartRunParams, question string) bool {
+	return existing.ConversationID == params.ConversationID &&
+		question == params.Question &&
+		existing.Mode == params.Mode &&
+		existing.ApproverUserID == params.ApproverUserID
 }
 
 // isIdempotencyConflict 判断错误是否来自幂等键唯一约束。
@@ -430,7 +449,7 @@ func lockRunApplicants(ctx context.Context, tx pgx.Tx, p StartRunParams, replay 
 		}
 	}
 	ids := []string{p.UserID}
-	if !replay {
+	if !replay && p.Mode == RunModeCreateIssue {
 		ids = append(ids, p.ApproverUserID)
 	}
 	actors, err := lockApprovalActors(ctx, tx, p.TenantID, ids...)
@@ -440,8 +459,12 @@ func lockRunApplicants(ctx context.Context, tx pgx.Tx, p StartRunParams, replay 
 	return actors, actors[p.UserID].requireRequester()
 }
 
-// validateStartRun 校验并规范化入参；错误只含字段名，不回显值。
-func validateStartRun(params StartRunParams) (StartRunParams, error) {
+// normalizeRunStartParams 校验并规范化同步、异步入口共用的 Run 字段。
+//
+// 它不校验 ParentDeadline：该字段只属于同步 create_issue 草拟预算，
+// 异步任务使用自己的服务端预算和凭证到期时间。
+func normalizeRunStartParams(params StartRunParams) (StartRunParams, error) {
+	// 先统一模式和可修剪文本，确保同步、异步入口对同一个请求得到同一规范化值。
 	mode, err := normalizeRunMode(params.Mode)
 	if err != nil {
 		return params, err
@@ -458,6 +481,7 @@ func validateStartRun(params StartRunParams) (StartRunParams, error) {
 	params.Model = strings.TrimSpace(params.Model)
 	params.Question = strings.TrimSpace(params.Question)
 
+	// 公共标识和模型名只做字段级合法性校验，错误只暴露字段名，不回显业务内容。
 	textFields := []struct {
 		name  string
 		value string
@@ -484,6 +508,9 @@ func validateStartRun(params StartRunParams) (StartRunParams, error) {
 	if !validIdempotencyKey(params.IdempotencyKey) {
 		return params, invalidInput("idempotency_key")
 	}
+
+	// create_issue 的候选人和 Run ID 属于两种入口共用的业务绑定；
+	// ParentDeadline 留给同步校验，避免异步任务继承 HTTP 请求期限。
 	if params.Mode == RunModeCreateIssue {
 		if !workflowRunID.MatchString(params.RunID) {
 			return params, invalidInput("run_id")
@@ -491,11 +518,21 @@ func validateStartRun(params StartRunParams) (StartRunParams, error) {
 		if !validTeamMemberID(params.ApproverUserID) || params.ApproverUserID == params.UserID {
 			return params, invalidInput("approver_user_id")
 		}
-		if params.ParentDeadline.IsZero() {
-			return params, invalidInput("parent_deadline")
-		}
 	} else if params.ApproverUserID != "" {
 		return params, invalidInput("approver_user_id")
+	}
+	return params, nil
+}
+
+// validateStartRun 校验同步 Run 的公共字段和 create_issue 父请求期限。
+// 异步入口复用 normalizeRunStartParams，不会把 HTTP 请求期限带入持久任务。
+func validateStartRun(params StartRunParams) (StartRunParams, error) {
+	params, err := normalizeRunStartParams(params)
+	if err != nil {
+		return params, err
+	}
+	if params.Mode == RunModeCreateIssue && params.ParentDeadline.IsZero() {
+		return params, invalidInput("parent_deadline")
 	}
 	return params, nil
 }
@@ -547,39 +584,47 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	var promptTokens, completionTokens, totalTokens *int64
 	var status string
 	var result RunResult
-	var answer string
+	var answer *string
 	var documentAnswer []byte
 
 	var executionVersion *int
+	var assistantMessageID, analysisSummary *string
+	var errorCode, errorStage, errorOp *string
+	var userRole, userContent *string
+	var asyncContractVersion *int
+	var asyncDeadline *time.Time
+	var asyncProfileHash, asyncInputHash, asyncDispatchStatus *string
 	err := s.pool.QueryRow(opCtx, `
 		select r.id, r.conversation_id, r.user_message_id,
-		       coalesce(r.assistant_message_id, ''),
+		       r.assistant_message_id,
 		       r.request_id, r.status, r.model, r.mode, r.document_answer,
-		       coalesce(r.analysis_summary, ''),
-		       coalesce(r.error_code, ''),
-		       coalesce(r.error_stage, ''),
-		       coalesce(r.error_op, ''),
+		       r.analysis_summary, r.error_code, r.error_stage, r.error_op,
 		       r.prompt_tokens, r.completion_tokens, r.total_tokens,
 		       coalesce(r.approver_user_id, ''), r.draft_deadline_at, r.execution_version,
-		       r.created_at, r.finished_at,
-		       coalesce(m.content, '')
+		       r.created_at, r.finished_at, m.content, u.role, u.content,
+		       r.async_contract_version, r.async_deadline_at, r.async_profile_hash,
+		       r.async_input_hash, r.async_dispatch_status
 		from agent_runs r
 		left join messages m
 		  on m.tenant_id = r.tenant_id
 		 and m.conversation_id = r.conversation_id
 		 and m.id = r.assistant_message_id
+		left join messages u
+		  on u.tenant_id = r.tenant_id
+		 and u.conversation_id = r.conversation_id
+		 and u.id = r.user_message_id
 		where r.tenant_id = $1 and r.id = $2 and r.created_by = $3`,
 		tenantID, runID, userID,
 	).Scan(
 		&result.Run.ID, &result.Run.ConversationID, &result.Run.UserMessageID,
-		&result.Run.AssistantMessageID,
+		&assistantMessageID,
 		&result.Run.RequestID, &status, &result.Run.Model, &result.Run.Mode, &documentAnswer,
-		&result.Run.AnalysisSummary,
-		&result.Run.ErrorCode, &result.Run.ErrorStage, &result.Run.ErrorOp,
+		&analysisSummary, &errorCode, &errorStage, &errorOp,
 		&promptTokens, &completionTokens, &totalTokens,
 		&result.Run.ApproverUserID, &result.Run.DraftDeadlineAt, &executionVersion,
 		&result.Run.CreatedAt, &result.Run.FinishedAt,
-		&answer,
+		&answer, &userRole, &userContent,
+		&asyncContractVersion, &asyncDeadline, &asyncProfileHash, &asyncInputHash, &asyncDispatchStatus,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RunResult{}, ErrRunNotFound
@@ -589,6 +634,18 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 		return RunResult{}, runSnapshotError(storeOpError(opCtx, "get run"))
 	}
 	result.Run.Status = RunStatus(status)
+	result.Run.AssistantMessageID = stringValue(assistantMessageID)
+	result.Run.AnalysisSummary = stringValue(analysisSummary)
+	result.Run.ErrorCode = stringValue(errorCode)
+	result.Run.ErrorStage = stringValue(errorStage)
+	result.Run.ErrorOp = stringValue(errorOp)
+	result.Answer = stringValue(answer)
+	asyncSnapshot, err := asyncSnapshotFromColumns(result.Run.Status, result.Run.CreatedAt, asyncContractVersion,
+		asyncDeadline, asyncProfileHash, asyncInputHash, asyncDispatchStatus)
+	if err != nil {
+		return RunResult{}, err
+	}
+	result.Run.Async = asyncSnapshot
 	if result.Run.Mode == RunModeCreateIssue {
 		// 此处只做模式分流，不能拼接两次读取的字段。完整证据由同一条语句重新取得。
 		snapshot, err := s.getIssueRun(opCtx, tenantID, userID, runID)
@@ -596,6 +653,19 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	}
 	if executionVersion != nil || result.Run.ApproverUserID != "" || result.Run.DraftDeadlineAt != nil {
 		return RunResult{}, ErrInvalidApprovalData
+	}
+	if result.Run.Async != nil {
+		if userRole == nil || MessageRole(*userRole) != MessageRoleUser || userContent == nil ||
+			asyncInputHashForStored(tenantID, userID, result.Run.ConversationID,
+				result.Run.Mode, result.Run.ApproverUserID, *userContent) != result.Run.Async.InputHash {
+			return RunResult{}, ErrInvalidAsyncRunData
+		}
+		if result.Run.Status == RunStatusQueued &&
+			(assistantMessageID != nil || analysisSummary != nil || errorCode != nil ||
+				errorStage != nil || errorOp != nil || answer != nil ||
+				promptTokens != nil || completionTokens != nil || totalTokens != nil) {
+			return RunResult{}, ErrInvalidAsyncRunData
+		}
 	}
 	// 只读已存快照；即使文档已更新，也不能用新检索结果替换历史引用。
 	result.Run.DocumentAnswer, err = decodeRunDocumentAnswer(result.Run.Mode, result.Run.Status, documentAnswer)
@@ -623,7 +693,6 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 		return RunResult{}, errors.New("store: get run failed")
 	}
 
-	result.Answer = answer
 	if result.Run.Status != RunStatusSucceeded {
 		return result, nil
 	}
@@ -634,6 +703,13 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	}
 	result.ToolCalls = toolCalls
 	return result, nil
+}
+
+func stringValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }
 
 // deriveRunStatus 用数据库时钟派生草拟/审批超时，不写回数据库。

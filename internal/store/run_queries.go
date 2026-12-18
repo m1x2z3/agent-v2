@@ -110,7 +110,9 @@ func readRunPage(opCtx context.Context, q interface {
 		       coalesce(r.approver_user_id, ''), r.draft_deadline_at,
 		       r.created_at, r.finished_at,
 		       a.approval_id, a.status, a.created_at, a.expires_at, clock_timestamp(),
-		       coalesce(r.error_stage, ''), coalesce(r.error_op, '')
+		       coalesce(r.error_stage, ''), coalesce(r.error_op, ''),
+		       r.async_contract_version, r.async_deadline_at, r.async_profile_hash,
+		       r.async_input_hash, r.async_dispatch_status
 		from agent_runs r
 		left join approvals a
 		  on a.run_id is not null and array[a.tenant_id,a.run_id]=array[r.tenant_id,r.id]
@@ -137,14 +139,23 @@ func readRunPage(opCtx context.Context, q interface {
 		var approvalCreated, approvalExpires *time.Time
 		var now time.Time
 		var stage, op string
+		var contractVersion *int
+		var asyncDeadline *time.Time
+		var profileHash, inputHash, dispatchStatus *string
 		if err := rows.Scan(&run.ID, &status, &run.Mode, &run.Model, &run.ErrorCode,
 			&run.ApproverUserID, &draftDeadline, &run.CreatedAt, &run.FinishedAt,
-			&approvalID, &approvalStatus, &approvalCreated, &approvalExpires, &now, &stage, &op); err != nil {
+			&approvalID, &approvalStatus, &approvalCreated, &approvalExpires, &now, &stage, &op,
+			&contractVersion, &asyncDeadline, &profileHash, &inputHash, &dispatchStatus); err != nil {
 			return nil, storeOpError(opCtx, "list runs")
 		}
 		run.Status = RunStatus(status)
+		asyncSnapshot, err := asyncSnapshotFromColumns(run.Status, run.CreatedAt, contractVersion,
+			asyncDeadline, profileHash, inputHash, dispatchStatus)
+		if err != nil {
+			return nil, err
+		}
 		full := Run{Status: run.Status, Mode: run.Mode, ErrorCode: run.ErrorCode, ErrorStage: stage, ErrorOp: op,
-			DraftDeadlineAt: draftDeadline, CreatedAt: run.CreatedAt, FinishedAt: run.FinishedAt}
+			DraftDeadlineAt: draftDeadline, CreatedAt: run.CreatedAt, FinishedAt: run.FinishedAt, Async: asyncSnapshot}
 		// 列表在派生过期前使用同一行的数据库时钟校验实际终态，不逐条查询详情。
 		if approvalID != nil {
 			if approvalStatus == nil || approvalCreated == nil || approvalExpires == nil || draftDeadline == nil ||
