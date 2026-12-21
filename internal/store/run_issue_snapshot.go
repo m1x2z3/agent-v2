@@ -59,7 +59,8 @@ const issueSnapshotSQL = `
 	       r.assistant_message_id,r.analysis_summary,m.content,
 	       (u.role='user' and r.document_answer is null) is true,u.content,
 	       r.async_contract_version,r.async_deadline_at,r.async_profile_hash,
-	       r.async_input_hash,r.async_dispatch_status,
+	       r.async_input_hash,r.async_dispatch_status,r.async_stream_id,
+	       r.async_dispatch_attempted_at,r.async_published_at,
 	       (m.role='assistant' and m.sequence>u.sequence) is true,
 	       a.approval_id,a.idempotency_key,a.run_id,
 	       coalesce(a.requester_user_id,''),coalesce(a.approver_user_id,''),
@@ -132,7 +133,8 @@ func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id stri
 	var userContent *string
 	var asyncContractVersion *int
 	var asyncDeadline *time.Time
-	var asyncProfileHash, asyncInputHash, asyncDispatchStatus *string
+	var asyncProfileHash, asyncInputHash, asyncDispatchStatus, asyncStreamID *string
+	var asyncAttemptedAt, asyncPublishedAt *time.Time
 	var toolOK *bool
 	var call ToolCall
 	// 在同一快照读取原申请、审批、目标和执行结果，避免把并发提交前后的记录拼成一次结论。
@@ -142,6 +144,7 @@ func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id stri
 		&r.ErrorCode, &r.ErrorStage, &r.ErrorOp, &prompt, &completion, &total,
 		&assistant, &summary, &answer, &userOK, &userContent,
 		&asyncContractVersion, &asyncDeadline, &asyncProfileHash, &asyncInputHash, &asyncDispatchStatus,
+		&asyncStreamID, &asyncAttemptedAt, &asyncPublishedAt,
 		&assistantOK,
 		&approvalID, &key, &a.RunID, &a.RequesterUserID, &a.ApproverUserID,
 		&a.OperationID, &a.ToolName, &a.ToolVersion, &a.TargetKind, &a.RequireAbsent, &a.IssueID,
@@ -155,7 +158,8 @@ func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id stri
 		return nil, createIssueError(ctx, "read workflow snapshot", err)
 	}
 	asyncSnapshot, err := asyncSnapshotFromColumns(r.Status, r.CreatedAt, asyncContractVersion,
-		asyncDeadline, asyncProfileHash, asyncInputHash, asyncDispatchStatus)
+		asyncDeadline, asyncProfileHash, asyncInputHash, asyncDispatchStatus,
+		asyncStreamID, asyncAttemptedAt, asyncPublishedAt)
 	if err != nil {
 		return nil, err
 	}

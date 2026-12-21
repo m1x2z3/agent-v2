@@ -593,7 +593,8 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	var userRole, userContent *string
 	var asyncContractVersion *int
 	var asyncDeadline *time.Time
-	var asyncProfileHash, asyncInputHash, asyncDispatchStatus *string
+	var asyncProfileHash, asyncInputHash, asyncDispatchStatus, asyncStreamID *string
+	var asyncAttemptedAt, asyncPublishedAt *time.Time
 	err := s.pool.QueryRow(opCtx, `
 		select r.id, r.conversation_id, r.user_message_id,
 		       r.assistant_message_id,
@@ -603,7 +604,8 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 		       coalesce(r.approver_user_id, ''), r.draft_deadline_at, r.execution_version,
 		       r.created_at, r.finished_at, m.content, u.role, u.content,
 		       r.async_contract_version, r.async_deadline_at, r.async_profile_hash,
-		       r.async_input_hash, r.async_dispatch_status
+		       r.async_input_hash, r.async_dispatch_status, r.async_stream_id,
+		       r.async_dispatch_attempted_at, r.async_published_at
 		from agent_runs r
 		left join messages m
 		  on m.tenant_id = r.tenant_id
@@ -625,6 +627,7 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 		&result.Run.CreatedAt, &result.Run.FinishedAt,
 		&answer, &userRole, &userContent,
 		&asyncContractVersion, &asyncDeadline, &asyncProfileHash, &asyncInputHash, &asyncDispatchStatus,
+		&asyncStreamID, &asyncAttemptedAt, &asyncPublishedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RunResult{}, ErrRunNotFound
@@ -641,7 +644,8 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	result.Run.ErrorOp = stringValue(errorOp)
 	result.Answer = stringValue(answer)
 	asyncSnapshot, err := asyncSnapshotFromColumns(result.Run.Status, result.Run.CreatedAt, asyncContractVersion,
-		asyncDeadline, asyncProfileHash, asyncInputHash, asyncDispatchStatus)
+		asyncDeadline, asyncProfileHash, asyncInputHash, asyncDispatchStatus,
+		asyncStreamID, asyncAttemptedAt, asyncPublishedAt)
 	if err != nil {
 		return RunResult{}, err
 	}

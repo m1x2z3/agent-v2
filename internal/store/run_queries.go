@@ -112,7 +112,8 @@ func readRunPage(opCtx context.Context, q interface {
 		       a.approval_id, a.status, a.created_at, a.expires_at, clock_timestamp(),
 		       coalesce(r.error_stage, ''), coalesce(r.error_op, ''),
 		       r.async_contract_version, r.async_deadline_at, r.async_profile_hash,
-		       r.async_input_hash, r.async_dispatch_status
+		       r.async_input_hash, r.async_dispatch_status, r.async_stream_id,
+		       r.async_dispatch_attempted_at, r.async_published_at
 		from agent_runs r
 		left join approvals a
 		  on a.run_id is not null and array[a.tenant_id,a.run_id]=array[r.tenant_id,r.id]
@@ -141,16 +142,18 @@ func readRunPage(opCtx context.Context, q interface {
 		var stage, op string
 		var contractVersion *int
 		var asyncDeadline *time.Time
-		var profileHash, inputHash, dispatchStatus *string
+		var profileHash, inputHash, dispatchStatus, streamID *string
+		var attemptedAt, publishedAt *time.Time
 		if err := rows.Scan(&run.ID, &status, &run.Mode, &run.Model, &run.ErrorCode,
 			&run.ApproverUserID, &draftDeadline, &run.CreatedAt, &run.FinishedAt,
 			&approvalID, &approvalStatus, &approvalCreated, &approvalExpires, &now, &stage, &op,
-			&contractVersion, &asyncDeadline, &profileHash, &inputHash, &dispatchStatus); err != nil {
+			&contractVersion, &asyncDeadline, &profileHash, &inputHash, &dispatchStatus,
+			&streamID, &attemptedAt, &publishedAt); err != nil {
 			return nil, storeOpError(opCtx, "list runs")
 		}
 		run.Status = RunStatus(status)
 		asyncSnapshot, err := asyncSnapshotFromColumns(run.Status, run.CreatedAt, contractVersion,
-			asyncDeadline, profileHash, inputHash, dispatchStatus)
+			asyncDeadline, profileHash, inputHash, dispatchStatus, streamID, attemptedAt, publishedAt)
 		if err != nil {
 			return nil, err
 		}

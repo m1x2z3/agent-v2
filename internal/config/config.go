@@ -44,6 +44,12 @@ const (
 	envEmbeddingDigest     = "EMBEDDING_MODEL_DIGEST"
 	envEmbeddingDimensions = "EMBEDDING_DIMENSIONS"
 	envEmbeddingTimeout    = "EMBEDDING_TIMEOUT"
+
+	envRedisAddr     = "REDIS_ADDR"
+	envRedisPassword = "REDIS_PASSWORD"
+	envRedisDB       = "REDIS_DB"
+	envRedisStream   = "REDIS_STREAM"
+	envRedisTimeout  = "REDIS_TIMEOUT"
 )
 
 // 代码默认值，与 .env.example 保持一致。
@@ -76,6 +82,11 @@ const (
 	defaultEmbeddingDigest     = "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab"
 	defaultEmbeddingDimensions = 1024
 	defaultEmbeddingTimeout    = 60 * time.Second
+
+	defaultRedisAddr    = "127.0.0.1:6379"
+	defaultRedisStream  = "agent-v2:async-runs"
+	defaultRedisDB      = int32(0)
+	defaultRedisTimeout = 5 * time.Second
 )
 
 // dotenvFile 是相对当前工作目录查找的可选配置文件。
@@ -120,6 +131,8 @@ type Config struct {
 	// Embedding 供 embedding-smoke、文档导入器与检索器使用，不在服务启动时探测 Ollama。
 	// 依赖方向为 config -> embedding，客户端不反向读取配置。
 	Embedding embedding.Config
+	// Redis 只描述异步 Publisher 所需的连接参数；Load 不创建客户端、不 Ping Redis。
+	Redis RedisConfig
 }
 
 // Load 读取并校验配置。它只读取配置，不启动监听器：
@@ -206,6 +219,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	redisConfig, err := loadRedisConfig(dotenvValues)
+	if err != nil {
+		return Config{}, err
+	}
 
 	return Config{
 		HTTPAddr:                     httpAddr,
@@ -239,6 +256,7 @@ func Load() (Config, error) {
 			Dimensions: int(embeddingDimensions),
 			Timeout:    embeddingTimeout,
 		},
+		Redis: redisConfig,
 	}, nil
 }
 

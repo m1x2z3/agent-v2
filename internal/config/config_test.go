@@ -70,6 +70,7 @@ func clearConfigEnv(t *testing.T) {
 		envEmbeddingDimensions, envEmbeddingTimeout, envDocumentImportTimeout, envDocumentSearchTimeout,
 		envDocumentModelAccessAllowlist, envIssueModelAccessAllowlist,
 		envErrorLogSearchTimeout, envErrorLogModelAccess,
+		envRedisAddr, envRedisPassword, envRedisDB, envRedisStream, envRedisTimeout,
 	} {
 		unsetEnv(t, key)
 	}
@@ -113,6 +114,12 @@ func defaultConfig() Config {
 			Dimensions: 1024,
 			Timeout:    60 * time.Second,
 		},
+		Redis: RedisConfig{
+			Addr:    defaultRedisAddr,
+			DB:      int(defaultRedisDB),
+			Stream:  defaultRedisStream,
+			Timeout: defaultRedisTimeout,
+		},
 	}
 }
 
@@ -127,6 +134,37 @@ func TestLoadUsesDefaults(t *testing.T) {
 
 	if want := defaultConfig(); got != want {
 		t.Fatalf("Load() = %+v, want %+v", got, want)
+	}
+}
+
+func TestRedisConfigBoundariesAndRedaction(t *testing.T) {
+	valid := map[string]string{
+		envRedisAddr: "127.0.0.1:6380", envRedisPassword: "private-password",
+		envRedisDB: "15", envRedisStream: "agent-v2:test", envRedisTimeout: "2s",
+	}
+	got, err := loadRedisConfig(valid)
+	if err != nil || got.Addr != "127.0.0.1:6380" || got.DB != 15 ||
+		got.Stream != "agent-v2:test" || got.Timeout != 2*time.Second ||
+		got.Password != "private-password" {
+		t.Fatalf("loadRedisConfig() = %+v, %v", got, err)
+	}
+	formatted := fmt.Sprintf("%v %+v %#v", got, got, got)
+	if strings.Contains(formatted, "private-password") {
+		t.Fatalf("RedisConfig formatting leaked password: %s", formatted)
+	}
+
+	for name, values := range map[string]map[string]string{
+		"missing port": {envRedisAddr: "127.0.0.1"},
+		"URL":          {envRedisAddr: "redis://127.0.0.1:6379"},
+		"bad DB":       {envRedisDB: "16"},
+		"bad stream":   {envRedisStream: "agent-v2\nstream"},
+		"bad timeout":  {envRedisTimeout: "0s"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := loadRedisConfig(values); err == nil {
+				t.Fatal("loadRedisConfig() error = nil, want validation error")
+			}
+		})
 	}
 }
 

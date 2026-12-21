@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,11 +29,16 @@ var (
 
 // AsyncDispatchStatus 是异步任务的投递事实状态。
 //
-// 本阶段只定义数据库受理后的 pending；Redis 投递状态由后续阶段追加，
-// 不能把 pending 当作已发布或 Worker 已领取。
+// pending 表示数据库已受理但尚未确认 Redis 投递；它不代表已发布或 Worker 已领取。
 type AsyncDispatchStatus string
 
-const AsyncDispatchStatusPending AsyncDispatchStatus = "pending"
+const (
+	AsyncDispatchStatusPending   AsyncDispatchStatus = "pending"
+	AsyncDispatchStatusPublished AsyncDispatchStatus = "published"
+	AsyncDispatchStatusUnknown   AsyncDispatchStatus = "unknown"
+)
+
+var asyncStreamIDPattern = regexp.MustCompile(`^[0-9]+-[0-9]+$`)
 
 // AsyncExecutionParams 是可信服务端为异步 Run 提供的执行期限和配置指纹。
 //
@@ -56,6 +62,9 @@ type AsyncExecutionSnapshot struct {
 	ProfileHash     string
 	InputHash       string
 	DispatchStatus  AsyncDispatchStatus
+	StreamID        string
+	AttemptedAt     *time.Time
+	PublishedAt     *time.Time
 }
 
 func (AsyncExecutionSnapshot) String() string {
@@ -310,18 +319,20 @@ func (s *Store) replayAsyncAfterConflict(ctx context.Context, params StartRunPar
 func loadAsyncSnapshot(ctx context.Context, q rowQuerier, tenantID, runID string) (*AsyncExecutionSnapshot, error) {
 	var contractVersion *int
 	var deadlineAt *time.Time
-	var profileHash, inputHash, dispatchStatus *string
+	var profileHash, inputHash, dispatchStatus, streamID *string
+	var attemptedAt, publishedAt *time.Time
 	var status string
 	var createdAt time.Time
 	// 读回五个异步字段并和状态、创建时间一起核对，避免把损坏快照交给上层。
 	err := q.QueryRow(ctx, `
 		select async_contract_version, async_deadline_at, async_profile_hash,
-		       async_input_hash, async_dispatch_status, status, created_at
+		       async_input_hash, async_dispatch_status, async_stream_id,
+		       async_dispatch_attempted_at, async_published_at, status, created_at
 		from agent_runs
 		where tenant_id=$1 and id=$2`,
 		tenantID, runID,
 	).Scan(&contractVersion, &deadlineAt, &profileHash,
-		&inputHash, &dispatchStatus, &status, &createdAt)
+		&inputHash, &dispatchStatus, &streamID, &attemptedAt, &publishedAt, &status, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrRunNotFound
 	}
@@ -329,7 +340,7 @@ func loadAsyncSnapshot(ctx context.Context, q rowQuerier, tenantID, runID string
 		return nil, storeOpError(ctx, "read async run")
 	}
 	return asyncSnapshotFromColumns(RunStatus(status), createdAt, contractVersion, deadlineAt,
-		profileHash, inputHash, dispatchStatus)
+		profileHash, inputHash, dispatchStatus, streamID, attemptedAt, publishedAt)
 }
 
 func ensureAsyncCredentialActive(ctx context.Context, q interface {
@@ -422,7 +433,24 @@ func asyncInputHashForStored(tenantID, userID, conversationID string, mode RunMo
 
 // asyncSnapshotFromColumns 校验异步五列必须整套出现，并且只能绑定 queued Run。
 func asyncSnapshotFromColumns(status RunStatus, createdAt time.Time, contractVersion *int,
-	deadlineAt *time.Time, profileHash, inputHash, dispatchStatus *string) (*AsyncExecutionSnapshot, error) {
+	deadlineAt *time.Time, profileHash, inputHash, dispatchStatus *string, extras ...any) (*AsyncExecutionSnapshot, error) {
+	var streamID *string
+	var attemptedAt, publishedAt *time.Time
+	if len(extras) != 0 {
+		var ok bool
+		streamID, ok = extras[0].(*string)
+		if !ok || len(extras) != 3 {
+			return nil, ErrInvalidAsyncRunData
+		}
+		attemptedAt, ok = extras[1].(*time.Time)
+		if !ok {
+			return nil, ErrInvalidAsyncRunData
+		}
+		publishedAt, ok = extras[2].(*time.Time)
+		if !ok {
+			return nil, ErrInvalidAsyncRunData
+		}
+	}
 	// 先统计五个字段是否整套出现；全空只对同步 Run 合法，queued 不能缺少快照。
 	present := 0
 	if contractVersion != nil {
@@ -446,12 +474,19 @@ func asyncSnapshotFromColumns(status RunStatus, createdAt time.Time, contractVer
 		}
 		return nil, nil
 	}
-	// 再校验版本、期限、摘要格式和投递状态，阻止损坏或半更新的快照进入执行/查询链路。
+	// 再校验版本、期限、摘要格式和投递事实，阻止损坏或半更新的快照进入执行/查询链路。
 	if present != 5 || status != RunStatusQueued || contractVersion == nil ||
 		*contractVersion != asyncContractVersion || deadlineAt == nil || !deadlineAt.After(createdAt) ||
 		profileHash == nil || !validAsyncHash(*profileHash) ||
 		inputHash == nil || !validAsyncHash(*inputHash) ||
-		dispatchStatus == nil || AsyncDispatchStatus(*dispatchStatus) != AsyncDispatchStatusPending {
+		dispatchStatus == nil {
+		return nil, ErrInvalidAsyncRunData
+	}
+	state := AsyncPublishState{
+		Status: AsyncDispatchStatus(*dispatchStatus), StreamID: stringValue(streamID),
+		AttemptedAt: attemptedAt, PublishedAt: publishedAt,
+	}
+	if !validAsyncPublishState(state) {
 		return nil, ErrInvalidAsyncRunData
 	}
 	// 返回只读快照副本，并统一期限时区；调用方不能据此修改数据库事实。
@@ -461,6 +496,9 @@ func asyncSnapshotFromColumns(status RunStatus, createdAt time.Time, contractVer
 		ProfileHash:     *profileHash,
 		InputHash:       *inputHash,
 		DispatchStatus:  AsyncDispatchStatus(*dispatchStatus),
+		StreamID:        state.StreamID,
+		AttemptedAt:     cloneTimePtr(attemptedAt),
+		PublishedAt:     cloneTimePtr(publishedAt),
 	}, nil
 }
 

@@ -229,7 +229,7 @@ func TestMigrateRequiresStore(t *testing.T) {
 }
 
 // 完整升级的预期版本独立于嵌入目录；部分升级和回滚仍断言各自的历史版本。
-const expectedMigrationCount = 14
+const expectedMigrationCount = 15
 
 func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	files, err := migrationFS()
@@ -243,6 +243,11 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	}
 	if len(migrations) != expectedMigrationCount {
 		t.Fatalf("embedded migrations = %d, want %d", len(migrations), expectedMigrationCount)
+	}
+	if migrations[14].version != 15 || migrations[14].name != "0015_async_dispatch.sql" ||
+		!strings.Contains(migrations[14].sql, "async_dispatch_attempted_at") ||
+		!strings.Contains(migrations[14].sql, "async_published_at") {
+		t.Fatal("第十五项迁移必须保护异步投递尝试和 published/unknown 事实")
 	}
 	if migrations[13].version != 14 || migrations[13].name != "0014_async_runs.sql" ||
 		!strings.Contains(migrations[13].sql, "async_contract_version") ||
