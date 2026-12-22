@@ -47,15 +47,17 @@ const (
 	envEmbeddingDimensions = "EMBEDDING_DIMENSIONS"
 	envEmbeddingTimeout    = "EMBEDDING_TIMEOUT"
 
-	envRedisAddr        = "REDIS_ADDR"
-	envRedisPassword    = "REDIS_PASSWORD"
-	envRedisDB          = "REDIS_DB"
-	envRedisStream      = "REDIS_STREAM"
-	envRedisTimeout     = "REDIS_TIMEOUT"
-	envAsyncWorkerGroup = "ASYNC_WORKER_GROUP"
-	envAsyncWorkerName  = "ASYNC_WORKER_NAME"
-	envAsyncWorkerBlock = "ASYNC_WORKER_BLOCK"
-	envAsyncWorkerBatch = "ASYNC_WORKER_BATCH"
+	envRedisAddr                  = "REDIS_ADDR"
+	envRedisPassword              = "REDIS_PASSWORD"
+	envRedisDB                    = "REDIS_DB"
+	envRedisStream                = "REDIS_STREAM"
+	envRedisTimeout               = "REDIS_TIMEOUT"
+	envAsyncWorkerGroup           = "ASYNC_WORKER_GROUP"
+	envAsyncWorkerName            = "ASYNC_WORKER_NAME"
+	envAsyncWorkerBlock           = "ASYNC_WORKER_BLOCK"
+	envAsyncWorkerBatch           = "ASYNC_WORKER_BATCH"
+	envAsyncRecoveryIdleThreshold = "ASYNC_RECOVERY_PENDING_IDLE"
+	envAsyncRecoveryPendingLimit  = "ASYNC_RECOVERY_PENDING_LIMIT"
 )
 
 // 代码默认值，与 .env.example 保持一致。
@@ -91,13 +93,15 @@ const (
 	defaultEmbeddingDimensions = 1024
 	defaultEmbeddingTimeout    = 60 * time.Second
 
-	defaultRedisAddr        = "127.0.0.1:6379"
-	defaultRedisStream      = "agent-v2:async-runs"
-	defaultRedisDB          = int32(0)
-	defaultRedisTimeout     = 5 * time.Second
-	defaultAsyncWorkerGroup = "agent-v2:async-workers"
-	defaultAsyncWorkerBlock = 5 * time.Second
-	defaultAsyncWorkerBatch = 1
+	defaultRedisAddr                  = "127.0.0.1:6379"
+	defaultRedisStream                = "agent-v2:async-runs"
+	defaultRedisDB                    = int32(0)
+	defaultRedisTimeout               = 5 * time.Second
+	defaultAsyncWorkerGroup           = "agent-v2:async-workers"
+	defaultAsyncWorkerBlock           = 5 * time.Second
+	defaultAsyncWorkerBatch           = 1
+	defaultAsyncRecoveryIdleThreshold = time.Minute
+	defaultAsyncRecoveryPendingLimit  = 1000
 )
 
 // dotenvFile 是相对当前工作目录查找的可选配置文件。

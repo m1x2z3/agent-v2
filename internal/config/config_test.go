@@ -72,6 +72,7 @@ func clearConfigEnv(t *testing.T) {
 		envErrorLogSearchTimeout, envErrorLogModelAccess,
 		envRedisAddr, envRedisPassword, envRedisDB, envRedisStream, envRedisTimeout,
 		envAsyncWorkerGroup, envAsyncWorkerName, envAsyncWorkerBlock, envAsyncWorkerBatch,
+		envAsyncRecoveryIdleThreshold, envAsyncRecoveryPendingLimit,
 		envAsyncTaskBudget, envAsyncProfileVersion,
 	} {
 		unsetEnv(t, key)
@@ -117,13 +118,15 @@ func defaultConfig() Config {
 			Timeout:    60 * time.Second,
 		},
 		Redis: RedisConfig{
-			Addr:        defaultRedisAddr,
-			DB:          int(defaultRedisDB),
-			Stream:      defaultRedisStream,
-			Timeout:     defaultRedisTimeout,
-			WorkerGroup: defaultAsyncWorkerGroup,
-			WorkerBlock: defaultAsyncWorkerBlock,
-			WorkerBatch: defaultAsyncWorkerBatch,
+			Addr:                  defaultRedisAddr,
+			DB:                    int(defaultRedisDB),
+			Stream:                defaultRedisStream,
+			Timeout:               defaultRedisTimeout,
+			WorkerGroup:           defaultAsyncWorkerGroup,
+			WorkerBlock:           defaultAsyncWorkerBlock,
+			WorkerBatch:           defaultAsyncWorkerBatch,
+			RecoveryIdleThreshold: defaultAsyncRecoveryIdleThreshold,
+			RecoveryPendingLimit:  defaultAsyncRecoveryPendingLimit,
 		},
 	}
 }
@@ -168,6 +171,33 @@ func TestRedisConfigBoundariesAndRedaction(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if _, err := loadRedisConfig(values); err == nil {
 				t.Fatal("loadRedisConfig() error = nil, want validation error")
+			}
+		})
+	}
+}
+
+func TestRecoveryConfigBoundaries(t *testing.T) {
+	got, err := loadRedisConfig(map[string]string{
+		envAsyncRecoveryIdleThreshold: "2m",
+		envAsyncRecoveryPendingLimit:  "25",
+	})
+	if err != nil || got.RecoveryIdleThreshold != 2*time.Minute || got.RecoveryPendingLimit != 25 {
+		t.Fatalf("loadRedisConfig() recovery values = %+v, %v", got, err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		values map[string]string
+	}{
+		{name: "idle zero", values: map[string]string{envAsyncRecoveryIdleThreshold: "0s"}},
+		{name: "idle negative", values: map[string]string{envAsyncRecoveryIdleThreshold: "-1s"}},
+		{name: "limit zero", values: map[string]string{envAsyncRecoveryPendingLimit: "0"}},
+		{name: "limit too large", values: map[string]string{envAsyncRecoveryPendingLimit: "1001"}},
+		{name: "limit invalid", values: map[string]string{envAsyncRecoveryPendingLimit: "private-value"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := loadRedisConfig(tc.values); err == nil {
+				t.Fatal("recovery configuration accepted an invalid value")
 			}
 		})
 	}

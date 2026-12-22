@@ -31,6 +31,9 @@ var (
 	ErrConsumerRead    = errors.New("queue: consumer read failed")
 	ErrConsumerAck     = errors.New("queue: consumer ack failed")
 	ErrConsumerPending = errors.New("queue: consumer pending query failed")
+	ErrRecoveryMarker  = errors.New("queue: recovery publication marker read failed")
+	ErrRecoveryEntry   = errors.New("queue: recovery stream entry read failed")
+	ErrRecoveryPending = errors.New("queue: recovery pending query failed")
 )
 
 // NewRedisClient 根据配置创建 Redis 客户端，但不连接 Redis。
@@ -125,6 +128,80 @@ func (c *RedisClient) PendingSummary(ctx context.Context, stream, group string) 
 	return RedisPendingSummary{Count: pending.Count}, nil
 }
 
+// GetPublicationMarker 只按固定 tenant/run 规则读取发布标记，不接受调用方注入 Redis key。
+// marker 缺失通过 found=false 返回；非法 marker 交给恢复服务按冲突证据处理。
+func (c *RedisClient) GetPublicationMarker(ctx context.Context, tenantID, runID string) (string, bool, error) {
+	if !c.ready() || !validRecoveryLocator(tenantID) || !validRecoveryLocator(runID) {
+		return "", false, ErrRecoveryMarker
+	}
+	marker, err := c.client.Get(ctx, publicationKey(tenantID, runID)).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, ErrRecoveryMarker
+	}
+	return marker, true, nil
+}
+
+// ReadStreamEntry 只读取固定 Stream 中指定 ID 的一条消息，并保留原始字段顺序。
+// 读取结果交给 DecodeConsumerEntry 校验，适配层不执行 ACK 或 Worker 逻辑。
+func (c *RedisClient) ReadStreamEntry(ctx context.Context, stream, id string) (RedisStreamMessage, bool, error) {
+	if !c.ready() || !validRecoveryStream(stream) || validateStreamID(id) != nil {
+		return RedisStreamMessage{}, false, ErrRecoveryEntry
+	}
+	raw, err := c.client.Do(ctx, "XRANGE", stream, id, id, "COUNT", 2).Result()
+	if errors.Is(err, redis.Nil) {
+		return RedisStreamMessage{}, false, nil
+	}
+	if err != nil {
+		return RedisStreamMessage{}, false, ErrRecoveryEntry
+	}
+	messages, err := decodeRedisRangeReply(raw)
+	if err != nil {
+		return RedisStreamMessage{}, false, ErrRecoveryEntry
+	}
+	if len(messages) == 0 {
+		return RedisStreamMessage{}, false, nil
+	}
+	if len(messages) != 1 || messages[0].ID != id {
+		return RedisStreamMessage{}, false, ErrRecoveryEntry
+	}
+	return messages[0], true, nil
+}
+
+// ListPendingMessages 只读取 Consumer Group 的 Pending 元数据，不下载消息正文、不领取消息。
+func (c *RedisClient) ListPendingMessages(ctx context.Context, stream, group string, limit int) ([]RedisPendingMessage, error) {
+	if !c.ready() || !validRecoveryStream(stream) || !validRecoveryGroup(group) ||
+		limit <= 0 || limit > maxRecoveryPendingLimit {
+		return nil, ErrRecoveryPending
+	}
+	pending, err := c.client.XPendingExt(ctx, &redis.XPendingExtArgs{
+		Stream: stream,
+		Group:  group,
+		Start:  "-",
+		End:    "+",
+		Count:  int64(limit),
+	}).Result()
+	if err != nil {
+		return nil, ErrRecoveryPending
+	}
+	out := make([]RedisPendingMessage, 0, len(pending))
+	for _, item := range pending {
+		if validateStreamID(item.ID) != nil || !validRecoveryConsumer(item.Consumer) ||
+			item.Idle < 0 || item.RetryCount < 0 {
+			return nil, ErrRecoveryPending
+		}
+		out = append(out, RedisPendingMessage{
+			StreamID:   item.ID,
+			Consumer:   item.Consumer,
+			Idle:       item.Idle,
+			Deliveries: item.RetryCount,
+		})
+	}
+	return out, nil
+}
+
 // Close 释放客户端内部资源；未建立连接时也可安全调用。
 func (c *RedisClient) Close() error {
 	if !c.ready() {
@@ -146,6 +223,16 @@ type RedisStreamField struct {
 type RedisPendingSummary struct {
 	Count int64
 }
+
+// RedisPendingMessage 是恢复扫描使用的 Pending 安全摘要，不包含消息正文。
+type RedisPendingMessage struct {
+	StreamID   string
+	Consumer   string
+	Idle       time.Duration
+	Deliveries int64
+}
+
+const maxRecoveryPendingLimit = 1000
 
 func decodeRedisStreamReply(raw interface{}) ([]RedisStreamMessage, error) {
 	streams, ok := raw.([]interface{})
@@ -190,6 +277,39 @@ func decodeRedisStreamReply(raw interface{}) ([]RedisStreamMessage, error) {
 	return messages, nil
 }
 
+func decodeRedisRangeReply(raw interface{}) ([]RedisStreamMessage, error) {
+	rawMessages, ok := raw.([]interface{})
+	if !ok {
+		return nil, ErrRecoveryEntry
+	}
+	messages := make([]RedisStreamMessage, 0, len(rawMessages))
+	for _, rawMessage := range rawMessages {
+		messageParts, ok := rawMessage.([]interface{})
+		if !ok || len(messageParts) != 2 {
+			return nil, ErrRecoveryEntry
+		}
+		id, ok := redisText(messageParts[0])
+		if !ok {
+			return nil, ErrRecoveryEntry
+		}
+		rawFields, ok := messageParts[1].([]interface{})
+		if !ok || len(rawFields)%2 != 0 {
+			return nil, ErrRecoveryEntry
+		}
+		fields := make([]RedisStreamField, 0, len(rawFields)/2)
+		for i := 0; i < len(rawFields); i += 2 {
+			key, keyOK := redisText(rawFields[i])
+			value, valueOK := redisText(rawFields[i+1])
+			if !keyOK || !valueOK {
+				return nil, ErrRecoveryEntry
+			}
+			fields = append(fields, RedisStreamField{Key: key, Value: value})
+		}
+		messages = append(messages, RedisStreamMessage{ID: id, Fields: fields})
+	}
+	return messages, nil
+}
+
 func redisText(value interface{}) (string, bool) {
 	switch value := value.(type) {
 	case string:
@@ -199,4 +319,20 @@ func redisText(value interface{}) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+func validRecoveryLocator(value string) bool {
+	return value != "" && len(value) <= 256 && visibleConsumerText(value)
+}
+
+func validRecoveryStream(value string) bool {
+	return validRecoveryLocator(value)
+}
+
+func validRecoveryGroup(value string) bool {
+	return validRecoveryLocator(value)
+}
+
+func validRecoveryConsumer(value string) bool {
+	return validRecoveryLocator(value)
 }

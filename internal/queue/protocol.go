@@ -94,3 +94,12 @@ func (e StreamEnvelope) Validate() error {
 type RedisScriptClient interface {
 	Eval(ctx context.Context, script string, keys []string, args ...any) (string, error)
 }
+
+// RecoveryRedis 是恢复核对使用的最小 Redis 边界，只读取固定发布标记、
+// Stream entry 和 Consumer Group Pending 摘要，不提供任意 Redis 命令。
+type RecoveryRedis interface {
+	GetPublicationMarker(context.Context, string, string) (string, bool, error)
+	ReadStreamEntry(context.Context, string, string) (RedisStreamMessage, bool, error)
+	ListPendingMessages(context.Context, string, string, int) ([]RedisPendingMessage, error)
+	AckConsumerMessage(context.Context, string, string, string) (bool, error)
+}

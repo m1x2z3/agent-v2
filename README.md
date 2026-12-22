@@ -129,6 +129,8 @@ Content-Type: application/json
 | `DATABASE_URL` | `postgres://agent_v2:agent_v2_local@127.0.0.1:5432/agent_v2?sslmode=disable` | 连接串；连接或迁移失败会导致服务在监听端口前退出。真实 DSN 只放本地 `.env`，不提交 |
 | `DATABASE_TIMEOUT` | `10s` | 数据库操作与迁移上限；核对事务从取连接到提交共用一次预算，不能超过整请求剩余时间；必须大于 0 |
 | `DATABASE_MAX_CONNS` | `10` | 连接池最大连接数，必须为正整数 |
+| `ASYNC_RECOVERY_PENDING_IDLE` | `1m` | `async-recovery scan` 识别 `running + Pending` 的最小空闲时间 |
+| `ASYNC_RECOVERY_PENDING_LIMIT` | `1000` | `async-recovery` 单次读取 Pending 摘要的上限，范围 1～1000 |
 
 连接串不会出现在错误信息或日志里（`String`/`GoString` 只显示是否设置）。
 
@@ -156,6 +158,21 @@ HTTP_ADDR=127.0.0.1:18081 env -u GOROOT "$GO" run ./cmd/server
 已有 `.env` 中的 `HTTP_ADDR=:8080` 等旧通配地址现在会在连接数据库之前报错；请改为数字回环地址，或用上面的进程环境变量覆盖。程序不会自动改写已有 `.env`，也不会将非法地址悄悄替换为默认值。该校验属于共用的配置加载流程，读取同一配置的本机 CLI 也需要有效的 `HTTP_ADDR`。
 
 Duration 解析失败或不大于 0 时，进程输出错误并以非零状态退出；错误只指出环境变量名，不回显配置值。
+
+### 异步故障恢复维护命令
+
+`cmd/async-recovery` 是可信本机维护入口，不接受业务 Token，不自动执行数据库迁移，也不提供未知结果重试、`running` 接管、强制成功或强制失败。
+
+```bash
+GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
+env -u GOROOT "$GO" run ./cmd/async-recovery scan
+env -u GOROOT "$GO" run ./cmd/async-recovery reconcile -tenant-id <tenant-id> -run-id <run-id>
+env -u GOROOT "$GO" run ./cmd/async-recovery inspect -tenant-id <tenant-id> -run-id <run-id>
+env -u GOROOT "$GO" run ./cmd/async-recovery publish-unattempted -tenant-id <tenant-id> -run-id <run-id>
+env -u GOROOT "$GO" run ./cmd/async-recovery ack-terminal -tenant-id <tenant-id> -run-id <run-id>
+```
+
+`scan` 只读取 Pending 和 Stream 证据并记录固定故障分类；`reconcile` 只在完整 Redis 正向证据下补写 `published`；`publish-unattempted` 仅允许未写入 `attempted_at` 的 `queued + pending` Run 投递一次；`ack-terminal` 仅在数据库终态和消息绑定完整时补 ACK。命令输出不包含问题正文、模型输出、工具数据、凭证、DSN 或 Redis 原始诊断。
 
 ### JWT 配置
 

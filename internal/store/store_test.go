@@ -229,7 +229,7 @@ func TestMigrateRequiresStore(t *testing.T) {
 }
 
 // 完整升级的预期版本独立于嵌入目录；部分升级和回滚仍断言各自的历史版本。
-const expectedMigrationCount = 17
+const expectedMigrationCount = 18
 
 func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	files, err := migrationFS()
@@ -243,6 +243,11 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	}
 	if len(migrations) != expectedMigrationCount {
 		t.Fatalf("embedded migrations = %d, want %d", len(migrations), expectedMigrationCount)
+	}
+	if migrations[17].version != 18 || migrations[17].name != "0018_async_recovery.sql" ||
+		!strings.Contains(migrations[17].sql, "create table async_recovery_cases") ||
+		!strings.Contains(migrations[17].sql, "async_recovery_kind_valid") {
+		t.Fatal("第十八项迁移必须创建受约束的异步恢复记录表")
 	}
 	if migrations[16].version != 17 || migrations[16].name != "0017_async_api_cancel.sql" ||
 		!strings.Contains(migrations[16].sql, "queued") ||

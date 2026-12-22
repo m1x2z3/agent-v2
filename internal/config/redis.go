@@ -19,15 +19,17 @@ const (
 //
 // 密码只保存在内存配置中，不能进入日志、错误文本或格式化输出。
 type RedisConfig struct {
-	Addr        string
-	Password    string
-	DB          int
-	Stream      string
-	Timeout     time.Duration
-	WorkerGroup string
-	WorkerName  string
-	WorkerBlock time.Duration
-	WorkerBatch int
+	Addr                  string
+	Password              string
+	DB                    int
+	Stream                string
+	Timeout               time.Duration
+	WorkerGroup           string
+	WorkerName            string
+	WorkerBlock           time.Duration
+	WorkerBatch           int
+	RecoveryIdleThreshold time.Duration
+	RecoveryPendingLimit  int
 }
 
 func (RedisConfig) String() string   { return "config.RedisConfig{redacted}" }
@@ -76,18 +78,30 @@ func loadRedisConfig(values map[string]string) (RedisConfig, error) {
 	if batch != 1 {
 		return RedisConfig{}, errors.New("config: ASYNC_WORKER_BATCH must be 1")
 	}
+	recoveryIdleThreshold, err := durationValue(envAsyncRecoveryIdleThreshold, values, defaultAsyncRecoveryIdleThreshold)
+	if err != nil {
+		return RedisConfig{}, err
+	}
+	recoveryPendingLimit, err := positiveIntValue(envAsyncRecoveryPendingLimit, values, defaultAsyncRecoveryPendingLimit)
+	if err != nil || recoveryPendingLimit > maxRecoveryPendingLimit {
+		return RedisConfig{}, fmt.Errorf("config: %s must be between 1 and %d", envAsyncRecoveryPendingLimit, maxRecoveryPendingLimit)
+	}
 	return RedisConfig{
-		Addr:        addr,
-		Password:    stringValue(envRedisPassword, values, ""),
-		DB:          int(db),
-		Stream:      stream,
-		Timeout:     timeout,
-		WorkerGroup: group,
-		WorkerName:  name,
-		WorkerBlock: block,
-		WorkerBatch: batch,
+		Addr:                  addr,
+		Password:              stringValue(envRedisPassword, values, ""),
+		DB:                    int(db),
+		Stream:                stream,
+		Timeout:               timeout,
+		WorkerGroup:           group,
+		WorkerName:            name,
+		WorkerBlock:           block,
+		WorkerBatch:           batch,
+		RecoveryIdleThreshold: recoveryIdleThreshold,
+		RecoveryPendingLimit:  recoveryPendingLimit,
 	}, nil
 }
+
+const maxRecoveryPendingLimit = 1000
 
 // validateAsyncWorkerName 只接受可见 ASCII，避免 Consumer 名称携带控制字符或日志换行。
 func validateAsyncWorkerName(name string) error {
