@@ -71,6 +71,7 @@ func clearConfigEnv(t *testing.T) {
 		envDocumentModelAccessAllowlist, envIssueModelAccessAllowlist,
 		envErrorLogSearchTimeout, envErrorLogModelAccess,
 		envRedisAddr, envRedisPassword, envRedisDB, envRedisStream, envRedisTimeout,
+		envAsyncWorkerGroup, envAsyncWorkerName, envAsyncWorkerBlock, envAsyncWorkerBatch,
 	} {
 		unsetEnv(t, key)
 	}
@@ -115,10 +116,13 @@ func defaultConfig() Config {
 			Timeout:    60 * time.Second,
 		},
 		Redis: RedisConfig{
-			Addr:    defaultRedisAddr,
-			DB:      int(defaultRedisDB),
-			Stream:  defaultRedisStream,
-			Timeout: defaultRedisTimeout,
+			Addr:        defaultRedisAddr,
+			DB:          int(defaultRedisDB),
+			Stream:      defaultRedisStream,
+			Timeout:     defaultRedisTimeout,
+			WorkerGroup: defaultAsyncWorkerGroup,
+			WorkerBlock: defaultAsyncWorkerBlock,
+			WorkerBatch: defaultAsyncWorkerBatch,
 		},
 	}
 }

@@ -107,6 +107,24 @@ func (s *IdentityService) Recheck(ctx context.Context) (CurrentIdentity, error) 
 	return s.readCurrentIdentity(ctx, trusted.UserID, trusted.Membership.TenantID, trusted.ExpiresAt)
 }
 
+// RecheckBoundIdentity 按 Worker 已从数据库锁定的用户和团队复查当前身份。
+// 它不读取 Stream 身份字段、不验签、不保存凭证，并把任务期限作为本次后台执行边界。
+func (s *IdentityService) RecheckBoundIdentity(ctx context.Context, userID, tenantID string, executionDeadline time.Time) (CurrentIdentity, error) {
+	if s == nil || s.store == nil {
+		return CurrentIdentity{}, ErrIdentityService
+	}
+	if ctx == nil {
+		return CurrentIdentity{}, ErrIdentityContext
+	}
+	if err := ctx.Err(); err != nil {
+		return CurrentIdentity{}, err
+	}
+	if executionDeadline.IsZero() {
+		return CurrentIdentity{}, ErrInvalidCurrentIdentity
+	}
+	return s.readCurrentIdentity(ctx, userID, tenantID, executionDeadline)
+}
+
 func (s *IdentityService) readCurrentIdentity(ctx context.Context, userID, tenantID string, expiresAt time.Time) (CurrentIdentity, error) {
 	// 两条路径均只接受格式有效的身份键；验签依赖返回坏数据时按内部故障拒绝。
 	// 不修剪 ID、不切换团队，也不使用 local 或其他成员关系兜底。
