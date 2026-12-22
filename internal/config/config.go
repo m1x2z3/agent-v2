@@ -27,6 +27,8 @@ const (
 	envHTTPReadHeaderTimeout = "HTTP_READ_HEADER_TIMEOUT"
 	envHTTPShutdownTimeout   = "HTTP_SHUTDOWN_TIMEOUT"
 	envAgentRequestTimeout   = "AGENT_REQUEST_TIMEOUT"
+	envAsyncTaskBudget       = "ASYNC_TASK_BUDGET"
+	envAsyncProfileVersion   = "ASYNC_PROFILE_VERSION"
 	envDocumentImportTimeout = "DOCUMENT_IMPORT_TIMEOUT"
 	envDocumentSearchTimeout = "DOCUMENT_SEARCH_TIMEOUT"
 
@@ -69,6 +71,8 @@ const (
 	// defaultAgentRequestTimeout 覆盖 Agent 理论最坏路径：10 次模型调用 × 30s
 	// 加上 6 次检索 × 90s 约为 14m，这里留出调度与本地处理的余量。
 	defaultAgentRequestTimeout   = 15 * time.Minute
+	defaultAsyncTaskBudget       = 15 * time.Minute
+	defaultAsyncProfileVersion   = AsyncProfileVersion
 	defaultDocumentImportTimeout = 5 * time.Minute
 	defaultDocumentSearchTimeout = 90 * time.Second
 
@@ -167,6 +171,9 @@ func Load() (Config, error) {
 
 	agentRequestTimeout, err := durationValue(envAgentRequestTimeout, dotenvValues, defaultAgentRequestTimeout)
 	if err != nil {
+		return Config{}, err
+	}
+	if _, err := loadAsyncConfig(dotenvValues); err != nil {
 		return Config{}, err
 	}
 	documentImportTimeout, err := durationValue(envDocumentImportTimeout, dotenvValues, defaultDocumentImportTimeout)

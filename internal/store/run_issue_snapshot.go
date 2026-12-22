@@ -157,7 +157,7 @@ func readIssueEvidence(ctx context.Context, q rowQuerier, tenant, owner, id stri
 	if err != nil {
 		return nil, createIssueError(ctx, "read workflow snapshot", err)
 	}
-	asyncSnapshot, err := asyncSnapshotFromColumns(r.Status, r.CreatedAt, asyncContractVersion,
+	asyncSnapshot, err := asyncSnapshotFromColumnsForRead(r.Status, r.CreatedAt, asyncContractVersion,
 		asyncDeadline, asyncProfileHash, asyncInputHash, asyncDispatchStatus,
 		asyncStreamID, asyncAttemptedAt, asyncPublishedAt)
 	if err != nil {

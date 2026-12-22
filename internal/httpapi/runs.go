@@ -37,7 +37,15 @@ type runRequest struct {
 	Question       json.RawMessage `json:"question"`
 	Mode           json.RawMessage `json:"mode"`
 	ApproverUserID json.RawMessage `json:"approver_user_id"`
+	Execution      json.RawMessage `json:"execution"`
 }
+
+type runExecution string
+
+const (
+	runExecutionSync  runExecution = "sync"
+	runExecutionAsync runExecution = "async"
+)
 
 // issueDraftRunStore 是 create_issue 专用能力；由 *store.Store 实现，旧 Fake 不必实现。
 type issueDraftRunStore interface {
@@ -90,6 +98,110 @@ type runResponse struct {
 	DocumentAnswer     *documentAnswerResponse `json:"document_answer,omitempty"`
 	Approval           *runApprovalResponse    `json:"approval,omitempty"`
 	IssueID            string                  `json:"issue_id,omitempty"`
+	Async              *asyncRunResponse       `json:"async,omitempty"`
+}
+
+// asyncRunResponse 只暴露客户端需要的投递状态和截止时间。
+//
+// profile/input 摘要、发布尝试时间和 Stream ID 均属于内部事实，不进入 HTTP 响应。
+type asyncRunResponse struct {
+	DispatchStatus string    `json:"dispatch_status"`
+	DeadlineAt     time.Time `json:"deadline_at"`
+}
+
+// parseRunExecution 严格解析异步开关：缺省等同 sync，只有两个小写字符串合法。
+func parseRunExecution(raw json.RawMessage) (runExecution, *requestProblem) {
+	if len(raw) == 0 {
+		return runExecutionSync, nil
+	}
+	if isJSONNull(raw) {
+		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "execution must be sync or async"}
+	}
+	var execution string
+	if json.Unmarshal(raw, &execution) != nil {
+		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "execution must be sync or async"}
+	}
+	switch runExecution(execution) {
+	case runExecutionSync, runExecutionAsync:
+		return runExecution(execution), nil
+	default:
+		return "", &requestProblem{status: http.StatusBadRequest, code: codeInvalidRequest, message: "execution must be sync or async"}
+	}
+}
+
+// handleCancelRun 取消当前用户仍处于 queued 的异步 Run，并返回取消后的安全快照。
+//
+// 请求不带正文和查询参数；Store 在事务内再次核对租户、成员、所有者、异步绑定和状态，
+// 只有成功提交 canceled 终态后才返回 200。
+func (h *Handler) handleCancelRun(scope *requestScope, r *http.Request, runID string) {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 {
+		scope.state.code = codeInvalidRequest
+		writeError(scope.recorder, http.StatusBadRequest, scope.requestID, runID,
+			codeInvalidRequest, "cancel request must not have a body or query")
+		return
+	}
+	scope.state.runID = runID
+	identity, ok := scope.requireIdentity()
+	if !ok {
+		return
+	}
+	cancelStore, ok := h.store.(asyncCancelStore)
+	if !ok {
+		scope.state.code = codeAsyncNotReady
+		writeError(scope.recorder, http.StatusServiceUnavailable, scope.requestID, runID,
+			codeAsyncNotReady, "async run cancellation is not ready")
+		return
+	}
+	run, err := cancelStore.CancelAsyncRun(scope.ctx, store.CancelAsyncRunParams{
+		TenantID: identity.Membership.TenantID, UserID: identity.UserID, RunID: runID,
+	})
+	if err != nil {
+		scope.state.err = err
+		switch {
+		case errors.Is(err, context.Canceled):
+			scope.state.code = codeRequestCanceled
+		case errors.Is(err, context.DeadlineExceeded):
+			scope.state.code = codeRequestTimeout
+			writeError(scope.recorder, http.StatusGatewayTimeout, scope.requestID, runID,
+				codeRequestTimeout, "the request timed out")
+		case errors.Is(err, store.ErrRunNotFound):
+			scope.state.code = codeRunNotFound
+			writeError(scope.recorder, http.StatusNotFound, scope.requestID, runID,
+				codeRunNotFound, "run not found")
+		case errors.Is(err, store.ErrAsyncRunNotCancellable):
+			scope.state.code = codeAsyncRunNotCancellable
+			writeError(scope.recorder, http.StatusConflict, scope.requestID, runID,
+				codeAsyncRunNotCancellable, "async run cannot be canceled")
+		case errors.Is(err, store.ErrInvalidInput):
+			scope.state.code = codeInvalidRequest
+			writeError(scope.recorder, http.StatusBadRequest, scope.requestID, runID,
+				codeInvalidRequest, "invalid request")
+		case errors.Is(err, store.ErrTeamMemberOperatorUnauthenticated):
+			scope.state.code = codeUnauthenticated
+			scope.recorder.Header().Set("WWW-Authenticate", "Bearer")
+			writeError(scope.recorder, http.StatusUnauthorized, scope.requestID, runID,
+				codeUnauthenticated, "authentication required")
+		case errors.Is(err, store.ErrTeamMemberTenantAccessDenied):
+			scope.state.code = codeTenantAccessDenied
+			writeError(scope.recorder, http.StatusForbidden, scope.requestID, runID,
+				codeTenantAccessDenied, "tenant access denied")
+		case errors.Is(err, store.ErrTeamMemberPermissionDenied):
+			scope.state.code = codePermissionDenied
+			writeError(scope.recorder, http.StatusForbidden, scope.requestID, runID,
+				codePermissionDenied, "permission denied")
+		case errors.Is(err, store.ErrRunCommitUnknown):
+			scope.state.code = codeRunCommitUnknown
+			writeError(scope.recorder, http.StatusInternalServerError, scope.requestID, runID,
+				codeRunCommitUnknown, "run outcome is unknown; check the run status")
+		default:
+			scope.state.code = codeInternalError
+			writeError(scope.recorder, http.StatusInternalServerError, scope.requestID, runID,
+				codeInternalError, "could not cancel the run")
+		}
+		return
+	}
+	writeJSON(scope.recorder, http.StatusOK, runResponseFromResult(scope.requestID, false,
+		store.RunResult{Run: run}))
 }
 
 // question 解析必填的 question：必须是 string、去空白后非空、≤4000 runes、无 NUL。
@@ -192,6 +304,11 @@ func (h *Handler) handleCreateRun(scope *requestScope, r *http.Request, conversa
 		h.writePersistenceProblem(w, r, state, requestID, problem, true)
 		return
 	}
+	execution, problem := parseRunExecution(payload.Execution)
+	if problem != nil {
+		h.writePersistenceProblem(w, r, state, requestID, problem, true)
+		return
+	}
 	// 检查自审和申请权限：写申请必须由另一名有资格的人审批。
 	if mode == store.RunModeCreateIssue {
 		if r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.Header.Values(idempotencyKeyHeader)) != 1 {
@@ -209,6 +326,11 @@ func (h *Handler) handleCreateRun(scope *requestScope, r *http.Request, conversa
 			scope.writeAuthenticationError(err, auth.LoginResult{})
 			return
 		}
+	}
+	if execution == runExecutionAsync {
+		// 异步分支只负责受理和投递；模型执行由 Worker 读取 queued Run 后完成。
+		h.handleAsyncCreateRun(scope, identity, conversationID, idempotencyKey, question, mode, approverUserID)
+		return
 	}
 	// 检查模型是否已配置：无模型时不创建必然失败的 Run。
 	if h.agent == nil {
@@ -565,6 +687,7 @@ func runResponseFromFinish(
 		CreatedAt:          finished.CreatedAt,
 		FinishedAt:         finished.FinishedAt,
 	}
+	response.Async = asyncRunResponseOf(finished.Async)
 	response.setDocumentAnswer(finished)
 	return response
 }
@@ -591,6 +714,7 @@ func runResponseFromResult(requestID string, created bool, result store.RunResul
 		CreatedAt:          result.Run.CreatedAt,
 		FinishedAt:         result.Run.FinishedAt,
 	}
+	response.Async = asyncRunResponseOf(result.Run.Async)
 	if result.Run.Mode == store.RunModeCreateIssue {
 		response.Mode = string(result.Run.Mode)
 		if result.Run.Status == store.RunStatusSucceeded {
@@ -603,6 +727,17 @@ func runResponseFromResult(requestID string, created bool, result store.RunResul
 	}
 	response.setDocumentAnswer(result.Run)
 	return response
+}
+
+// asyncRunResponseOf 把持久化的异步快照压缩成安全的 HTTP 投影。
+func asyncRunResponseOf(snapshot *store.AsyncExecutionSnapshot) *asyncRunResponse {
+	if snapshot == nil {
+		return nil
+	}
+	return &asyncRunResponse{
+		DispatchStatus: string(snapshot.DispatchStatus),
+		DeadlineAt:     snapshot.DeadlineAt.UTC(),
+	}
 }
 
 // 首次响应、GET 和重放都以 Store 返回的模式与快照为准；auto 不新增响应字段。

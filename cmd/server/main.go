@@ -23,6 +23,7 @@ import (
 	"agent-v2/internal/httpapi"
 	"agent-v2/internal/llm"
 	"agent-v2/internal/mcpclient"
+	"agent-v2/internal/queue"
 	"agent-v2/internal/store"
 	"agent-v2/internal/tool"
 )
@@ -97,6 +98,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	asyncConfig, err := config.LoadAsyncConfig()
+	if err != nil {
+		return err
+	}
 	// 认证服务器必须显式加载签名配置；缺失或非法时在连库/迁移前拒绝，
 	// 不能退回仅健康检查模式，更不能提供默认密钥或关闭认证开关。
 	jwtConfig, err := config.LoadJWT()
@@ -157,12 +162,28 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Redis 客户端只在这里构造，不 Ping；Redis 暂时不可用不能阻断同步 HTTP 服务启动。
+	redisClient := queue.NewRedisClient(cfg.Redis)
+	defer redisClient.Close()
+	asyncPublisher, err := queue.NewPublisher(storeDB, redisClient, cfg.Redis.Stream)
+	if err != nil {
+		logger.Warn("async publisher is not ready", "effect", "execution=async returns ASYNC_NOT_READY")
+		asyncPublisher = nil
+	}
+	asyncProfile, err := config.NewAsyncProfileProvider(asyncConfig.ProfileVersion, cfg.LLM.Model)
+	if err != nil {
+		return err
+	}
 	handler, err := httpapi.NewAuthenticationHandler(login, identity, storeDB, storeDB, storeDB, approvalDecisions, agentRunner, logger,
 		httpapi.HandlerConfig{
 			AgentRequestTimeout: cfg.AgentRequestTimeout,
 			// 持久化请求复用文档检索预算作为上限，均远小于整请求预算。
-			PersistenceTimeout: cfg.DocumentSearchTimeout,
-			RunModel:           cfg.LLM.Model,
+			PersistenceTimeout:   cfg.DocumentSearchTimeout,
+			RunModel:             cfg.LLM.Model,
+			AsyncTaskBudget:      asyncConfig.TaskBudget,
+			AsyncProfileVersion:  asyncConfig.ProfileVersion,
+			AsyncPublisher:       asyncPublisher,
+			AsyncProfileProvider: asyncProfile,
 		})
 	if err != nil {
 		return err

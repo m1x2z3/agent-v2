@@ -72,6 +72,7 @@ func clearConfigEnv(t *testing.T) {
 		envErrorLogSearchTimeout, envErrorLogModelAccess,
 		envRedisAddr, envRedisPassword, envRedisDB, envRedisStream, envRedisTimeout,
 		envAsyncWorkerGroup, envAsyncWorkerName, envAsyncWorkerBlock, envAsyncWorkerBatch,
+		envAsyncTaskBudget, envAsyncProfileVersion,
 	} {
 		unsetEnv(t, key)
 	}
@@ -169,6 +170,69 @@ func TestRedisConfigBoundariesAndRedaction(t *testing.T) {
 				t.Fatal("loadRedisConfig() error = nil, want validation error")
 			}
 		})
+	}
+}
+
+func TestAsyncProfileHashIsStableAndModeBound(t *testing.T) {
+	// 先用同一 provider 重复计算，确认 API 与 Worker 共享的摘要是稳定值。
+	provider, err := NewAsyncProfileProvider(AsyncProfileVersion, "deepseek-chat")
+	if err != nil {
+		t.Fatalf("NewAsyncProfileProvider() error = %v", err)
+	}
+
+	hashes := make(map[store.RunMode]string)
+	for _, mode := range []store.RunMode{store.RunModeAuto, store.RunModeDocuments, store.RunModeCreateIssue} {
+		first, err := provider.ProfileHash(mode)
+		if err != nil {
+			t.Fatalf("ProfileHash(%q) error = %v", mode, err)
+		}
+		second, err := provider.ProfileHash(mode)
+		if err != nil || first != second || len(first) != 64 {
+			t.Fatalf("ProfileHash(%q) = %q/%q, %v; want stable 64-char hash", mode, first, second, err)
+		}
+		hashes[mode] = first
+	}
+	if hashes[store.RunModeAuto] == hashes[store.RunModeDocuments] ||
+		hashes[store.RunModeAuto] == hashes[store.RunModeCreateIssue] ||
+		hashes[store.RunModeDocuments] == hashes[store.RunModeCreateIssue] {
+		t.Fatal("different run modes must have different profile hashes")
+	}
+
+	// 模型变化必须改变摘要，防止 Worker 使用不同模型执行历史任务。
+	otherModel, err := NewAsyncProfileProvider(AsyncProfileVersion, "another-model")
+	if err != nil {
+		t.Fatalf("NewAsyncProfileProvider(other model) error = %v", err)
+	}
+	otherHash, err := otherModel.ProfileHash(store.RunModeAuto)
+	if err != nil || otherHash == hashes[store.RunModeAuto] {
+		t.Fatalf("different models produced the same profile hash: %q/%q", otherHash, hashes[store.RunModeAuto])
+	}
+}
+
+func TestAsyncProfileAndConfigRejectInvalidValuesWithoutLeakingSecrets(t *testing.T) {
+	// 非法版本和空模型在 provider 构造阶段拒绝，错误不能回显敏感配置原值。
+	for _, version := range []string{"", " async-run-profile-v2 ", "private-profile-version"} {
+		if _, err := NewAsyncProfileProvider(version, "deepseek-chat"); err == nil {
+			t.Fatalf("version %q was accepted", version)
+		}
+	}
+	if _, err := NewAsyncProfileProvider(AsyncProfileVersion, ""); err == nil {
+		t.Fatal("empty model was accepted")
+	}
+
+	if _, err := loadAsyncConfig(map[string]string{envAsyncProfileVersion: "private-value"}); err == nil ||
+		strings.Contains(err.Error(), "private-value") {
+		t.Fatalf("invalid profile version error = %v, must be stable and redacted", err)
+	}
+
+	// 配置结构的格式化仍必须隐藏 Redis 密码，避免调试输出泄露凭据。
+	cfg, err := loadRedisConfig(map[string]string{envRedisPassword: "private-password"})
+	if err != nil {
+		t.Fatalf("loadRedisConfig() error = %v", err)
+	}
+	formatted := fmt.Sprintf("%v %+v %#v", cfg, cfg, cfg)
+	if strings.Contains(formatted, "private-password") {
+		t.Fatalf("configuration formatting leaked secret: %s", formatted)
 	}
 }
 

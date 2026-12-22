@@ -126,6 +126,10 @@ func TestAsyncSnapshotValidation(t *testing.T) {
 	if got, err := asyncSnapshotFromColumns(RunStatusRunning, created, nil, nil, nil, nil, nil); err != nil || got != nil {
 		t.Fatalf("sync columns = %+v, %v; want nil, nil", got, err)
 	}
+	if got, err := asyncSnapshotFromColumnsForRead(RunStatusRunning, created, &contract, &deadline,
+		&profile, &input, &dispatch); err != nil || got == nil || got.DispatchStatus != AsyncDispatchStatusPending {
+		t.Fatalf("running async snapshot = %+v, %v; want readable async snapshot", got, err)
+	}
 	for name, tc := range []struct {
 		status   RunStatus
 		version  *int

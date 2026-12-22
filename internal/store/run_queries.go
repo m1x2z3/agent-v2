@@ -37,6 +37,7 @@ type RunSummary struct {
 	ErrorCode      string
 	ApproverUserID string
 	Approval       *RunApproval
+	Async          *AsyncExecutionSnapshot
 	CreatedAt      time.Time
 	FinishedAt     *time.Time
 }
@@ -152,7 +153,7 @@ func readRunPage(opCtx context.Context, q interface {
 			return nil, storeOpError(opCtx, "list runs")
 		}
 		run.Status = RunStatus(status)
-		asyncSnapshot, err := asyncSnapshotFromColumns(run.Status, run.CreatedAt, contractVersion,
+		asyncSnapshot, err := asyncSnapshotFromColumnsForRead(run.Status, run.CreatedAt, contractVersion,
 			asyncDeadline, profileHash, inputHash, dispatchStatus, streamID, attemptedAt, publishedAt)
 		if err != nil {
 			return nil, err
@@ -180,6 +181,7 @@ func readRunPage(opCtx context.Context, q interface {
 			*expired = append(*expired, run.ID)
 		}
 		run.Status, run.ErrorCode, run.FinishedAt, run.Approval = full.Status, full.ErrorCode, full.FinishedAt, full.Approval
+		run.Async = asyncSnapshot
 		runs = append(runs, run)
 	}
 	if err := rows.Err(); err != nil {

@@ -52,6 +52,12 @@ type WorkerIdentity interface {
 	RecheckBoundIdentity(context.Context, string, string, time.Time) (auth.CurrentIdentity, error)
 }
 
+// WorkerProfileProvider 提供 Worker 当前使用的异步执行 profile 摘要。
+// Worker 只比较摘要，不读取或记录 Prompt、工具参数和密钥。
+type WorkerProfileProvider interface {
+	ProfileHash(store.RunMode) (string, error)
+}
+
 // Worker 负责把一条 Redis Stream 消息交给数据库领取逻辑，并按数据库事实决定 ACK。
 //
 // Worker 只在数据库领取成功后执行已有 Agent，并在业务收尾确认后 ACK。
@@ -64,6 +70,7 @@ type Worker struct {
 	block    time.Duration
 	agent    WorkerAgent
 	identity WorkerIdentity
+	profile  WorkerProfileProvider
 	random   io.Reader
 }
 
@@ -84,14 +91,14 @@ func (w *Worker) redisReady() bool {
 // NewWorker 创建一个固定 Stream/Consumer Group 的 Worker。
 // Stream、Group 和 Consumer 都由服务端配置提供，消息不能覆盖这些拓扑参数。
 func NewWorker(redis ConsumerRedis, st WorkerExecutionStore, stream, group, consumer string, block time.Duration,
-	runner WorkerAgent, identity WorkerIdentity) (*Worker, error) {
+	runner WorkerAgent, identity WorkerIdentity, profile WorkerProfileProvider) (*Worker, error) {
 	if redis == nil || st == nil || stream == "" || group == "" || consumer == "" ||
-		block <= 0 || runner == nil || identity == nil {
+		block <= 0 || runner == nil || identity == nil || profile == nil {
 		return nil, ErrWorkerMessage
 	}
 	return &Worker{
 		redis: redis, store: st, stream: stream, group: group, consumer: consumer,
-		block: block, agent: runner, identity: identity, random: rand.Reader,
+		block: block, agent: runner, identity: identity, profile: profile, random: rand.Reader,
 	}, nil
 }
 
@@ -229,6 +236,22 @@ func (w *Worker) executeClaimed(ctx context.Context, entry ConsumerEntry, claim 
 	execution := claim.Execution
 	if execution == nil {
 		return WorkerMessageResult{StreamID: entry.StreamID}, ErrWorkerMessage
+	}
+	// 先比较当前服务端 profile 与 Run 创建时的固定摘要；不一致时只写失败证据并 ACK，
+	// 不能让旧任务使用新配置调用模型、工具或审批流程。
+	currentProfile, profileErr := w.profile.ProfileHash(execution.Mode)
+	if profileErr != nil || currentProfile != execution.ProfileHash {
+		code := "ASYNC_PROFILE_MISMATCH"
+		if profileErr != nil {
+			code = "ASYNC_PROFILE_UNAVAILABLE"
+		}
+		if ctx.Err() != nil {
+			return WorkerMessageResult{StreamID: entry.StreamID, Status: WorkerMessageClaimed}, ctx.Err()
+		}
+		if closeErr := w.failExecution(ctx, execution, code, "worker", "profile"); closeErr != nil {
+			return WorkerMessageResult{StreamID: entry.StreamID, Status: WorkerMessageClaimed}, closeErr
+		}
+		return w.acknowledge(ctx, entry.StreamID, WorkerMessageClaimed)
 	}
 	taskCtx, cancel := context.WithDeadline(ctx, execution.DeadlineAt)
 	defer cancel()

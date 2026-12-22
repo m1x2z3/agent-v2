@@ -233,6 +233,11 @@ func businessRouteOperation(route routeKind, method string) (allow string, opera
 			return http.MethodPost, "", false
 		}
 		return http.MethodPost, auth.OperationReconcileIssueRun, true
+	case routeRunCancel:
+		if method != http.MethodPost {
+			return http.MethodPost, "", false
+		}
+		return http.MethodPost, auth.OperationCancelRun, true
 	case routeTeamMembers:
 		switch method {
 		case http.MethodGet:

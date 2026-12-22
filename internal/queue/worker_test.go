@@ -121,6 +121,15 @@ type workerIdentityFake struct {
 	recheckCalls int
 }
 
+type workerProfileFake struct {
+	hash string
+	err  error
+}
+
+func (f *workerProfileFake) ProfileHash(store.RunMode) (string, error) {
+	return f.hash, f.err
+}
+
 func (f *workerIdentityFake) Recheck(context.Context) (auth.CurrentIdentity, error) {
 	return f.identity, f.err
 }
@@ -151,7 +160,8 @@ func workerEntry() RedisStreamMessage {
 }
 
 func newWorkerForTest(st *workerStoreFake, redis *workerRedisFake, runner *workerAgentFake, identity *workerIdentityFake) *Worker {
-	worker, err := NewWorker(redis, st, "stream", "group", "consumer", time.Second, runner, identity)
+	worker, err := NewWorker(redis, st, "stream", "group", "consumer", time.Second, runner, identity,
+		&workerProfileFake{hash: strings.Repeat("a", 64)})
 	if err != nil {
 		panic(err)
 	}
@@ -299,6 +309,33 @@ func TestWorkerIdentityFailureFailsAndACKsOnlyAfterDatabaseClose(t *testing.T) {
 				}
 			} else if st.fail.ErrorCode != "ASYNC_IDENTITY_RECHECK_FAILED" {
 				t.Fatalf("fail = %+v", st.fail)
+			}
+		})
+	}
+}
+
+func TestWorkerProfileFailureDoesNotCallAgentAndACKsAfterFailureClose(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code string
+	}{
+		{name: "mismatch", code: "ASYNC_PROFILE_MISMATCH"},
+		{name: "provider error", err: errors.New("profile unavailable"), code: "ASYNC_PROFILE_UNAVAILABLE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 两种 profile 故障都必须先写固定失败证据，再 ACK，且不能进入 Agent。
+			redis := &workerRedisFake{message: workerEntry(), acked: true}
+			st := &workerStoreFake{claim: claimedResult(store.RunModeAuto)}
+			runner := &workerAgentFake{}
+			worker := newWorkerForTest(st, redis, runner, &workerIdentityFake{identity: workerIdentity()})
+			worker.profile = &workerProfileFake{hash: strings.Repeat("c", 64), err: tc.err}
+
+			result, err := worker.ProcessMessage(context.Background(), redis.message)
+			if err != nil || !result.Acked || runner.autoCalls != 0 || redis.ackCalls != 1 ||
+				st.fail.ErrorCode != tc.code || st.finish.RunID != "" {
+				t.Fatalf("result = %+v, err = %v, agent calls = %d, ack calls = %d, fail = %+v, finish = %+v",
+					result, err, runner.autoCalls, redis.ackCalls, st.fail, st.finish)
 			}
 		})
 	}

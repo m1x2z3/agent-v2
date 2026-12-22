@@ -643,7 +643,7 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	result.Run.ErrorStage = stringValue(errorStage)
 	result.Run.ErrorOp = stringValue(errorOp)
 	result.Answer = stringValue(answer)
-	asyncSnapshot, err := asyncSnapshotFromColumns(result.Run.Status, result.Run.CreatedAt, asyncContractVersion,
+	asyncSnapshot, err := asyncSnapshotFromColumnsForRead(result.Run.Status, result.Run.CreatedAt, asyncContractVersion,
 		asyncDeadline, asyncProfileHash, asyncInputHash, asyncDispatchStatus,
 		asyncStreamID, asyncAttemptedAt, asyncPublishedAt)
 	if err != nil {

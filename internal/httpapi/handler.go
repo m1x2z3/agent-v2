@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"agent-v2/internal/agent"
+	"agent-v2/internal/queue"
 	"agent-v2/internal/store"
 	"agent-v2/internal/tool"
 )
@@ -22,8 +23,10 @@ import (
 //
 // 请求处理共用错误码定义在 request.go，业务错误码保留在对应处理文件中。
 const (
-	codeNotFound         = "NOT_FOUND"
-	codeMethodNotAllowed = "METHOD_NOT_ALLOWED"
+	codeNotFound               = "NOT_FOUND"
+	codeMethodNotAllowed       = "METHOD_NOT_ALLOWED"
+	codeAsyncNotReady          = "ASYNC_NOT_READY"
+	codeAsyncRunNotCancellable = "ASYNC_RUN_NOT_CANCELLABLE"
 )
 
 // 路由路径，精确匹配："/agent/" 与 "/agent/x" 都属于未注册路径。
@@ -58,6 +61,7 @@ const (
 	routeMessages
 	routeRuns
 	routeRun
+	routeRunCancel
 	routeRunReconcile
 	routeTeamMembers
 	routeTeamMemberSetRole
@@ -112,6 +116,32 @@ type persistenceStore interface {
 	ListRuns(context.Context, store.ListRunsParams) ([]store.RunSummary, error)
 }
 
+// asyncRunStore 是异步 HTTP 提交需要的最小 Store 能力。
+//
+// 它独立于同步 persistenceStore，避免为了一个可选入口扩展所有历史 Fake 的契约。
+type asyncRunStore interface {
+	StartAsyncRun(context.Context, store.StartAsyncRunParams) (store.Run, bool, error)
+}
+
+// asyncCancelStore 是取消接口需要的最小 Store 能力。
+type asyncCancelStore interface {
+	CancelAsyncRun(context.Context, store.CancelAsyncRunParams) (store.Run, error)
+}
+
+// AsyncPublisher 是 HTTP 层需要的最小异步投递边界。
+//
+// 具体 Redis Stream 和发布幂等由 queue.Publisher 负责，HTTP 层只依赖稳定的调用契约。
+type AsyncPublisher interface {
+	PublishAsyncRun(context.Context, queue.PublishAsyncRunParams) (queue.PublishAsyncRunResult, error)
+}
+
+// AsyncProfileProvider 提供服务端计算的异步执行 profile 摘要。
+//
+// HTTP 不接收调用方传入的 profile；后续异步提交和 Worker 都使用同一服务端实现。
+type AsyncProfileProvider interface {
+	ProfileHash(store.RunMode) (string, error)
+}
+
 // HandlerConfig 收敛持续增长的运行参数。
 type HandlerConfig struct {
 	// AgentRequestTimeout 是 POST /agent 的整请求上限。
@@ -120,6 +150,14 @@ type HandlerConfig struct {
 	PersistenceTimeout time.Duration
 	// RunModel 是创建 Run 时写入数据库的模型名，来自服务端配置。
 	RunModel string
+	// AsyncTaskBudget 是异步任务的服务端最长执行预算；0 表示未装配异步能力。
+	AsyncTaskBudget time.Duration
+	// AsyncProfileVersion 是异步执行 profile 的版本标识，供启动装配和日志排查。
+	AsyncProfileVersion string
+	// AsyncPublisher 是可选的异步 Redis 投递入口；同步请求不依赖它。
+	AsyncPublisher AsyncPublisher
+	// AsyncProfileProvider 是可选的异步 profile 计算入口；同步请求不依赖它。
+	AsyncProfileProvider AsyncProfileProvider
 }
 
 // Handler 持有 HTTP 处理所需依赖；生产门禁不注入 Agent 或业务 Store。
@@ -142,6 +180,9 @@ type Handler struct {
 	logger *slog.Logger
 	// config 是请求超时与 Run 模型等运行参数。
 	config HandlerConfig
+	// asyncPublisher 和 asyncProfileProvider 是可选异步能力；同步路径不访问它们。
+	asyncPublisher       AsyncPublisher
+	asyncProfileProvider AsyncProfileProvider
 
 	// ID 生成函数私有化，仅同包测试替换，用于确定性覆盖随机源失败。
 	newRequestID      func() (string, error)
@@ -167,6 +208,9 @@ func newHandler(
 	if config.PersistenceTimeout <= 0 {
 		return nil, errors.New("httpapi: persistence timeout must be greater than 0")
 	}
+	if config.AsyncTaskBudget < 0 {
+		return nil, errors.New("httpapi: async task budget must not be negative")
+	}
 	config.RunModel = strings.TrimSpace(config.RunModel)
 	if config.RunModel == "" || !validText(config.RunModel) {
 		return nil, errors.New("httpapi: run model must be a non-empty valid text")
@@ -176,6 +220,7 @@ func newHandler(
 	}
 	return &Handler{
 		agent: agentRunner, store: persistence, logger: logger, config: config,
+		asyncPublisher: config.AsyncPublisher, asyncProfileProvider: config.AsyncProfileProvider,
 		newRequestID: newRequestID, newRunID: newRunID,
 		newConversationID: newConversationID, newMessageID: newMessageID,
 	}, nil
@@ -207,6 +252,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveQueryConversation(w, r, id)
 	case routeRun:
 		h.serveQueryRun(w, r, id)
+	case routeRunCancel:
+		closeUnreadBody(w, r)
+		writeError(w, http.StatusServiceUnavailable, "", "", codeAsyncNotReady, "async run cancellation is not ready")
 	default:
 		closeUnreadBody(w, r)
 		writeError(w, http.StatusNotFound, "", "", codeNotFound, "route not found")
@@ -260,10 +308,23 @@ func routeForPath(path string) (routeKind, string) {
 	if id, ok := runReconcilePath(path); ok {
 		return routeRunReconcile, id
 	}
+	if id, ok := runActionPath(path, "cancel"); ok {
+		return routeRunCancel, id
+	}
 	if id, ok := queryDetailPath(path, runsPath); ok {
 		return routeRun, id
 	}
 	return routeUnknown, ""
+}
+
+// runActionPath 精确解析 /runs/<id>/<action>，拒绝空 ID、额外路径段和尾斜杠。
+func runActionPath(path, action string) (string, bool) {
+	rest, ok := strings.CutPrefix(path, runsPath+"/")
+	if !ok {
+		return "", false
+	}
+	id, tail, found := strings.Cut(rest, "/")
+	return id, found && id != "" && tail == action && validText(id)
 }
 
 // serveHealth 只表示 HTTP 进程可以响应，不检查模型或其它外部依赖。

@@ -27,6 +27,7 @@ const (
 	OperationReadApproval         Operation = "read_approval"
 	OperationDecideApproval       Operation = "decide_approval"
 	OperationReconcileIssueRun    Operation = "reconcile_issue_run"
+	OperationCancelRun            Operation = "cancel_run"
 	OperationSeedIssues           Operation = "seed_issues"
 	OperationListRecentCommits    Operation = "list_recent_commits"
 	OperationPreviewRecentCommits Operation = "preview_recent_commits"
@@ -84,7 +85,7 @@ func roleAllows(role store.MembershipRole, operation Operation) bool {
 		case store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:
 			return true
 		}
-	case OperationRequestCreateIssue, OperationReconcileIssueRun:
+	case OperationRequestCreateIssue, OperationReconcileIssueRun, OperationCancelRun:
 		// 核对要求仍有申请资格，Store 另查本人归属；两种操作都不授予审批权限。
 		switch role {
 		case store.RoleDeveloper, store.RoleMaintainer, store.RoleAdmin:

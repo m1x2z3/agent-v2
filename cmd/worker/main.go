@@ -44,6 +44,10 @@ func run(logger *slog.Logger) error {
 	if err := cfg.Redis.ValidateWorker(); err != nil {
 		return err
 	}
+	asyncConfig, err := config.LoadAsyncConfig()
+	if err != nil {
+		return err
+	}
 	jwtConfig, err := config.LoadJWT()
 	if err != nil {
 		return err
@@ -78,10 +82,14 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	asyncProfile, err := config.NewAsyncProfileProvider(asyncConfig.ProfileVersion, cfg.LLM.Model)
+	if err != nil {
+		return err
+	}
 	redis := queue.NewRedisClient(cfg.Redis)
 	defer redis.Close()
 	worker, err := queue.NewWorker(redis, st, cfg.Redis.Stream, cfg.Redis.WorkerGroup, cfg.Redis.WorkerName,
-		cfg.Redis.WorkerBlock, runner, identity)
+		cfg.Redis.WorkerBlock, runner, identity, asyncProfile)
 	if err != nil {
 		return err
 	}

@@ -171,12 +171,16 @@ func (s *Store) StartAsyncRun(ctx context.Context, params StartAsyncRunParams) (
 		return Run{}, false, storeOpError(opCtx, "start async run")
 	}
 	if found {
-		if existing.Status != RunStatusQueued || !sameRunRequest(existing, startParams, existingQuestion) {
+		if !sameRunRequest(existing, startParams, existingQuestion) ||
+			(existing.Status != RunStatusQueued && existing.Status != RunStatusRunning) {
 			return Run{}, false, ErrIdempotencyConflict
 		}
 		existing.Async, err = loadAsyncSnapshot(opCtx, tx, startParams.TenantID, existing.ID)
 		if err != nil {
 			return Run{}, false, err
+		}
+		if existing.Async == nil {
+			return Run{}, false, ErrIdempotencyConflict
 		}
 		if existing.Async.InputHash != inputHash {
 			return Run{}, false, ErrInvalidAsyncRunData
@@ -299,12 +303,16 @@ func (s *Store) replayAsyncAfterConflict(ctx context.Context, params StartRunPar
 	if err != nil {
 		return Run{}, false, storeOpError(ctx, "replay async run")
 	}
-	if !found || existing.Status != RunStatusQueued || !sameRunRequest(existing, params, existingQuestion) {
+	if !found || !sameRunRequest(existing, params, existingQuestion) ||
+		(existing.Status != RunStatusQueued && existing.Status != RunStatusRunning) {
 		return Run{}, false, ErrIdempotencyConflict
 	}
 	existing.Async, err = loadAsyncSnapshot(ctx, tx, params.TenantID, existing.ID)
 	if err != nil {
 		return Run{}, false, err
+	}
+	if existing.Async == nil {
+		return Run{}, false, ErrIdempotencyConflict
 	}
 	if existing.Async.InputHash != inputHash {
 		return Run{}, false, ErrInvalidAsyncRunData
@@ -339,7 +347,7 @@ func loadAsyncSnapshot(ctx context.Context, q rowQuerier, tenantID, runID string
 	if err != nil {
 		return nil, storeOpError(ctx, "read async run")
 	}
-	return asyncSnapshotFromColumns(RunStatus(status), createdAt, contractVersion, deadlineAt,
+	return asyncSnapshotFromColumnsForRead(RunStatus(status), createdAt, contractVersion, deadlineAt,
 		profileHash, inputHash, dispatchStatus, streamID, attemptedAt, publishedAt)
 }
 
@@ -431,9 +439,34 @@ func asyncInputHashForStored(tenantID, userID, conversationID string, mode RunMo
 	return hex.EncodeToString(hasher.Sum(nil))
 }
 
-// asyncSnapshotFromColumns 校验异步五列必须整套出现，并且只能绑定 queued Run。
+// asyncSnapshotFromColumns 校验异步受理/重放使用的快照，要求 Run 仍处于 queued。
 func asyncSnapshotFromColumns(status RunStatus, createdAt time.Time, contractVersion *int,
 	deadlineAt *time.Time, profileHash, inputHash, dispatchStatus *string, extras ...any) (*AsyncExecutionSnapshot, error) {
+	return asyncSnapshotFromColumnsWithLifecycle(status, createdAt, contractVersion, deadlineAt,
+		profileHash, inputHash, dispatchStatus, false, extras...)
+}
+
+// asyncSnapshotFromColumnsForRead 校验查询使用的异步快照，允许其随 Run 进入后续生命周期状态。
+//
+// 受理和发布路径仍调用严格入口；查询路径单独放行 running、审批等待和终态，
+// 防止把已领取或已完成的合法任务误判为数据损坏。
+func asyncSnapshotFromColumnsForRead(status RunStatus, createdAt time.Time, contractVersion *int,
+	deadlineAt *time.Time, profileHash, inputHash, dispatchStatus *string, extras ...any) (*AsyncExecutionSnapshot, error) {
+	return asyncSnapshotFromColumnsWithLifecycle(status, createdAt, contractVersion, deadlineAt,
+		profileHash, inputHash, dispatchStatus, true, extras...)
+}
+
+func asyncSnapshotFromColumnsWithLifecycle(status RunStatus, createdAt time.Time, contractVersion *int,
+	deadlineAt *time.Time, profileHash, inputHash, dispatchStatus *string, allowLifecycle bool,
+	extras ...any) (*AsyncExecutionSnapshot, error) {
+	if allowLifecycle {
+		switch status {
+		case RunStatusQueued, RunStatusRunning, RunStatusSucceeded, RunStatusFailed,
+			RunStatusCanceled, RunStatusWaitingApproval, RunStatusPendingVerification, RunStatusNeedInput:
+		default:
+			return nil, ErrInvalidAsyncRunData
+		}
+	}
 	var streamID *string
 	var attemptedAt, publishedAt *time.Time
 	if len(extras) != 0 {
@@ -475,7 +508,7 @@ func asyncSnapshotFromColumns(status RunStatus, createdAt time.Time, contractVer
 		return nil, nil
 	}
 	// 再校验版本、期限、摘要格式和投递事实，阻止损坏或半更新的快照进入执行/查询链路。
-	if present != 5 || status != RunStatusQueued || contractVersion == nil ||
+	if present != 5 || (!allowLifecycle && status != RunStatusQueued) || contractVersion == nil ||
 		*contractVersion != asyncContractVersion || deadlineAt == nil || !deadlineAt.After(createdAt) ||
 		profileHash == nil || !validAsyncHash(*profileHash) ||
 		inputHash == nil || !validAsyncHash(*inputHash) ||

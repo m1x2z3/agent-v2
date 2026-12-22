@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-第六周第五阶段 [Issue 创建结果核对](#核对-issue-创建结果)已通过[阶段复审](z_docs/code_review/week6-stage5-write-reliability.md#独立复审)，整周验收尚未开始。升级前请先阅读 [0013 升级顺序](#0013-升级顺序)、[0014 异步 Run 升级边界](#0014-异步-run-升级边界)和 [0015 异步投递事实边界](#0015-异步投递事实边界)。
+第六周第五阶段 [Issue 创建结果核对](#核对-issue-创建结果)已通过[阶段复审](z_docs/code_review/week6-stage5-write-reliability.md#独立复审)，整周验收尚未开始。当前异步 API 已接通提交、查询、取消、Worker profile 校验和既有审批衔接；投递恢复与多 Worker 接管仍留给后续阶段。升级前请先阅读 [0013 升级顺序](#0013-升级顺序)、[0014 异步 Run 升级边界](#0014-异步-run-升级边界)、[0015 异步投递事实边界](#0015-异步投递事实边界)和 [0017 异步 API 取消边界](#0017-异步-api-取消边界)。
 
 **第四周第六阶段“团队成员管理授权”8/8 步及复审整改已完成，修复回归通过。** 普通团队 Admin 可通过 `GET/POST /team/members`、`POST /team/members/set-role`、`POST /team/members/remove` 管理当前团队成员；只能添加已有启用账号，不能自降级或自移除，也不能读取其他成员私有会话/Run。写接口拒绝查询参数，团队与操作者只来自认证身份；生产处理器缺少成员 Store 时构造失败。所有业务 CLI 都不自动迁移。可信 Owner 的本机 `auth-admin` 命令保留维护与恢复权限。
 
@@ -41,7 +41,7 @@ env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go test \
 
 ### 第四周第二至六阶段运行顺序
 
-1. **数据库结构**：启动 `cmd/server` 或 `cmd/mcp-server` 会按版本应用 `0001`～`0015` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
+1. **数据库结构**：启动 `cmd/server` 或 `cmd/mcp-server` 会按版本应用 `0001`～`0017` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
 2. **历史归属认领**：仅当库中存在旧会话/Run 且 `created_by` 为 `NULL` 时执行；目标用户只从 `tenants(id='local').created_by` 推导，没有目标用户参数，也不会覆盖已有归属：
    ```bash
    env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/auth-admin claim-local-conversations
@@ -260,8 +260,10 @@ config.Load -> config.LoadJWT -> auth.NewTokenManager -> signal.NotifyContext
 | `0011_approvals.sql` | 创建人工审批表；固定 `create_issue` v1、24 小时有效期。同团队内按申请人和幂等键去重，操作 ID 唯一。绑定字段不可变，只允许从待审转为同意或拒绝一次，不创建 Issue。 |
 | `0012_run_approvals.sql` | 为持久化 Run 增加 Workflow 审批关联：Run 候选/期限/执行版本字段、`waiting_approval`/`pending_verification` 状态、审批来源互斥、同一 Run 最多一单及不可变保护。手工审批摘要和键空间保持不变。 |
 | `0013_run_reconciliation.sql` | 更新审批与 Run 的延迟约束，允许已批准的 Run 在原审批到期后以 `failed/ISSUE_WRITE_NOT_COMMITTED` 结束。检查旧数据冲突，不改写业务行。 |
-| `0014_async_runs.sql` | 为异步 Run 增加 `queued` 受理状态、执行期限、配置/输入摘要和 `pending` 投递事实；只允许完整快照原子落库，当前不接入 Redis、Publisher 或 Worker。 |
-| `0015_async_dispatch.sql` | 为异步 Run 增加 Stream ID、一次性投递尝试时间和 `published/unknown` 事实；只允许从 `pending` 记录投递事实，仍不接入 HTTP 或 Worker。 |
+| `0014_async_runs.sql` | 为异步 Run 增加 `queued` 受理状态、执行期限、配置/输入摘要和 `pending` 投递事实；只允许完整快照原子落库。 |
+| `0015_async_dispatch.sql` | 为异步 Run 增加 Stream ID、一次性投递尝试时间和 `published/unknown` 事实；只允许从 `pending` 记录投递事实。 |
+| `0016_async_worker.sql` | 为异步 Worker 增加 `queued/running` 领取、过期和既有审批生命周期约束；不提供自动恢复、重试或多 Worker 接管。 |
+| `0017_async_api_cancel.sql` | 允许异步 `queued -> canceled`，保留异步快照和投递事实；迟到消息由 Worker 核对后只 ACK，不执行 Agent。 |
 | `0002_documents.sql` | 首次创建 `documents`、`document_versions`、`chunks` 三张文档表，要求预先安装 `public.vector 0.8.7`。 |
 | `0003_document_answer.sql` | 仅给 `agent_runs` 增加 `mode`、`document_answer` 和模式/状态约束；历史 Run 为 `auto`、引用快照为 SQL NULL。 |
 | `0004_identity.sql` | 创建 `users`、`tenants`、`memberships` 三张身份表；不创建账号或团队，不向旧业务表追加外键。 |
@@ -286,7 +288,13 @@ config.Load -> config.LoadJWT -> auth.NewTokenManager -> signal.NotifyContext
 
 当前 `queued` 只表示“用户消息与异步 Run 已在数据库事务中提交，尚未领取或确认投递”，不表示 Redis 已收到消息，也不表示 Worker 已执行。`async_dispatch_status=pending` 同样不是投递成功证明。异步 Run 的执行期限、模型配置摘要和输入摘要在受理时固定；同一幂等请求重放只读取原记录，不追加消息、不刷新期限、不重新排队。
 
-本阶段尚未接入异步 HTTP API、Worker、领取/取消/恢复或自动过期处置。当前只允许显式内部调用 Publisher 投递，现有同步 Run 仍从 `running` 开始，`queued` 不能通过同步入口创建，也不能被同步收尾路径处理。
+异步 API 已提供 `execution=async` 的受理、Run 详情/列表查询和 `POST /runs/{id}/cancel`。API 只在数据库明确受理且本次新建时调用 Publisher；重复请求不重复投递。Worker 读取已发布消息后复用数据库领取、身份复查、profile 校验和既有 Agent/审批收尾。`queued` 仍不能通过同步入口创建，也不能被同步收尾路径直接处理。
+
+### 0017 异步 API 取消边界
+
+`0017_async_api_cancel.sql` 只开放仍为 `queued` 的异步 Run 取消。`POST /runs/{id}/cancel` 不接受正文或查询参数，仅允许 Run 创建者在当前团队内调用；Store 事务会再次核对成员、所有者、异步快照和状态。取消写入固定 `ASYNC_RUN_CANCELED` 终态，不删除 Redis Stream entry，也不改写 Stream ID、投递尝试时间或 `published/unknown` 事实。
+
+`running`、审批等待、结果核对中和其他终态不可取消。Worker 迟到消费已取消 Run 时仍需完成消息绑定核对，然后只 ACK，不调用模型、工具或审批恢复。异步 `create_issue` 继续复用现有审批 API、批准后恢复和结果核对，不因异步入口放宽审批权限。
 
 ### 0015 异步投递事实边界
 
@@ -1009,7 +1017,7 @@ API 配置了模型但 MCP 配置缺失或冲突时，启动在连接数据库�
 MCP 配置校验
 → MCP 专用验签器
 → PostgreSQL 连接
-→ 0001～0015 迁移
+→ 0001～0017 迁移
 → IdentityService
 → 文档 Searcher / Issue Reader / Git Reader / ErrorLog Reader
 → 四工具 Executor

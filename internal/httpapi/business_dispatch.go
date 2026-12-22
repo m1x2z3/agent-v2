@@ -80,6 +80,9 @@ func (h *Handler) serveAuthenticatedBusiness(scope *requestScope, r *http.Reques
 			return
 		}
 		h.handleReconcileIssueRun(scope, r, id)
+	case routeRunCancel:
+		scope.state.msg = "run cancellation"
+		h.handleCancelRun(scope, r, id)
 	case routeTeamMembers:
 		if r.Method == http.MethodGet {
 			scope.state.msg = "team members query"

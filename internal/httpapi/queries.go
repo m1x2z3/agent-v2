@@ -32,12 +32,13 @@ type messagesResponse struct {
 }
 
 type queryRunSummary struct {
-	RunID      string     `json:"run_id"`
-	Status     string     `json:"status"`
-	Model      string     `json:"model"`
-	CreatedAt  time.Time  `json:"created_at"`
-	FinishedAt *time.Time `json:"finished_at,omitempty"`
-	ErrorCode  string     `json:"error_code,omitempty"`
+	RunID      string            `json:"run_id"`
+	Status     string            `json:"status"`
+	Model      string            `json:"model"`
+	CreatedAt  time.Time         `json:"created_at"`
+	FinishedAt *time.Time        `json:"finished_at,omitempty"`
+	ErrorCode  string            `json:"error_code,omitempty"`
+	Async      *asyncRunResponse `json:"async,omitempty"`
 }
 
 type runsResponse struct {
@@ -197,6 +198,7 @@ func (h *Handler) handleQueryRuns(scope *requestScope, r *http.Request, id strin
 		runs = append(runs, queryRunSummary{
 			RunID: run.ID, Status: string(run.Status), Model: run.Model,
 			CreatedAt: run.CreatedAt, FinishedAt: run.FinishedAt, ErrorCode: run.ErrorCode,
+			Async: asyncRunResponseOf(run.Async),
 		})
 	}
 	writeJSON(scope.recorder, http.StatusOK, runsResponse{

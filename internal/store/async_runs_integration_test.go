@@ -167,6 +167,7 @@ func TestIntegrationAsyncRunConflictsAndQueuedGuards(t *testing.T) {
 	asyncConflict.RunID = "async_sync_first"
 	asyncConflict.UserMessageID = "msg_async_sync_first"
 	asyncConflict.RequestID = "req_async_sync_first"
+	asyncConflict.Question = syncFirst.Question
 	if _, _, err := st.StartAsyncRun(ctx, asyncConflict); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("async replay of sync key = %v, want ErrIdempotencyConflict", err)
 	}
@@ -198,5 +199,51 @@ func TestIntegrationAsyncRunConflictsAndQueuedGuards(t *testing.T) {
 		testLocalTenant, asyncRun.ID)
 	if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
 		t.Fatalf("queued status transition = %v, want SQLSTATE 23514", err)
+	}
+}
+
+func TestIntegrationAsyncRunReplayAfterWorkerClaim(t *testing.T) {
+	st, _ := newIntegrationStore(t)
+	mustMigrate(t, st)
+	prepareAsyncRunFixture(t, st)
+	createTestConversation(t, st, testLocalTenant, "conv_replay_running", "")
+	ctx := context.Background()
+
+	// 先创建并完成真实投递事实，确保 Worker 只能领取 published Run。
+	params := asyncRunParams("conv_replay_running", "replay-running", RunModeAuto)
+	created, ok, err := st.StartAsyncRun(ctx, params)
+	if err != nil || !ok {
+		t.Fatalf("StartAsyncRun = (%+v, %v, %v)", created, ok, err)
+	}
+	if _, claimed, err := st.ClaimAsyncPublishAttempt(ctx, testLocalTenant, created.ID); err != nil || !claimed {
+		t.Fatalf("ClaimAsyncPublishAttempt = (%v, %v)", claimed, err)
+	}
+	if marked, err := st.MarkAsyncRunPublished(ctx, testLocalTenant, created.ID, "1710000000000-0"); err != nil || !marked {
+		t.Fatalf("MarkAsyncRunPublished = (%v, %v)", marked, err)
+	}
+	claimed, err := st.ClaimAsyncRun(ctx, AsyncWorkerClaimParams{
+		TenantID:        testLocalTenant,
+		RunID:           created.ID,
+		ConversationID:  created.ConversationID,
+		UserMessageID:   created.UserMessageID,
+		RequestID:       created.RequestID,
+		CreatedBy:       testUserID,
+		Mode:            created.Mode,
+		Model:           created.Model,
+		ContractVersion: asyncContractVersion,
+		DeadlineAt:      created.Async.DeadlineAt,
+		ProfileHash:     created.Async.ProfileHash,
+		InputHash:       created.Async.InputHash,
+		StreamID:        "1710000000000-0",
+	})
+	if err != nil || !claimed.Claimed {
+		t.Fatalf("ClaimAsyncRun = (%+v, %v), want running", claimed, err)
+	}
+
+	// 领取后用同一幂等请求重试，必须返回原 running Run，而不能误报幂等冲突。
+	replayed, createdAgain, err := st.StartAsyncRun(ctx, params)
+	if err != nil || createdAgain || replayed.ID != created.ID || replayed.Status != RunStatusRunning ||
+		replayed.Async == nil || replayed.Async.DispatchStatus != AsyncDispatchStatusPublished {
+		t.Fatalf("running replay = (%+v, %v, %v), want original running async run", replayed, createdAgain, err)
 	}
 }
