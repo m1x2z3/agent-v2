@@ -118,8 +118,8 @@ func (s *Store) CancelAsyncRun(ctx context.Context, params CancelAsyncRunParams)
 		set status='canceled', error_code='ASYNC_RUN_CANCELED',
 		    error_stage='http', error_op='cancel', finished_at=clock_timestamp()
 		where tenant_id=$1 and id=$2 and created_by=$3 and status='queued'
-		returning conversation_id, user_message_id, request_id, model, approver_user_id,
-		          draft_deadline_at, execution_version, finished_at`,
+		returning conversation_id, user_message_id, request_id, model, coalesce(approver_user_id, ''),
+		          draft_deadline_at, coalesce(execution_version, 0), finished_at`,
 		params.TenantID, params.RunID, params.UserID).Scan(
 		&out.ConversationID, &out.UserMessageID, &out.RequestID, &out.Model, &out.ApproverUserID,
 		&out.DraftDeadlineAt, &out.ExecutionVersion, &finishedAt,

@@ -11,3 +11,6 @@ coverage.html
 
 # 文档质量验收的本地答案、证据与人工复核明细，不提交
 /.artifacts/document-quality/
+
+# 第七周端到端验收的本地环境文件和证据，不提交
+/.artifacts/week7-acceptance*

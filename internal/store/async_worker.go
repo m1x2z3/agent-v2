@@ -137,7 +137,7 @@ func (s *Store) ClaimAsyncRun(ctx context.Context, params AsyncWorkerClaimParams
 	var databaseCreatedAt time.Time
 	err = tx.QueryRow(opCtx, `
 		select r.created_by, r.conversation_id, r.user_message_id, r.request_id,
-		       r.status, r.mode, r.model, r.approver_user_id, r.execution_version,
+		       r.status, r.mode, r.model, coalesce(r.approver_user_id, ''), coalesce(r.execution_version, 0),
 		       r.created_at, r.async_contract_version, r.async_deadline_at,
 		       r.async_profile_hash, r.async_input_hash, r.async_dispatch_status,
 		       r.async_stream_id

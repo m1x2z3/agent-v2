@@ -235,46 +235,71 @@ type RedisPendingMessage struct {
 const maxRecoveryPendingLimit = 1000
 
 func decodeRedisStreamReply(raw interface{}) ([]RedisStreamMessage, error) {
-	streams, ok := raw.([]interface{})
-	if !ok {
-		return nil, ErrConsumerRead
-	}
 	var messages []RedisStreamMessage
-	for _, rawStream := range streams {
-		streamParts, ok := rawStream.([]interface{})
-		if !ok || len(streamParts) != 2 {
-			return nil, ErrConsumerRead
-		}
-		rawMessages, ok := streamParts[1].([]interface{})
-		if !ok {
-			return nil, ErrConsumerRead
-		}
-		for _, rawMessage := range rawMessages {
-			messageParts, ok := rawMessage.([]interface{})
-			if !ok || len(messageParts) != 2 {
+	switch streams := raw.(type) {
+	case []interface{}:
+		for _, rawStream := range streams {
+			streamParts, ok := rawStream.([]interface{})
+			if !ok || len(streamParts) != 2 {
 				return nil, ErrConsumerRead
 			}
-			id, ok := redisText(messageParts[0])
+			rawMessages, ok := streamParts[1].([]interface{})
 			if !ok {
 				return nil, ErrConsumerRead
 			}
-			rawFields, ok := messageParts[1].([]interface{})
-			if !ok || len(rawFields)%2 != 0 {
+			decoded, ok := decodeRedisStreamMessages(rawMessages)
+			if !ok {
 				return nil, ErrConsumerRead
 			}
-			fields := make([]RedisStreamField, 0, len(rawFields)/2)
-			for i := 0; i < len(rawFields); i += 2 {
-				key, keyOK := redisText(rawFields[i])
-				value, valueOK := redisText(rawFields[i+1])
-				if !keyOK || !valueOK {
-					return nil, ErrConsumerRead
-				}
-				fields = append(fields, RedisStreamField{Key: key, Value: value})
-			}
-			messages = append(messages, RedisStreamMessage{ID: id, Fields: fields})
+			messages = append(messages, decoded...)
 		}
+	case map[interface{}]interface{}:
+		for _, rawMessages := range streams {
+			messageList, ok := rawMessages.([]interface{})
+			if !ok {
+				return nil, ErrConsumerRead
+			}
+			decoded, ok := decodeRedisStreamMessages(messageList)
+			if !ok {
+				return nil, ErrConsumerRead
+			}
+			messages = append(messages, decoded...)
+		}
+	default:
+		return nil, ErrConsumerRead
 	}
 	return messages, nil
+}
+
+func decodeRedisStreamMessages(rawMessages []interface{}) ([]RedisStreamMessage, bool) {
+	messages := make([]RedisStreamMessage, 0, len(rawMessages))
+	for _, rawMessage := range rawMessages {
+		// 先校验消息是固定的 ID + field/value 二元组，拒绝 Redis 返回的未知结构。
+		messageParts, ok := rawMessage.([]interface{})
+		if !ok || len(messageParts) != 2 {
+			return nil, false
+		}
+		id, ok := redisText(messageParts[0])
+		if !ok {
+			return nil, false
+		}
+		rawFields, ok := messageParts[1].([]interface{})
+		if !ok || len(rawFields)%2 != 0 {
+			return nil, false
+		}
+		// 按成对字段解码，并保留字段顺序；重复、未知字段由上层协议校验。
+		fields := make([]RedisStreamField, 0, len(rawFields)/2)
+		for i := 0; i < len(rawFields); i += 2 {
+			key, keyOK := redisText(rawFields[i])
+			value, valueOK := redisText(rawFields[i+1])
+			if !keyOK || !valueOK {
+				return nil, false
+			}
+			fields = append(fields, RedisStreamField{Key: key, Value: value})
+		}
+		messages = append(messages, RedisStreamMessage{ID: id, Fields: fields})
+	}
+	return messages, true
 }
 
 func decodeRedisRangeReply(raw interface{}) ([]RedisStreamMessage, error) {
