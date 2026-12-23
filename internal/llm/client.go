@@ -18,6 +18,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // maxResponseBytes 是成功响应体的读取上限（1 MiB），超过按无效响应处理，
@@ -172,12 +173,26 @@ func NewClient(cfg Config) (*Client, error) {
 // 每次调用只发一个请求，不重试。超时由调用方 Context 与客户端 Timeout 中先到者决定；
 // 返回的错误要么是本地参数校验失败（未发请求），要么是分类稳定的 *Error。
 func (c *Client) Chat(ctx context.Context, messages []Message) (Reply, error) {
+	return c.chat(ctx, c.cfg.Model, messages)
+}
+
+// ChatWithModel 使用调用方提供的模型名发送一次请求；客户端仍复用已校验的连接、
+// API Key 和超时配置，模型名只影响本次请求体，不会修改共享客户端状态。
+func (c *Client) ChatWithModel(ctx context.Context, model string, messages []Message) (Reply, error) {
+	model = strings.TrimSpace(model)
+	if model == "" || !utf8.ValidString(model) || strings.ContainsRune(model, 0) {
+		return Reply{}, newError(CodeInvalidRequest, 0, "model must not be empty", nil)
+	}
+	return c.chat(ctx, model, messages)
+}
+
+func (c *Client) chat(ctx context.Context, model string, messages []Message) (Reply, error) {
 	if err := validateMessages(messages); err != nil {
 		return Reply{}, err
 	}
 
 	payload, err := json.Marshal(chatRequest{
-		Model:    c.cfg.Model,
+		Model:    model,
 		Messages: messages,
 		Stream:   false,
 	})

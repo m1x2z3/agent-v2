@@ -1,5 +1,5 @@
 // Command config-admin 是可信本机配置维护入口。
-// 它只创建、查询和列出不可变配置版本，不负责迁移数据库、激活或回滚配置。
+// 它只维护不可变配置版本和当前激活指针，不负责迁移数据库。
 package main
 
 import (
@@ -31,6 +31,8 @@ const usage = `usage:
   config-admin create -manifest-file <path>
   config-admin get -version-id <id>
   config-admin list [-limit <n>]
+  config-admin activate -version-id <id>
+  config-admin rollback -version-id <id>
 The target database must already be migrated.
 `
 
@@ -63,6 +65,15 @@ type configVersionSummaryOutput struct {
 	ManifestHash string `json:"manifest_hash"`
 	CreatedAt    string `json:"created_at"`
 	CreatedBy    string `json:"created_by"`
+}
+
+type configActivationOutput struct {
+	Scope        string `json:"scope"`
+	VersionID    string `json:"version_id"`
+	Revision     int64  `json:"revision"`
+	ManifestHash string `json:"manifest_hash"`
+	ActivatedAt  string `json:"activated_at"`
+	ActivatedBy  string `json:"activated_by"`
 }
 
 func main() {
@@ -127,7 +138,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	}
 	defer st.Close()
 
-	// 子命令分别连接到创建、读取和列表路径，激活与回滚不在本阶段范围内。
+	// 子命令分别连接到版本维护或激活路径；rollback 与 activate 共享同一 Store 事务语义。
 	switch p.command {
 	case "create":
 		return createConfigVersion(ctx, st, manifest, output)
@@ -135,6 +146,8 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		return getConfigVersion(ctx, st, p.versionID, output)
 	case "list":
 		return listConfigVersions(ctx, st, p.limit, output)
+	case "activate", "rollback":
+		return activateConfigVersion(ctx, st, p.command, p.versionID, output)
 	default:
 		return errors.New("unknown subcommand; use -help")
 	}
@@ -222,6 +235,8 @@ func parseArguments(args []string) (arguments, error) {
 			p.limit = parsed
 			return nil
 		})
+	case "activate", "rollback":
+		addString("version-id", &p.versionID)
 	default:
 		return arguments{}, errors.New("unknown subcommand; use -help")
 	}
@@ -250,8 +265,30 @@ func parseArguments(args []string) (arguments, error) {
 		if p.limit < 1 || p.limit > 100 {
 			return arguments{}, errors.New("limit must be between 1 and 100")
 		}
+	case "activate", "rollback":
+		// 激活和回滚都只能指向已有的 cfg_ 版本，不能从命令行传入 Manifest 或作用域。
+		if !validConfigVersionID(p.versionID) {
+			return arguments{}, errors.New("a valid version-id is required")
+		}
 	}
 	return p, nil
+}
+
+func activateConfigVersion(ctx context.Context, st *store.Store, command, versionID string, output io.Writer) error {
+	// Store 在事务中锁定目标版本和当前指针，保证激活结果始终绑定完整的 revision/hash。
+	activation, err := st.ActivateConfigVersion(ctx, store.ConfigActivationParams{
+		Scope:     configScope,
+		VersionID: versionID,
+		CreatedBy: configCreatedBy,
+	})
+	if err != nil {
+		return configActivationError(command+" configuration", err)
+	}
+	// 只输出激活元数据，不输出 Manifest、Prompt、密钥或其他运行时敏感内容。
+	if err := writeJSON(output, configActivationOutputFromValue(activation)); err != nil {
+		return errors.New("configuration activation committed but output failed; verify state before retrying")
+	}
+	return nil
 }
 
 func readManifestFile(ctx context.Context, path string) ([]byte, error) {
@@ -341,6 +378,30 @@ func configVersionError(op string, err error) error {
 		return errors.New("configuration version not found")
 	default:
 		return errors.New(op + " failed")
+	}
+}
+
+func configActivationError(op string, err error) error {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return commandError(op, err)
+	case errors.Is(err, store.ErrInvalidConfigActivation):
+		return errors.New("invalid configuration activation")
+	case errors.Is(err, store.ErrConfigVersionNotFound):
+		return errors.New("configuration version not found")
+	default:
+		return errors.New(op + " failed")
+	}
+}
+
+func configActivationOutputFromValue(value store.ConfigActivation) configActivationOutput {
+	return configActivationOutput{
+		Scope:        value.Scope,
+		VersionID:    value.VersionID,
+		Revision:     value.Revision,
+		ManifestHash: value.ManifestHash,
+		ActivatedAt:  value.ActivatedAt.UTC().Format(time.RFC3339Nano),
+		ActivatedBy:  value.ActivatedBy,
 	}
 }
 

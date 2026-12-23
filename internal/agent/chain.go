@@ -88,6 +88,7 @@ type Agent struct {
 // 因此同一个 Agent 可以并发复用。
 type runState struct {
 	question string
+	model    string
 	stage    Stage
 	messages []llm.Message
 	content  string
@@ -197,6 +198,11 @@ func newAgent(ctx context.Context, client *llm.Client, automatic, documents tool
 // 无工具成功路径最少调用模型三次（分析、一次 answer 决策、回答）；
 // 每次工具调用后还会多一轮决策，模型调用总数受 maxToolDecisions 约束。
 func (a *Agent) Run(ctx context.Context, question string) (Result, error) {
+	return a.RunWithModel(ctx, question, "")
+}
+
+// RunWithModel 使用 Run 快照中的模型执行自动模式；空模型表示沿用客户端启动配置。
+func (a *Agent) RunWithModel(ctx context.Context, question, model string) (Result, error) {
 	trimmed := strings.TrimSpace(question)
 	if trimmed == "" {
 		return Result{}, ErrEmptyQuestion
@@ -206,7 +212,7 @@ func (a *Agent) Run(ctx context.Context, question string) (Result, error) {
 		return Result{}, err
 	}
 
-	outcome, err := a.workflow.Invoke(ctx, workflowInput{Task: workflowTaskAuto, Question: trimmed})
+	outcome, err := a.workflow.Invoke(ctx, workflowInput{Task: workflowTaskAuto, Question: trimmed, Model: model})
 	if err != nil {
 		return Result{}, err
 	}
@@ -245,7 +251,7 @@ func prepareAnalysis(_ context.Context, question string) (runState, error) {
 // callModel 调用一次模型，只保留原始文本，并清理已消费的消息。
 func callModel(client *llm.Client) func(context.Context, runState) (runState, error) {
 	return func(ctx context.Context, state runState) (runState, error) {
-		reply, err := client.Chat(ctx, state.messages)
+		reply, err := chatModel(client, ctx, state.model, state.messages)
 		if err != nil {
 			// 保留 *llm.Error 与 Context 错误的判断能力。
 			return state, &StageError{Stage: state.stage, Op: opModel, Err: err}
@@ -258,6 +264,13 @@ func callModel(client *llm.Client) func(context.Context, runState) (runState, er
 		state.messages = nil
 		return state, nil
 	}
+}
+
+func chatModel(client *llm.Client, ctx context.Context, model string, messages []llm.Message) (llm.Reply, error) {
+	if strings.TrimSpace(model) == "" {
+		return client.Chat(ctx, messages)
+	}
+	return client.ChatWithModel(ctx, model, messages)
 }
 
 // parseAnalysis 解析分析阶段的输出。

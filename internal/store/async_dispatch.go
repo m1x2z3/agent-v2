@@ -14,21 +14,24 @@ var ErrAsyncRunNotPublishable = errors.New("store: async run is not publishable"
 
 // AsyncPublishEnvelope 是从数据库读取的固定投递快照，不包含原始用户消息正文。
 type AsyncPublishEnvelope struct {
-	TenantID         string
-	RunID            string
-	ConversationID   string
-	UserMessageID    string
-	RequestID        string
-	CreatedBy        string
-	Mode             RunMode
-	Model            string
-	ContractVersion  int
-	DeadlineAt       time.Time
-	ProfileHash      string
-	InputHash        string
-	ApproverUserID   string
-	ExecutionVersion int
-	AttemptedAt      *time.Time
+	TenantID           string
+	RunID              string
+	ConversationID     string
+	UserMessageID      string
+	RequestID          string
+	CreatedBy          string
+	Mode               RunMode
+	Model              string
+	ConfigVersionID    string
+	ConfigRevision     int64
+	ConfigManifestHash string
+	ContractVersion    int
+	DeadlineAt         time.Time
+	ProfileHash        string
+	InputHash          string
+	ApproverUserID     string
+	ExecutionVersion   int
+	AttemptedAt        *time.Time
 }
 
 func (AsyncPublishEnvelope) String() string   { return "store.AsyncPublishEnvelope{redacted}" }
@@ -47,7 +50,8 @@ func (AsyncPublishState) GoString() string { return "store.AsyncPublishState{red
 
 const asyncPublishEnvelopeSQL = `
 	select r.tenant_id, r.id, r.conversation_id, r.user_message_id, r.request_id,
-	       r.created_by, r.mode, r.model, r.async_contract_version,
+	       r.created_by, r.mode, r.model, r.config_version_id, r.config_revision,
+	       r.config_manifest_hash, r.async_contract_version,
 	       r.async_deadline_at, r.async_profile_hash, r.async_input_hash,
 	       coalesce(r.approver_user_id, ''), coalesce(r.execution_version, 0),
 	       r.created_at, r.async_dispatch_attempted_at, r.async_dispatch_status,
@@ -87,9 +91,12 @@ func (s *Store) LoadAsyncPublishEnvelope(ctx context.Context, tenantID, runID st
 	var messageRole, messageContent string
 	var createdAt time.Time
 	var attemptedAt *time.Time
+	var configVersionID, configManifestHash *string
+	var configRevision *int64
 	err := s.pool.QueryRow(opCtx, asyncPublishEnvelopeSQL, tenantID, runID).Scan(
 		&envelope.TenantID, &envelope.RunID, &envelope.ConversationID, &envelope.UserMessageID,
 		&envelope.RequestID, &envelope.CreatedBy, &envelope.Mode, &envelope.Model,
+		&configVersionID, &configRevision, &configManifestHash,
 		&envelope.ContractVersion, &envelope.DeadlineAt, &envelope.ProfileHash,
 		&envelope.InputHash, &envelope.ApproverUserID, &envelope.ExecutionVersion,
 		&createdAt, &attemptedAt, &status, &messageRole, &messageContent,
@@ -100,6 +107,12 @@ func (s *Store) LoadAsyncPublishEnvelope(ctx context.Context, tenantID, runID st
 	if err != nil {
 		return AsyncPublishEnvelope{}, storeOpError(opCtx, "load async publish envelope")
 	}
+	if configVersionID == nil || configRevision == nil || configManifestHash == nil {
+		return AsyncPublishEnvelope{}, ErrInvalidAsyncRunData
+	}
+	envelope.ConfigVersionID = *configVersionID
+	envelope.ConfigRevision = *configRevision
+	envelope.ConfigManifestHash = *configManifestHash
 	envelope.AttemptedAt = cloneTimePtr(attemptedAt)
 
 	// 只有 pending 且尚未抢占的 Run 可以进入一次新的 Redis 写尝试。
@@ -240,6 +253,8 @@ func (s *Store) markAsyncDispatchFact(ctx context.Context, tenantID, runID, stat
 func validateAsyncPublishEnvelope(envelope AsyncPublishEnvelope, createdAt time.Time, messageContent string) error {
 	if envelope.ContractVersion != asyncContractVersion ||
 		envelope.Mode != RunModeAuto && envelope.Mode != RunModeDocuments && envelope.Mode != RunModeCreateIssue ||
+		!validConfigVersionID(envelope.ConfigVersionID) || envelope.ConfigRevision <= 0 ||
+		!validConfigVersionHash(envelope.ConfigManifestHash) ||
 		!envelope.DeadlineAt.After(createdAt) || !validAsyncHash(envelope.ProfileHash) ||
 		!validAsyncHash(envelope.InputHash) ||
 		asyncInputHashForStored(envelope.TenantID, envelope.CreatedBy, envelope.ConversationID,

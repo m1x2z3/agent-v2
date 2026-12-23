@@ -42,8 +42,11 @@ type WorkerExecutionStore interface {
 // WorkerAgent 是三种异步模式共用的已有 Agent 入口。
 type WorkerAgent interface {
 	Run(context.Context, string) (agent.Result, error)
+	RunWithModel(context.Context, string, string) (agent.Result, error)
 	RunDocuments(context.Context, string) (agent.Result, error)
+	RunDocumentsWithModel(context.Context, string, string) (agent.Result, error)
 	PrepareIssueDraft(context.Context, tool.IdentityRechecker, string) (agent.IssueDraftResult, error)
+	PrepareIssueDraftWithModel(context.Context, tool.IdentityRechecker, string, string) (agent.IssueDraftResult, error)
 }
 
 // WorkerIdentity 提供后台身份复查和 Issue 草拟期间的再次复查。
@@ -304,9 +307,9 @@ func (w *Worker) executeStandard(ctx, executionCtx context.Context, entry Consum
 		err    error
 	)
 	if execution.Mode == store.RunModeDocuments {
-		result, err = w.agent.RunDocuments(executionCtx, execution.Question)
+		result, err = w.agent.RunDocumentsWithModel(executionCtx, execution.Question, execution.Model)
 	} else {
-		result, err = w.agent.Run(executionCtx, execution.Question)
+		result, err = w.agent.RunWithModel(executionCtx, execution.Question, execution.Model)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -344,7 +347,9 @@ func (w *Worker) executeStandard(ctx, executionCtx context.Context, entry Consum
 }
 
 func (w *Worker) executeIssueDraft(ctx, executionCtx context.Context, entry ConsumerEntry, execution *store.AsyncWorkerExecution) (WorkerMessageResult, error) {
-	draft, err := w.agent.PrepareIssueDraft(executionCtx, w.identity, execution.Question)
+	draft, err := w.agent.PrepareIssueDraftWithModel(
+		executionCtx, w.identity, execution.Question, execution.Model,
+	)
 	if err != nil {
 		if ctx.Err() != nil {
 			return WorkerMessageResult{StreamID: entry.StreamID, Status: WorkerMessageClaimed}, ctx.Err()
@@ -489,7 +494,9 @@ func asyncWorkerClaimParams(entry ConsumerEntry) store.AsyncWorkerClaimParams {
 		TenantID: entry.TenantID, RunID: entry.RunID, ConversationID: entry.ConversationID,
 		UserMessageID: entry.UserMessageID, RequestID: entry.RequestID, CreatedBy: entry.CreatedBy,
 		Mode: store.RunMode(entry.Mode), Model: entry.Model, ContractVersion: entry.ContractVersion,
-		DeadlineAt: entry.DeadlineAt, ProfileHash: entry.ProfileHash, InputHash: entry.InputHash,
+		ConfigVersionID: entry.ConfigVersionID, ConfigRevision: entry.ConfigRevision,
+		ConfigManifestHash: entry.ConfigManifestHash,
+		DeadlineAt:         entry.DeadlineAt, ProfileHash: entry.ProfileHash, InputHash: entry.InputHash,
 		ApproverUserID: entry.ApproverUserID, ExecutionVersion: entry.ExecutionVersion,
 		StreamID: entry.StreamID,
 	}

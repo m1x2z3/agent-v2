@@ -37,6 +37,7 @@ const (
 type workflowInput struct {
 	Task     string
 	Question string
+	Model    string
 }
 
 func (workflowInput) String() string   { return "agent.workflowInput{redacted}" }
@@ -134,6 +135,7 @@ func autoAnalyzeNode(client *llm.Client) func(context.Context, workflowInput) (r
 		if err != nil {
 			return runState{}, err
 		}
+		state.model = input.Model
 		state, err = callModel(client)(ctx, state)
 		if err != nil {
 			return runState{}, err
@@ -144,7 +146,7 @@ func autoAnalyzeNode(client *llm.Client) func(context.Context, workflowInput) (r
 
 func documentAnalyzeNode(client *llm.Client) func(context.Context, workflowInput) (documentRunState, error) {
 	return func(ctx context.Context, input workflowInput) (documentRunState, error) {
-		return analyzeDocumentQuestion(client)(ctx, input.Question)
+		return analyzeDocumentQuestion(client, input.Model)(ctx, input.Question)
 	}
 }
 
@@ -194,7 +196,7 @@ func (issueDraftState) GoString() string { return "agent.issueDraftState{redacte
 func issueAnalyzeNode(client *llm.Client) func(context.Context, workflowInput) (issueDraftState, error) {
 	draft := draftIssue(client)
 	return func(ctx context.Context, input workflowInput) (issueDraftState, error) {
-		outcome, err := draft(ctx, input.Question)
+		outcome, err := draft(ctx, input.Question, input.Model)
 		if err != nil {
 			return issueDraftState{}, err
 		}

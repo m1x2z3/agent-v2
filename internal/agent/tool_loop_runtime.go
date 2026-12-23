@@ -79,7 +79,7 @@ func (r *ToolLoopRuntime) run(ctx context.Context, state runState) (runState, er
 			maxToolDecisions-state.decisionCount,
 		)
 
-		reply, err := r.client.Chat(ctx, state.messages)
+		reply, err := chatModel(r.client, ctx, state.model, state.messages)
 		if err != nil {
 			return state, &StageError{Stage: StageToolDecision, Op: opModel, Err: err}
 		}

@@ -390,6 +390,36 @@ func TestChatSendsExpectedRequest(t *testing.T) {
 	requireReplyFields(t)
 }
 
+func TestChatWithModelUsesPerCallModelWithoutMutatingClient(t *testing.T) {
+	client, rec := newUpstream(t, http.StatusOK, successBody)
+
+	if _, err := client.ChatWithModel(context.Background(), "snapshot-model",
+		[]Message{{Role: RoleUser, Content: "你好"}}); err != nil {
+		t.Fatalf("ChatWithModel() error = %v, want nil", err)
+	}
+	_, _, _, _, body := rec.snapshot()
+	var payload struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("request body is not valid JSON: %v", err)
+	}
+	if payload.Model != "snapshot-model" {
+		t.Fatalf("model = %q, want %q", payload.Model, "snapshot-model")
+	}
+
+	if _, err := client.Chat(context.Background(), []Message{{Role: RoleUser, Content: "你好"}}); err != nil {
+		t.Fatalf("Chat() error = %v, want nil", err)
+	}
+	_, _, _, _, body = rec.snapshot()
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("second request body is not valid JSON: %v", err)
+	}
+	if payload.Model != "deepseek-chat" {
+		t.Fatalf("client model mutated to %q, want %q", payload.Model, "deepseek-chat")
+	}
+}
+
 func TestChatAcceptsAllRoles(t *testing.T) {
 	client, rec := newUpstream(t, http.StatusOK, successBody)
 

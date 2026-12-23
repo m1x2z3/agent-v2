@@ -64,6 +64,7 @@ type Run struct {
 	Status             RunStatus
 	Mode               RunMode
 	Model              string
+	Config             *RunConfigSnapshot
 	AnalysisSummary    string
 	ErrorCode          string
 	ErrorStage         string
@@ -225,6 +226,11 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (out Run, c
 		return Run{}, false, ErrIdempotencyConflict
 	}
 
+	configSnapshot, err := loadRunConfigSnapshotTx(opCtx, tx)
+	if err != nil {
+		return Run{}, false, err
+	}
+
 	// create_issue 新建时先确认双方当前资格；重放不探测后来的候选变化。
 	if params.Mode == RunModeCreateIssue {
 		if err := actors[params.ApproverUserID].requireApprover(); err != nil {
@@ -274,7 +280,8 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (out Run, c
 		UserMessageID:   params.UserMessageID,
 		RequestID:       params.RequestID,
 		Status:          RunStatusRunning,
-		Model:           params.Model,
+		Model:           configSnapshot.Model,
+		Config:          &configSnapshot,
 		Mode:            params.Mode,
 		ApproverUserID:  params.ApproverUserID,
 		DraftDeadlineAt: draftDeadlineAt,
@@ -290,12 +297,14 @@ func (s *Store) StartRun(ctx context.Context, params StartRunParams) (out Run, c
 	err = tx.QueryRow(opCtx, `
 		insert into agent_runs
 			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, status, model, mode, created_by,
+			 config_version_id, config_revision, config_manifest_hash,
 			 approver_user_id, draft_deadline_at, execution_version)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		returning created_at`,
 		params.TenantID, params.RunID, params.ConversationID, params.UserMessageID,
-		params.RequestID, params.IdempotencyKey, string(RunStatusRunning), params.Model, params.Mode,
-		params.UserID, nullableString(params.ApproverUserID), draftDeadline, executionVersion,
+		params.RequestID, params.IdempotencyKey, string(RunStatusRunning), configSnapshot.Model, params.Mode,
+		params.UserID, configSnapshot.VersionID, configSnapshot.Revision, configSnapshot.ManifestHash,
+		nullableString(params.ApproverUserID), draftDeadline, executionVersion,
 	).Scan(&run.CreatedAt)
 	if err != nil {
 		if isIdempotencyConflict(err) {
@@ -380,10 +389,14 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, userID, idempoten
 	var question string
 	var draftDeadlineAt *time.Time
 	var executionVersion *int
+	var configVersionID *string
+	var configRevision *int64
+	var configManifestHash *string
 
 	// 只按租户、创建者和幂等键读取；用户消息原文只用于事务内的精确重放比较。
 	err := q.QueryRow(ctx, `
 		select r.id, r.conversation_id, r.user_message_id, r.request_id, r.status, r.model, r.mode,
+		       r.config_version_id, r.config_revision, r.config_manifest_hash,
 		       coalesce(r.approver_user_id, ''), r.draft_deadline_at, r.execution_version,
 		       r.created_at, m.content
 		from agent_runs r
@@ -394,6 +407,7 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, userID, idempoten
 		where r.tenant_id = $1 and r.created_by = $2 and r.idempotency_key = $3`,
 		tenantID, userID, idempotencyKey,
 	).Scan(&run.ID, &run.ConversationID, &run.UserMessageID, &run.RequestID, &status, &run.Model, &run.Mode,
+		&configVersionID, &configRevision, &configManifestHash,
 		&run.ApproverUserID, &draftDeadlineAt, &executionVersion, &run.CreatedAt, &question)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Run{}, "", false, nil
@@ -407,6 +421,18 @@ func findRunByKey(ctx context.Context, q rowQuerier, tenantID, userID, idempoten
 	run.DraftDeadlineAt = draftDeadlineAt
 	if executionVersion != nil {
 		run.ExecutionVersion = *executionVersion
+	}
+	if configVersionID != nil || configRevision != nil || configManifestHash != nil {
+		if configVersionID == nil || configRevision == nil || configManifestHash == nil {
+			return Run{}, "", false, ErrInvalidConfigActivation
+		}
+		run.Config = &RunConfigSnapshot{
+			VersionID: *configVersionID, Revision: *configRevision, ManifestHash: *configManifestHash,
+			Model: run.Model,
+		}
+		if err := validateRunConfigSnapshot(*run.Config); err != nil {
+			return Run{}, "", false, err
+		}
 	}
 	return run, question, true, nil
 }
@@ -595,10 +621,14 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	var asyncDeadline *time.Time
 	var asyncProfileHash, asyncInputHash, asyncDispatchStatus, asyncStreamID *string
 	var asyncAttemptedAt, asyncPublishedAt *time.Time
+	var configVersionID *string
+	var configRevision *int64
+	var configManifestHash *string
 	err := s.pool.QueryRow(opCtx, `
 		select r.id, r.conversation_id, r.user_message_id,
 		       r.assistant_message_id,
 		       r.request_id, r.status, r.model, r.mode, r.document_answer,
+		       r.config_version_id, r.config_revision, r.config_manifest_hash,
 		       r.analysis_summary, r.error_code, r.error_stage, r.error_op,
 		       r.prompt_tokens, r.completion_tokens, r.total_tokens,
 		       coalesce(r.approver_user_id, ''), r.draft_deadline_at, r.execution_version,
@@ -621,6 +651,7 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 		&result.Run.ID, &result.Run.ConversationID, &result.Run.UserMessageID,
 		&assistantMessageID,
 		&result.Run.RequestID, &status, &result.Run.Model, &result.Run.Mode, &documentAnswer,
+		&configVersionID, &configRevision, &configManifestHash,
 		&analysisSummary, &errorCode, &errorStage, &errorOp,
 		&promptTokens, &completionTokens, &totalTokens,
 		&result.Run.ApproverUserID, &result.Run.DraftDeadlineAt, &executionVersion,
@@ -643,6 +674,18 @@ func (s *Store) GetRunResult(ctx context.Context, tenantID, userID, runID string
 	result.Run.ErrorStage = stringValue(errorStage)
 	result.Run.ErrorOp = stringValue(errorOp)
 	result.Answer = stringValue(answer)
+	if configVersionID != nil || configRevision != nil || configManifestHash != nil {
+		if configVersionID == nil || configRevision == nil || configManifestHash == nil {
+			return RunResult{}, ErrInvalidConfigActivation
+		}
+		result.Run.Config = &RunConfigSnapshot{
+			VersionID: *configVersionID, Revision: *configRevision, ManifestHash: *configManifestHash,
+			Model: result.Run.Model,
+		}
+		if err := validateRunConfigSnapshot(*result.Run.Config); err != nil {
+			return RunResult{}, err
+		}
+	}
 	asyncSnapshot, err := asyncSnapshotFromColumnsForRead(result.Run.Status, result.Run.CreatedAt, asyncContractVersion,
 		asyncDeadline, asyncProfileHash, asyncInputHash, asyncDispatchStatus,
 		asyncStreamID, asyncAttemptedAt, asyncPublishedAt)

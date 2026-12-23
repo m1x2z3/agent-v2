@@ -140,7 +140,7 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 	for _, table := range []string{
 		"conversations", "messages", "agent_runs", "tool_calls", "schema_migrations",
 		"documents", "document_versions", "chunks",
-		"users", "tenants", "memberships", "error_logs", "approvals", "async_recovery_cases", "config_versions",
+		"users", "tenants", "memberships", "error_logs", "approvals", "async_recovery_cases", "config_versions", "config_activation",
 	} {
 		if !tableExistsIn(t, st, table) {
 			t.Fatalf("table %s was not created", table)
@@ -148,7 +148,7 @@ func TestIntegrationMigrateCreatesCoreTables(t *testing.T) {
 	}
 
 	// 已知版本逐条核对，不能依赖无 ORDER BY 的 QueryRow 恰好返回版本 1。
-	for i, wantName := range []string{"0001_core.sql", "0002_documents.sql", "0003_document_answer.sql", "0004_identity.sql", "0005_business_ownership.sql", "0006_issues.sql", "0007_git_repositories.sql", "0008_error_logs.sql", "0009_memberships_tenant_index.sql", "0010_issue_creation.sql", "0011_approvals.sql", "0012_run_approvals.sql", "0013_run_reconciliation.sql", "0014_async_runs.sql", "0015_async_dispatch.sql", "0016_async_worker.sql", "0017_async_api_cancel.sql", "0018_async_recovery.sql", "0019_config_versions.sql"} {
+	for i, wantName := range []string{"0001_core.sql", "0002_documents.sql", "0003_document_answer.sql", "0004_identity.sql", "0005_business_ownership.sql", "0006_issues.sql", "0007_git_repositories.sql", "0008_error_logs.sql", "0009_memberships_tenant_index.sql", "0010_issue_creation.sql", "0011_approvals.sql", "0012_run_approvals.sql", "0013_run_reconciliation.sql", "0014_async_runs.sql", "0015_async_dispatch.sql", "0016_async_worker.sql", "0017_async_api_cancel.sql", "0018_async_recovery.sql", "0019_config_versions.sql", "0020_config_activation.sql", "0021_run_config_snapshots.sql"} {
 		var name string
 		var checksumLen int
 		if err := st.pool.QueryRow(ctx,

@@ -234,7 +234,9 @@ func TestIntegrationAsyncRunReplayAfterWorkerClaim(t *testing.T) {
 		DeadlineAt:      created.Async.DeadlineAt,
 		ProfileHash:     created.Async.ProfileHash,
 		InputHash:       created.Async.InputHash,
-		StreamID:        "1710000000000-0",
+		ConfigVersionID: created.Config.VersionID, ConfigRevision: created.Config.Revision,
+		ConfigManifestHash: created.Config.ManifestHash,
+		StreamID:           "1710000000000-0",
 	})
 	if err != nil || !claimed.Claimed {
 		t.Fatalf("ClaimAsyncRun = (%+v, %v), want running", claimed, err)

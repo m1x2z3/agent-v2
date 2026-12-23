@@ -191,6 +191,11 @@ func (s *Store) StartAsyncRun(ctx context.Context, params StartAsyncRunParams) (
 		return existing, false, nil
 	}
 
+	configSnapshot, err := loadRunConfigSnapshotTx(opCtx, tx)
+	if err != nil {
+		return Run{}, false, err
+	}
+
 	// 4. 新建 create_issue 需要在锁后确认指定审批人仍是有效的审批角色。
 	if startParams.Mode == RunModeCreateIssue {
 		if err := actors[startParams.ApproverUserID].requireApprover(); err != nil {
@@ -223,7 +228,7 @@ func (s *Store) StartAsyncRun(ctx context.Context, params StartAsyncRunParams) (
 	run := Run{
 		ID: startParams.RunID, ConversationID: startParams.ConversationID,
 		UserMessageID: message.ID, RequestID: startParams.RequestID,
-		Status: RunStatusQueued, Model: startParams.Model, Mode: startParams.Mode,
+		Status: RunStatusQueued, Model: configSnapshot.Model, Config: &configSnapshot, Mode: startParams.Mode,
 		ApproverUserID: startParams.ApproverUserID, CreatedAt: message.CreatedAt,
 		Async: &AsyncExecutionSnapshot{
 			ContractVersion: params.Execution.ContractVersion,
@@ -240,14 +245,16 @@ func (s *Store) StartAsyncRun(ctx context.Context, params StartAsyncRunParams) (
 	err = tx.QueryRow(opCtx, `
 		insert into agent_runs
 			(tenant_id, id, conversation_id, user_message_id, request_id, idempotency_key, created_at,
-			 status, model, mode, created_by, approver_user_id, draft_deadline_at, execution_version,
+			 status, model, mode, created_by, config_version_id, config_revision, config_manifest_hash,
+			 approver_user_id, draft_deadline_at, execution_version,
 			 async_contract_version, async_deadline_at, async_profile_hash, async_input_hash, async_dispatch_status)
-		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
 		returning created_at`,
 		startParams.TenantID, startParams.RunID, startParams.ConversationID, startParams.UserMessageID,
 		startParams.RequestID, startParams.IdempotencyKey, dbNow, string(RunStatusQueued),
-		startParams.Model, startParams.Mode, startParams.UserID, nullableString(startParams.ApproverUserID),
-		draftDeadline, executionVersion, params.Execution.ContractVersion, deadline,
+		configSnapshot.Model, startParams.Mode, startParams.UserID,
+		configSnapshot.VersionID, configSnapshot.Revision, configSnapshot.ManifestHash,
+		nullableString(startParams.ApproverUserID), draftDeadline, executionVersion, params.Execution.ContractVersion, deadline,
 		params.Execution.ProfileHash, inputHash, string(AsyncDispatchStatusPending),
 	).Scan(&run.CreatedAt)
 	if err != nil {

@@ -44,7 +44,7 @@ func TestDecodeConsumerEntryRejectsInvalidEnvelope(t *testing.T) {
 		{
 			name: "invalid schema version",
 			edit: func(message *RedisStreamMessage) {
-				message.Fields[0].Value = "2"
+				message.Fields[0].Value = "1"
 			},
 			want: ErrInvalidConsumerEntry,
 		},

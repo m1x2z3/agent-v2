@@ -91,7 +91,9 @@ func recoverySnapshot(status store.RunStatus, dispatch store.AsyncDispatchStatus
 		TenantID: "tenant-a", RunID: "run-a", ConversationID: "conversation-a",
 		UserMessageID: "message-a", RequestID: "request-a", CreatedBy: "user-a",
 		Status: status, Mode: store.RunModeAuto, Model: "model-a",
-		ExecutionVersion: 0, CreatedAt: time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC),
+		ConfigVersionID: "cfg_00000000-0000-4000-8000-000000000001", ConfigRevision: 1,
+		ConfigManifestHash: strings.Repeat("c", 64),
+		ExecutionVersion:   0, CreatedAt: time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC),
 		Async: &store.AsyncExecutionSnapshot{
 			ContractVersion: queue.AsyncContractVersion, DeadlineAt: deadline,
 			ProfileHash: strings.Repeat("a", 64), InputHash: strings.Repeat("b", 64),
@@ -106,11 +108,14 @@ func recoveryTimePtr(value time.Time) *time.Time {
 
 func recoveryMessage(snapshot store.AsyncRecoverySnapshot, streamID string) queue.RedisStreamMessage {
 	entry := queue.RedisStreamMessage{ID: streamID, Fields: []queue.RedisStreamField{
-		recoveryField("schema_version", "1"), recoveryField("tenant_id", snapshot.TenantID),
+		recoveryField("schema_version", "2"), recoveryField("tenant_id", snapshot.TenantID),
 		recoveryField("run_id", snapshot.RunID), recoveryField("conversation_id", snapshot.ConversationID),
 		recoveryField("user_message_id", snapshot.UserMessageID), recoveryField("request_id", snapshot.RequestID),
 		recoveryField("created_by", snapshot.CreatedBy), recoveryField("mode", string(snapshot.Mode)),
 		recoveryField("model", snapshot.Model), recoveryField("async_contract_version", "1"),
+		recoveryField("config_version_id", snapshot.ConfigVersionID),
+		recoveryField("config_revision", "1"),
+		recoveryField("config_manifest_hash", snapshot.ConfigManifestHash),
 		recoveryField("async_deadline_at", snapshot.Async.DeadlineAt.Format(time.RFC3339Nano)),
 		recoveryField("async_profile_hash", snapshot.Async.ProfileHash),
 		recoveryField("async_input_hash", snapshot.Async.InputHash), recoveryField("execution_version", "0"),

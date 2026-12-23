@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	StreamSchemaVersion  = "1"
+	StreamSchemaVersion  = "2"
 	AsyncContractVersion = 1
 )
 
@@ -53,20 +53,23 @@ var (
 //
 // Question、幂等键、Prompt、Token、工具参数和工具结果均不在此类型中。
 type StreamEnvelope struct {
-	TenantID         string
-	RunID            string
-	ConversationID   string
-	UserMessageID    string
-	RequestID        string
-	CreatedBy        string
-	Mode             string
-	Model            string
-	DeadlineAt       time.Time
-	ProfileHash      string
-	InputHash        string
-	ApproverUserID   string
-	ExecutionVersion int
-	ContractVersion  int
+	TenantID           string
+	RunID              string
+	ConversationID     string
+	UserMessageID      string
+	RequestID          string
+	CreatedBy          string
+	Mode               string
+	Model              string
+	ConfigVersionID    string
+	ConfigRevision     int64
+	ConfigManifestHash string
+	DeadlineAt         time.Time
+	ProfileHash        string
+	InputHash          string
+	ApproverUserID     string
+	ExecutionVersion   int
+	ContractVersion    int
 }
 
 func (StreamEnvelope) String() string   { return "queue.StreamEnvelope{redacted}" }
@@ -78,7 +81,8 @@ func (StreamEnvelope) GoString() string { return "queue.StreamEnvelope{redacted}
 func (e StreamEnvelope) Validate() error {
 	if e.TenantID == "" || e.RunID == "" || e.ConversationID == "" ||
 		e.UserMessageID == "" || e.RequestID == "" || e.CreatedBy == "" ||
-		e.Mode == "" || e.Model == "" || e.ProfileHash == "" || e.InputHash == "" ||
+		e.Mode == "" || e.Model == "" || e.ConfigVersionID == "" || e.ConfigRevision <= 0 ||
+		e.ConfigManifestHash == "" || e.ProfileHash == "" || e.InputHash == "" ||
 		e.DeadlineAt.IsZero() || e.ContractVersion != AsyncContractVersion {
 		return fmt.Errorf("queue: invalid stream envelope")
 	}

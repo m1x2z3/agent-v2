@@ -22,6 +22,11 @@ type documentRunState struct {
 // RunDocuments 固定执行分析和一次文档搜索；无候选直接拒答，否则再调用一次回答模型。
 // 与 Run 分开入口，避免改变现有自动工具模式；任何错误都不返回部分结果。
 func (a *Agent) RunDocuments(ctx context.Context, question string) (Result, error) {
+	return a.RunDocumentsWithModel(ctx, question, "")
+}
+
+// RunDocumentsWithModel 使用 Run 快照中的模型执行文档模式；空模型表示沿用客户端启动配置。
+func (a *Agent) RunDocumentsWithModel(ctx context.Context, question, model string) (Result, error) {
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return Result{}, ErrEmptyQuestion
@@ -30,7 +35,7 @@ func (a *Agent) RunDocuments(ctx context.Context, question string) (Result, erro
 	if err := authorizeRun(ctx); err != nil {
 		return Result{}, err
 	}
-	outcome, err := a.workflow.Invoke(ctx, workflowInput{Task: workflowTaskDocuments, Question: question})
+	outcome, err := a.workflow.Invoke(ctx, workflowInput{Task: workflowTaskDocuments, Question: question, Model: model})
 	if err != nil {
 		return Result{}, err
 	}
@@ -40,13 +45,13 @@ func (a *Agent) RunDocuments(ctx context.Context, question string) (Result, erro
 	return *outcome.Answered, nil
 }
 
-func analyzeDocumentQuestion(client *llm.Client) func(context.Context, string) (documentRunState, error) {
+func analyzeDocumentQuestion(client *llm.Client, model string) func(context.Context, string) (documentRunState, error) {
 	return func(ctx context.Context, question string) (documentRunState, error) {
 		if err := ctx.Err(); err != nil {
 			return documentRunState{}, &StageError{Stage: StageAnalysis, Op: opModel, Err: err}
 		}
 		state, err := callModel(client)(ctx, runState{
-			question: question, stage: StageAnalysis, messages: documentAnalysisMessages(question),
+			question: question, model: model, stage: StageAnalysis, messages: documentAnalysisMessages(question),
 		})
 		if err != nil {
 			return documentRunState{}, err

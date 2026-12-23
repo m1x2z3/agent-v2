@@ -532,6 +532,7 @@ func TestCreateRunStoreErrorsAreMapped(t *testing.T) {
 		{"not found", store.ErrConversationNotFound, http.StatusNotFound, codeConversationNotFound},
 		{"conflict", store.ErrIdempotencyConflict, http.StatusConflict, codeIdempotencyConflict},
 		{"deadline", context.DeadlineExceeded, http.StatusGatewayTimeout, codeRequestTimeout},
+		{"config activation unavailable", store.ErrConfigActivationNotFound, http.StatusServiceUnavailable, codeConfigActivationUnavailable},
 		{"other", errors.New("boom"), http.StatusInternalServerError, codeInternalError},
 	}
 

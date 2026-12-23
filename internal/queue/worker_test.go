@@ -106,11 +106,23 @@ func (f *workerAgentFake) Run(context.Context, string) (agent.Result, error) {
 	f.autoCalls++
 	return f.autoResult, f.autoErr
 }
+func (f *workerAgentFake) RunWithModel(context.Context, string, string) (agent.Result, error) {
+	f.autoCalls++
+	return f.autoResult, f.autoErr
+}
 func (f *workerAgentFake) RunDocuments(context.Context, string) (agent.Result, error) {
 	f.docCalls++
 	return f.docResult, f.docErr
 }
+func (f *workerAgentFake) RunDocumentsWithModel(context.Context, string, string) (agent.Result, error) {
+	f.docCalls++
+	return f.docResult, f.docErr
+}
 func (f *workerAgentFake) PrepareIssueDraft(context.Context, tool.IdentityRechecker, string) (agent.IssueDraftResult, error) {
+	f.draftCalls++
+	return f.draft, f.draftErr
+}
+func (f *workerAgentFake) PrepareIssueDraftWithModel(context.Context, tool.IdentityRechecker, string, string) (agent.IssueDraftResult, error) {
 	f.draftCalls++
 	return f.draft, f.draftErr
 }
@@ -148,10 +160,13 @@ func workerIdentity() auth.CurrentIdentity {
 
 func workerEntry() RedisStreamMessage {
 	fields := []RedisStreamField{
-		{"schema_version", "1"}, {"tenant_id", "tenant-a"}, {"run_id", "run-a"},
+		{"schema_version", "2"}, {"tenant_id", "tenant-a"}, {"run_id", "run-a"},
 		{"conversation_id", "conversation-a"}, {"user_message_id", "message-a"},
 		{"request_id", "request-a"}, {"created_by", "user-a"}, {"mode", "auto"},
 		{"model", "model-a"}, {"async_contract_version", "1"},
+		{"config_version_id", "cfg_00000000-0000-4000-8000-000000000001"},
+		{"config_revision", "1"},
+		{"config_manifest_hash", strings.Repeat("c", 64)},
 		{"async_deadline_at", time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)},
 		{"async_profile_hash", strings.Repeat("a", 64)}, {"async_input_hash", strings.Repeat("b", 64)},
 		{"execution_version", "0"},
@@ -177,7 +192,9 @@ func claimedResult(mode store.RunMode) store.AsyncWorkerClaimResult {
 			TenantID: "tenant-a", RunID: "run-a", ConversationID: "conversation-a",
 			UserMessageID: "message-a", RequestID: "request-a", CreatedBy: "user-a",
 			Mode: mode, Model: "model-a", Question: "question",
-			DeadlineAt: time.Now().Add(time.Minute), ProfileHash: strings.Repeat("a", 64),
+			ConfigVersionID: "cfg_00000000-0000-4000-8000-000000000001", ConfigRevision: 1,
+			ConfigManifestHash: strings.Repeat("c", 64),
+			DeadlineAt:         time.Now().Add(time.Minute), ProfileHash: strings.Repeat("a", 64),
 			InputHash: strings.Repeat("b", 64), StreamID: "1710000000000-0",
 		},
 	}

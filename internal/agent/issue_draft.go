@@ -72,13 +72,13 @@ func (IssueDraftClarification) GoString() string { return "agent.IssueDraftClari
 
 // draftIssue 只调用一次模型，严格解析动作，并把合法原始参数交给纯解析器。
 // 它不发号、不创建审批单、不执行工具，也不写 Issue。
-func draftIssue(client *llm.Client) func(context.Context, string) (issueDraftOutcome, error) {
-	return func(ctx context.Context, question string) (issueDraftOutcome, error) {
+func draftIssue(client *llm.Client) func(context.Context, string, string) (issueDraftOutcome, error) {
+	return func(ctx context.Context, question, model string) (issueDraftOutcome, error) {
 		if err := ctx.Err(); err != nil {
 			return issueDraftOutcome{}, &StageError{Stage: StageAnalysis, Op: opModel, Err: err}
 		}
 		state, err := callModel(client)(ctx, runState{
-			question: question, stage: StageAnalysis, messages: issueDraftMessages(question),
+			question: question, model: model, stage: StageAnalysis, messages: issueDraftMessages(question),
 		})
 		if err != nil {
 			return issueDraftOutcome{}, err
@@ -134,7 +134,11 @@ type IssueDraftResult struct {
 }
 
 // prepareIssueDraft 在模型调用前后各复查一次身份；两次都要求原用户、原团队及两项权限。
-func (a *Agent) prepareIssueDraft(ctx context.Context, rechecker tool.IdentityRechecker, question string) (workflowOutcome, error) {
+func (a *Agent) prepareIssueDraft(ctx context.Context, rechecker tool.IdentityRechecker, question string, models ...string) (workflowOutcome, error) {
+	model := ""
+	if len(models) > 0 {
+		model = models[0]
+	}
 	if ctx == nil {
 		return workflowOutcome{}, auth.ErrIdentityContext
 	}
@@ -163,7 +167,7 @@ func (a *Agent) prepareIssueDraft(ctx context.Context, rechecker tool.IdentityRe
 	if err != nil {
 		return workflowOutcome{}, err
 	}
-	outcome, err := a.workflow.Invoke(firstCtx, workflowInput{Task: workflowTaskIssueDraft, Question: question})
+	outcome, err := a.workflow.Invoke(firstCtx, workflowInput{Task: workflowTaskIssueDraft, Question: question, Model: model})
 	if err != nil {
 		return workflowOutcome{}, err
 	}
@@ -213,7 +217,12 @@ func recheckIssueDraftIdentity(ctx context.Context, rechecker tool.IdentityReche
 
 // PrepareIssueDraft 是 HTTP/持久化层唯一的草拟入口；不暴露 workflowOutcome。
 func (a *Agent) PrepareIssueDraft(ctx context.Context, rechecker tool.IdentityRechecker, question string) (IssueDraftResult, error) {
-	outcome, err := a.prepareIssueDraft(ctx, rechecker, question)
+	return a.PrepareIssueDraftWithModel(ctx, rechecker, question, "")
+}
+
+// PrepareIssueDraftWithModel 使用 Run 快照中的模型生成草拟结果；空模型表示沿用客户端启动配置。
+func (a *Agent) PrepareIssueDraftWithModel(ctx context.Context, rechecker tool.IdentityRechecker, question, model string) (IssueDraftResult, error) {
+	outcome, err := a.prepareIssueDraft(ctx, rechecker, question, model)
 	if err != nil {
 		return IssueDraftResult{}, err
 	}

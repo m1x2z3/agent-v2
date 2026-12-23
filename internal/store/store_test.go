@@ -229,7 +229,7 @@ func TestMigrateRequiresStore(t *testing.T) {
 }
 
 // 完整升级的预期版本独立于嵌入目录；部分升级和回滚仍断言各自的历史版本。
-const expectedMigrationCount = 19
+const expectedMigrationCount = 21
 
 func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	files, err := migrationFS()
@@ -243,6 +243,16 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	}
 	if len(migrations) != expectedMigrationCount {
 		t.Fatalf("embedded migrations = %d, want %d", len(migrations), expectedMigrationCount)
+	}
+	if migrations[19].version != 20 || migrations[19].name != "0020_config_activation.sql" ||
+		!strings.Contains(migrations[19].sql, "create table config_activation") ||
+		!strings.Contains(migrations[19].sql, "config_activation_binding_guard") {
+		t.Fatal("第二十项迁移必须创建受约束的全局配置激活指针")
+	}
+	if migrations[20].version != 21 || migrations[20].name != "0021_run_config_snapshots.sql" ||
+		!strings.Contains(migrations[20].sql, "config_version_id") ||
+		!strings.Contains(migrations[20].sql, "agent_runs_config_snapshot_guard") {
+		t.Fatal("第二十一项迁移必须创建 Run 配置快照约束")
 	}
 	if migrations[18].version != 19 || migrations[18].name != "0019_config_versions.sql" ||
 		!strings.Contains(migrations[18].sql, "create table config_versions") ||

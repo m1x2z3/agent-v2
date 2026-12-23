@@ -178,12 +178,16 @@ func decodeAgentRequest(ctx context.Context, w http.ResponseWriter, r *http.Requ
 
 // executeAgent 只接受已校验的模式；两个 HTTP 入口都在模型配置检查之后调用。
 // 文档模式直接进入固定文档链，不经过自动工具决策，也不在失败后回退。
-func (h *Handler) executeAgent(ctx context.Context, question string, mode store.RunMode) (agent.Result, error) {
+func (h *Handler) executeAgent(ctx context.Context, question string, mode store.RunMode, model ...string) (agent.Result, error) {
+	selectedModel := ""
+	if len(model) > 0 {
+		selectedModel = model[0]
+	}
 	switch mode {
 	case store.RunModeDocuments:
-		return h.agent.RunDocuments(ctx, question)
+		return h.agent.RunDocumentsWithModel(ctx, question, selectedModel)
 	case store.RunModeAuto:
-		return h.agent.Run(ctx, question)
+		return h.agent.RunWithModel(ctx, question, selectedModel)
 	default:
 		return agent.Result{}, store.ErrInvalidInput
 	}

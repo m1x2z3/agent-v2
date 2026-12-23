@@ -84,19 +84,22 @@ func (AsyncRecoveryCase) GoString() string {
 // AsyncRecoverySnapshot 是核对投递证据所需的数据库权威快照。
 // 它不返回用户问题、审批提案正文、模型输出或工具数据。
 type AsyncRecoverySnapshot struct {
-	TenantID         string
-	RunID            string
-	ConversationID   string
-	UserMessageID    string
-	RequestID        string
-	CreatedBy        string
-	Status           RunStatus
-	Mode             RunMode
-	Model            string
-	ApproverUserID   string
-	ExecutionVersion int
-	CreatedAt        time.Time
-	Async            *AsyncExecutionSnapshot
+	TenantID           string
+	RunID              string
+	ConversationID     string
+	UserMessageID      string
+	RequestID          string
+	CreatedBy          string
+	Status             RunStatus
+	Mode               RunMode
+	Model              string
+	ConfigVersionID    string
+	ConfigRevision     int64
+	ConfigManifestHash string
+	ApproverUserID     string
+	ExecutionVersion   int
+	CreatedAt          time.Time
+	Async              *AsyncExecutionSnapshot
 }
 
 // AsyncRecoveryRunTarget 是扫描运行中 Run 时使用的最小安全定位信息。
@@ -135,10 +138,13 @@ func (s *Store) GetAsyncRecoverySnapshot(ctx context.Context, tenantID, runID st
 	var profileHash, inputHash, dispatchStatus, streamID *string
 	var attemptedAt, publishedAt *time.Time
 	var executionVersion *int
+	var configVersionID, configManifestHash *string
+	var configRevision *int64
 	// 只读取 Run 的定位、状态和异步摘要，恢复流程不需要也不允许读取用户正文。
 	err := s.pool.QueryRow(opCtx, `
 		select tenant_id, id, conversation_id, user_message_id, request_id, created_by,
-		       status, mode, model, coalesce(approver_user_id, ''), execution_version,
+		       status, mode, model, config_version_id, config_revision, config_manifest_hash,
+		       coalesce(approver_user_id, ''), execution_version,
 		       created_at, async_contract_version, async_deadline_at, async_profile_hash,
 		       async_input_hash, async_dispatch_status, async_stream_id,
 		       async_dispatch_attempted_at, async_published_at
@@ -147,6 +153,7 @@ func (s *Store) GetAsyncRecoverySnapshot(ctx context.Context, tenantID, runID st
 		tenantID, runID,
 	).Scan(&out.TenantID, &out.RunID, &out.ConversationID, &out.UserMessageID,
 		&out.RequestID, &out.CreatedBy, &status, &out.Mode, &out.Model,
+		&configVersionID, &configRevision, &configManifestHash,
 		&out.ApproverUserID, &executionVersion, &out.CreatedAt, &contractVersion,
 		&deadline, &profileHash, &inputHash, &dispatchStatus, &streamID,
 		&attemptedAt, &publishedAt)
@@ -156,6 +163,12 @@ func (s *Store) GetAsyncRecoverySnapshot(ctx context.Context, tenantID, runID st
 	if err != nil {
 		return AsyncRecoverySnapshot{}, storeOpError(opCtx, "get async recovery snapshot")
 	}
+	if configVersionID == nil || configRevision == nil || configManifestHash == nil {
+		return AsyncRecoverySnapshot{}, ErrInvalidAsyncRunData
+	}
+	out.ConfigVersionID = *configVersionID
+	out.ConfigRevision = *configRevision
+	out.ConfigManifestHash = *configManifestHash
 	if executionVersion != nil {
 		out.ExecutionVersion = *executionVersion
 	}

@@ -448,6 +448,9 @@ func samePublication(snapshot store.AsyncRecoverySnapshot, entry queue.ConsumerE
 		snapshot.CreatedBy == entry.CreatedBy &&
 		string(snapshot.Mode) == entry.Mode &&
 		snapshot.Model == entry.Model &&
+		snapshot.ConfigVersionID == entry.ConfigVersionID &&
+		snapshot.ConfigRevision == entry.ConfigRevision &&
+		snapshot.ConfigManifestHash == entry.ConfigManifestHash &&
 		snapshot.Async.ContractVersion == entry.ContractVersion &&
 		snapshot.Async.DeadlineAt.Equal(entry.DeadlineAt) &&
 		snapshot.Async.ProfileHash == entry.ProfileHash &&

@@ -104,6 +104,8 @@ func TestIntegrationCancelAsyncRunRejectsOtherStatesAndOwners(t *testing.T) {
 		UserMessageID: created.UserMessageID, RequestID: created.RequestID, CreatedBy: testUserID,
 		Mode: created.Mode, Model: created.Model, ContractVersion: 1, DeadlineAt: created.Async.DeadlineAt,
 		ProfileHash: created.Async.ProfileHash, InputHash: created.Async.InputHash, StreamID: "1710000000000-0",
+		ConfigVersionID: created.Config.VersionID, ConfigRevision: created.Config.Revision,
+		ConfigManifestHash: created.Config.ManifestHash,
 	})
 	if err != nil || !claimed.Claimed {
 		t.Fatalf("ClaimAsyncRun = (%+v, %v), want claimed", claimed, err)

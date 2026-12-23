@@ -16,21 +16,24 @@ var (
 // AsyncWorkerClaimParams 是 Worker 从 Stream 解码后传入 Store 的固定核对字段。
 // 这些字段只作为数据库核对候选，不能替代数据库中的权威值或身份。
 type AsyncWorkerClaimParams struct {
-	TenantID         string
-	RunID            string
-	ConversationID   string
-	UserMessageID    string
-	RequestID        string
-	CreatedBy        string
-	Mode             RunMode
-	Model            string
-	ContractVersion  int
-	DeadlineAt       time.Time
-	ProfileHash      string
-	InputHash        string
-	ApproverUserID   string
-	ExecutionVersion int
-	StreamID         string
+	TenantID           string
+	RunID              string
+	ConversationID     string
+	UserMessageID      string
+	RequestID          string
+	CreatedBy          string
+	Mode               RunMode
+	Model              string
+	ConfigVersionID    string
+	ConfigRevision     int64
+	ConfigManifestHash string
+	ContractVersion    int
+	DeadlineAt         time.Time
+	ProfileHash        string
+	InputHash          string
+	ApproverUserID     string
+	ExecutionVersion   int
+	StreamID           string
 }
 
 func (AsyncWorkerClaimParams) String() string   { return "store.AsyncWorkerClaimParams{redacted}" }
@@ -39,21 +42,24 @@ func (AsyncWorkerClaimParams) GoString() string { return "store.AsyncWorkerClaim
 // AsyncWorkerExecution 是一次成功领取后交给 Worker 的数据库权威快照。
 // Question 只存在于本次内存调用链，不进入日志、Redis、错误或格式化输出。
 type AsyncWorkerExecution struct {
-	TenantID         string
-	RunID            string
-	ConversationID   string
-	UserMessageID    string
-	RequestID        string
-	CreatedBy        string
-	Mode             RunMode
-	Model            string
-	Question         string
-	DeadlineAt       time.Time
-	ProfileHash      string
-	InputHash        string
-	ApproverUserID   string
-	ExecutionVersion int
-	StreamID         string
+	TenantID           string
+	RunID              string
+	ConversationID     string
+	UserMessageID      string
+	RequestID          string
+	CreatedBy          string
+	Mode               RunMode
+	Model              string
+	ConfigVersionID    string
+	ConfigRevision     int64
+	ConfigManifestHash string
+	Question           string
+	DeadlineAt         time.Time
+	ProfileHash        string
+	InputHash          string
+	ApproverUserID     string
+	ExecutionVersion   int
+	StreamID           string
 }
 
 func (AsyncWorkerExecution) String() string   { return "store.AsyncWorkerExecution{redacted}" }
@@ -129,7 +135,9 @@ func (s *Store) ClaimAsyncRun(ctx context.Context, params AsyncWorkerClaimParams
 
 	var status string
 	var databaseMode RunMode
-	var databaseModel, databaseConversationID, databaseMessageID, databaseRequestID string
+	var databaseModel, databaseConfigVersionID, databaseConfigManifestHash *string
+	var databaseConversationID, databaseMessageID, databaseRequestID string
+	var databaseConfigRevision *int64
 	var databaseApprover string
 	var databaseDeadline time.Time
 	var databaseProfileHash, databaseInputHash, databaseDispatchStatus, databaseStreamID *string
@@ -137,7 +145,8 @@ func (s *Store) ClaimAsyncRun(ctx context.Context, params AsyncWorkerClaimParams
 	var databaseCreatedAt time.Time
 	err = tx.QueryRow(opCtx, `
 		select r.created_by, r.conversation_id, r.user_message_id, r.request_id,
-		       r.status, r.mode, r.model, coalesce(r.approver_user_id, ''), coalesce(r.execution_version, 0),
+		       r.status, r.mode, r.model, r.config_version_id, r.config_revision, r.config_manifest_hash,
+		       coalesce(r.approver_user_id, ''), coalesce(r.execution_version, 0),
 		       r.created_at, r.async_contract_version, r.async_deadline_at,
 		       r.async_profile_hash, r.async_input_hash, r.async_dispatch_status,
 		       r.async_stream_id
@@ -145,7 +154,8 @@ func (s *Store) ClaimAsyncRun(ctx context.Context, params AsyncWorkerClaimParams
 		where r.tenant_id=$1 and r.id=$2
 		for update`, params.TenantID, params.RunID).Scan(
 		&databaseCreatedBy, &databaseConversationID, &databaseMessageID, &databaseRequestID,
-		&status, &databaseMode, &databaseModel, &databaseApprover, &databaseExecutionVersion,
+		&status, &databaseMode, &databaseModel, &databaseConfigVersionID, &databaseConfigRevision,
+		&databaseConfigManifestHash, &databaseApprover, &databaseExecutionVersion,
 		&databaseCreatedAt, &databaseContractVersion, &databaseDeadline,
 		&databaseProfileHash, &databaseInputHash, &databaseDispatchStatus, &databaseStreamID,
 	)
@@ -154,6 +164,10 @@ func (s *Store) ClaimAsyncRun(ctx context.Context, params AsyncWorkerClaimParams
 			return result, ErrRunNotFound
 		}
 		return result, storeOpError(opCtx, "lock async run")
+	}
+	if databaseModel == nil || databaseConfigVersionID == nil || databaseConfigRevision == nil ||
+		databaseConfigManifestHash == nil {
+		return result, ErrInvalidAsyncRunData
 	}
 
 	result.Status = RunStatus(status)
@@ -175,7 +189,8 @@ func (s *Store) ClaimAsyncRun(ctx context.Context, params AsyncWorkerClaimParams
 		return result, ErrAsyncRunNotClaimable
 	}
 	if err := validateAsyncWorkerBinding(params, databaseCreatedBy, databaseConversationID, databaseMessageID,
-		databaseRequestID, status, databaseMode, databaseModel, databaseApprover, databaseExecutionVersion,
+		databaseRequestID, status, databaseMode, *databaseModel, databaseApprover, databaseExecutionVersion,
+		*databaseConfigVersionID, *databaseConfigRevision, *databaseConfigManifestHash,
 		databaseCreatedAt, databaseContractVersion, databaseDeadline, databaseProfileHash, databaseInputHash,
 		databaseDispatchStatus, databaseStreamID); err != nil {
 		return result, err
@@ -229,8 +244,10 @@ func (s *Store) ClaimAsyncRun(ctx context.Context, params AsyncWorkerClaimParams
 	result.Execution = &AsyncWorkerExecution{
 		TenantID: params.TenantID, RunID: params.RunID, ConversationID: databaseConversationID,
 		UserMessageID: databaseMessageID, RequestID: databaseRequestID, CreatedBy: databaseCreatedBy,
-		Mode: databaseMode, Model: databaseModel, Question: question, DeadlineAt: databaseDeadline.UTC(),
-		ProfileHash: *databaseProfileHash, InputHash: *databaseInputHash, ApproverUserID: databaseApprover,
+		Mode: databaseMode, Model: *databaseModel, Question: question, DeadlineAt: databaseDeadline.UTC(),
+		ConfigVersionID: *databaseConfigVersionID, ConfigRevision: *databaseConfigRevision,
+		ConfigManifestHash: *databaseConfigManifestHash,
+		ProfileHash:        *databaseProfileHash, InputHash: *databaseInputHash, ApproverUserID: databaseApprover,
 		ExecutionVersion: *databaseExecutionVersion, StreamID: *databaseStreamID,
 	}
 	return commitAsyncWorkerClaimResult(opCtx, tx, result)
@@ -280,6 +297,10 @@ func validateAsyncWorkerClaimParams(params AsyncWorkerClaimParams) error {
 	if params.Mode != RunModeAuto && params.Mode != RunModeDocuments && params.Mode != RunModeCreateIssue {
 		return invalidInput("mode")
 	}
+	if !validConfigVersionID(params.ConfigVersionID) || params.ConfigRevision <= 0 ||
+		!validConfigVersionHash(params.ConfigManifestHash) {
+		return invalidInput("config_snapshot")
+	}
 	if params.ContractVersion != asyncContractVersion {
 		return invalidInput("async_contract_version")
 	}
@@ -301,11 +322,14 @@ func validateAsyncWorkerClaimParams(params AsyncWorkerClaimParams) error {
 
 func validateAsyncWorkerBinding(params AsyncWorkerClaimParams, createdBy, conversationID, messageID,
 	requestID, status string, mode RunMode, model, approver string, executionVersion *int,
+	configVersionID string, configRevision int64, configManifestHash string,
 	createdAt time.Time, contractVersion *int, deadline time.Time, profileHash, inputHash, dispatchStatus,
 	streamID *string) error {
 	if createdBy != params.CreatedBy || conversationID != params.ConversationID || messageID != params.UserMessageID ||
 		requestID != params.RequestID || mode != params.Mode ||
-		model != params.Model || approver != params.ApproverUserID || executionVersion == nil ||
+		model != params.Model || configVersionID != params.ConfigVersionID ||
+		configRevision != params.ConfigRevision || configManifestHash != params.ConfigManifestHash ||
+		approver != params.ApproverUserID || executionVersion == nil ||
 		*executionVersion != params.ExecutionVersion || contractVersion == nil ||
 		*contractVersion != params.ContractVersion || !deadline.Equal(params.DeadlineAt) ||
 		profileHash == nil || *profileHash != params.ProfileHash || inputHash == nil ||

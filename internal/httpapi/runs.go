@@ -27,6 +27,8 @@ const (
 	codeIdempotencyConflict = "IDEMPOTENCY_CONFLICT"
 	// codeRunInProgress 表示重放时原 Run 仍处于 running。
 	codeRunInProgress = "RUN_IN_PROGRESS"
+	// codeConfigActivationUnavailable 表示当前没有可用于创建新 Run 的激活配置。
+	codeConfigActivationUnavailable = "CONFIG_ACTIVATION_UNAVAILABLE"
 	// codeRunPersistenceFailed 表示收尾/读取结果未能持久化。
 	codeRunPersistenceFailed = "RUN_PERSISTENCE_FAILED"
 	codeRunCommitUnknown     = "RUN_COMMIT_UNKNOWN"
@@ -378,6 +380,8 @@ func (h *Handler) handleCreateRun(scope *requestScope, r *http.Request, conversa
 		UserMessageID:  userMessageID,
 		RequestID:      requestID,
 		IdempotencyKey: idempotencyKey,
+		// Store 在同一事务中读取激活配置并写入快照；这里的启动模型仅保留为兼容入参，
+		// 实际执行必须使用 StartRun 返回的不可变快照。
 		Model:          h.config.RunModel,
 		Question:       question,
 		Mode:           mode,
@@ -406,7 +410,7 @@ func (h *Handler) handleCreateRun(scope *requestScope, r *http.Request, conversa
 	}
 
 	// 执行 auto/documents Agent：旧的只读执行路径。
-	agentResult, err := h.executeAgent(ctx, question, mode)
+	agentResult, err := h.executeAgent(ctx, question, mode, run.Model)
 	if err != nil {
 		// 收尾失败的 Run：先持久化失败终态，再返回错误。
 		h.finishFailedRun(w, state, requestID, ctx, identity, run, err)
@@ -469,7 +473,7 @@ func (h *Handler) handleIssueDraftRun(scope *requestScope, draftStore issueDraft
 		}
 		return true
 	}
-	draft, err := h.agent.PrepareIssueDraft(ctx, h.issueRechecker, question)
+	draft, err := h.agent.PrepareIssueDraftWithModel(ctx, h.issueRechecker, question, run.Model)
 	if err != nil {
 		failure := classifyAgentFailure(ctx, err)
 		if failure.Status == 0 && ctx.Err() == nil {
@@ -548,6 +552,8 @@ func issueRunFailure(err, parentErr error) approvalHTTPFailure {
 		return approvalHTTPFailure{404, codeRunNotFound, "run not found"}
 	case errors.Is(err, store.ErrApprovalRequesterUnavailable):
 		return approvalHTTPFailure{403, codePermissionDenied, "permission denied"}
+	case errors.Is(err, store.ErrConfigActivationNotFound):
+		return approvalHTTPFailure{503, codeConfigActivationUnavailable, "configuration activation is unavailable"}
 	default:
 		return approvalFailureFor(err, nil)
 	}
@@ -846,6 +852,10 @@ func (h *Handler) writeRunError(w http.ResponseWriter, state *requestLog, reques
 	case errors.Is(err, store.ErrInvalidInput):
 		state.code = codeInvalidRequest
 		writeError(w, http.StatusBadRequest, requestID, "", codeInvalidRequest, "invalid request")
+	case errors.Is(err, store.ErrConfigActivationNotFound):
+		state.code = codeConfigActivationUnavailable
+		writeError(w, http.StatusServiceUnavailable, requestID, "", codeConfigActivationUnavailable,
+			"configuration activation is unavailable")
 	default:
 		state.code = codeInternalError
 		writeError(w, http.StatusInternalServerError, requestID, "", codeInternalError, "could not create the run")

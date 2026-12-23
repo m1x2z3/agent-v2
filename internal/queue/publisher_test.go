@@ -99,7 +99,9 @@ func validPublisherEnvelope() store.AsyncPublishEnvelope {
 	return store.AsyncPublishEnvelope{
 		TenantID: "tenant-a", RunID: "run-a", ConversationID: "conversation-a",
 		UserMessageID: "message-a", RequestID: "request-a", CreatedBy: "user-a",
-		Mode: store.RunModeAuto, Model: "model-a", ContractVersion: AsyncContractVersion,
+		Mode: store.RunModeAuto, Model: "model-a",
+		ConfigVersionID: "cfg_00000000-0000-4000-8000-000000000001", ConfigRevision: 1,
+		ConfigManifestHash: strings.Repeat("c", 64), ContractVersion: AsyncContractVersion,
 		DeadlineAt:  time.Date(2026, time.December, 21, 3, 0, 0, 0, time.UTC),
 		ProfileHash: strings.Repeat("a", 64), InputHash: strings.Repeat("b", 64),
 		ExecutionVersion: 0,
@@ -144,10 +146,12 @@ func TestPublisherPublishesFixedEnvelope(t *testing.T) {
 		t.Fatalf("sensitive field leaked: %q", got)
 	}
 	want := []string{
-		"schema_version", "1", "tenant_id", "tenant-a", "run_id", "run-a",
+		"schema_version", "2", "tenant_id", "tenant-a", "run_id", "run-a",
 		"conversation_id", "conversation-a", "user_message_id", "message-a",
 		"request_id", "request-a", "created_by", "user-a", "mode", "auto",
-		"model", "model-a", "async_contract_version", "1",
+		"model", "model-a", "config_version_id", "cfg_00000000-0000-4000-8000-000000000001",
+		"config_revision", "1", "config_manifest_hash", strings.Repeat("c", 64),
+		"async_contract_version", "1",
 		"async_deadline_at", "2026-12-21T03:00:00Z",
 		"async_profile_hash", strings.Repeat("a", 64),
 		"async_input_hash", strings.Repeat("b", 64), "execution_version", "0",

@@ -26,28 +26,32 @@ type ConsumerRedis interface {
 // ConsumerEntry 是 Worker 领取前已经完成格式校验的 Stream 消息。
 // 它只包含定位和核对所需的摘要，不包含用户问题、模型输出或工具数据。
 type ConsumerEntry struct {
-	StreamID         string
-	SchemaVersion    string
-	TenantID         string
-	RunID            string
-	ConversationID   string
-	UserMessageID    string
-	RequestID        string
-	CreatedBy        string
-	Mode             string
-	Model            string
-	ContractVersion  int
-	DeadlineAt       time.Time
-	ProfileHash      string
-	InputHash        string
-	ApproverUserID   string
-	ExecutionVersion int
+	StreamID           string
+	SchemaVersion      string
+	TenantID           string
+	RunID              string
+	ConversationID     string
+	UserMessageID      string
+	RequestID          string
+	CreatedBy          string
+	Mode               string
+	Model              string
+	ConfigVersionID    string
+	ConfigRevision     int64
+	ConfigManifestHash string
+	ContractVersion    int
+	DeadlineAt         time.Time
+	ProfileHash        string
+	InputHash          string
+	ApproverUserID     string
+	ExecutionVersion   int
 }
 
 var consumerEntryFields = map[string]struct{}{
 	"schema_version": {}, "tenant_id": {}, "run_id": {}, "conversation_id": {},
 	"user_message_id": {}, "request_id": {}, "created_by": {}, "mode": {},
 	"model": {}, "async_contract_version": {}, "async_deadline_at": {},
+	"config_version_id": {}, "config_revision": {}, "config_manifest_hash": {},
 	"async_profile_hash": {}, "async_input_hash": {}, "approver_user_id": {},
 	"execution_version": {},
 }
@@ -69,7 +73,8 @@ func DecodeConsumerEntry(message RedisStreamMessage) (ConsumerEntry, error) {
 		values[field.Key] = field.Value
 	}
 	required := []string{"schema_version", "tenant_id", "run_id", "conversation_id", "user_message_id",
-		"request_id", "created_by", "mode", "model", "async_contract_version", "async_deadline_at",
+		"request_id", "created_by", "mode", "model", "config_version_id", "config_revision",
+		"config_manifest_hash", "async_contract_version", "async_deadline_at",
 		"async_profile_hash", "async_input_hash", "execution_version"}
 	for _, key := range required {
 		if values[key] == "" {
@@ -87,6 +92,8 @@ func DecodeConsumerEntry(message RedisStreamMessage) (ConsumerEntry, error) {
 	entry.CreatedBy = values["created_by"]
 	entry.Mode = values["mode"]
 	entry.Model = values["model"]
+	entry.ConfigVersionID = values["config_version_id"]
+	entry.ConfigManifestHash = values["config_manifest_hash"]
 	entry.ApproverUserID = values["approver_user_id"]
 	var err error
 	entry.ContractVersion, err = strconv.Atoi(values["async_contract_version"])
@@ -94,6 +101,10 @@ func DecodeConsumerEntry(message RedisStreamMessage) (ConsumerEntry, error) {
 		return ConsumerEntry{}, ErrInvalidConsumerEntry
 	}
 	entry.ExecutionVersion, err = strconv.Atoi(values["execution_version"])
+	if err != nil {
+		return ConsumerEntry{}, ErrInvalidConsumerEntry
+	}
+	entry.ConfigRevision, err = strconv.ParseInt(values["config_revision"], 10, 64)
 	if err != nil {
 		return ConsumerEntry{}, ErrInvalidConsumerEntry
 	}
@@ -135,7 +146,9 @@ func validateConsumerEntry(entry ConsumerEntry) error {
 		return ErrInvalidConsumerEntry
 	}
 	if len(entry.ProfileHash) != 64 || !isLowerHex(entry.ProfileHash) ||
-		len(entry.InputHash) != 64 || !isLowerHex(entry.InputHash) {
+		len(entry.InputHash) != 64 || !isLowerHex(entry.InputHash) ||
+		entry.ConfigRevision <= 0 || len(entry.ConfigManifestHash) != 64 ||
+		!isLowerHex(entry.ConfigManifestHash) || !visibleConsumerText(entry.ConfigVersionID) {
 		return ErrInvalidConsumerEntry
 	}
 	return nil
