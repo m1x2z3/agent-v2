@@ -41,7 +41,7 @@ env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go test \
 
 ### 第四周第二至六阶段运行顺序
 
-1. **数据库结构**：启动 `cmd/server` 或 `cmd/mcp-server` 会按版本应用 `0001`～`0017` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed` 都不自动迁移；不要再依赖业务 CLI 补表。
+1. **数据库结构**：启动 `cmd/server` 或 `cmd/mcp-server` 会按版本应用 `0001`～`0019` 迁移。`cmd/docs-import`、`cmd/issues-seed`、`cmd/git-repositories-admin`、`cmd/git-commits-preview`、`cmd/error-logs-seed`、`cmd/config-admin` 都不自动迁移；不要再依赖维护 CLI 补表。
 2. **历史归属认领**：仅当库中存在旧会话/Run 且 `created_by` 为 `NULL` 时执行；目标用户只从 `tenants(id='local').created_by` 推导，没有目标用户参数，也不会覆盖已有归属：
    ```bash
    env -u GOROOT /Users/mengxiangzhi/sdk/go1.25.1/bin/go run ./cmd/auth-admin claim-local-conversations
@@ -59,22 +59,30 @@ env -u GOROOT GOTOOLCHAIN=local /Users/mengxiangzhi/sdk/go1.25.1/bin/go test \
      -repository-id app-api -tenant-id team-a -status disabled
    ```
    登记会校验绝对路径、符号链接、目录身份、bare/浅克隆/部分克隆等边界；`created`、`unchanged`、`updated` 是固定输出。登记和启停对后续查询生效，不需要重启。
-5. **Git 预览与候选**：当前团队 Admin 用业务 Token 只读预览，不需要已有外发批准：
+5. **配置版本维护**：可信本机操作者使用 `config-admin` 创建、查询和列出不可变配置版本。命令不自动迁移数据库，不激活或回滚配置：
+   ```bash
+   GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
+   env -u GOROOT "$GO" run ./cmd/config-admin create -manifest-file /absolute/path/config-manifest.json
+   env -u GOROOT "$GO" run ./cmd/config-admin get -version-id cfg_<32位小写十六进制>
+   env -u GOROOT "$GO" run ./cmd/config-admin list -limit 20
+   ```
+   Manifest 只保存 Prompt、Schema、模型、工具和策略的安全引用及 SHA-256 摘要，不保存正文、密钥、问题、答案或模型输出。当前作用域固定为 `global`；数据库必须先由 `cmd/server` 或 `cmd/mcp-server` 应用迁移。
+6. **Git 预览与候选**：当前团队 Admin 用业务 Token 只读预览，不需要已有外发批准：
    ```bash
    AGENT_ACCESS_TOKEN='...' go run ./cmd/git-commits-preview \
      -repository-id app-api -limit 5
    ```
    输出 `commits` 与 `candidates`；候选不等于批准，不会写配置或调用模型。
-6. **错误日志种子**：当前团队 Admin 用业务 Token 导入固定 500 条样例：
+7. **错误日志种子**：当前团队 Admin 用业务 Token 导入固定 500 条样例：
    ```bash
    AGENT_ACCESS_TOKEN='...' go run ./cmd/error-logs-seed
    ```
    输出 `dataset_version=error-log-demo-v1`、固定半开范围、新增/跳过数量及 500 项候选；重复执行按业务字段幂等。
-7. **模型外发白名单**：`DOCUMENT_MODEL_ACCESS_ALLOWLIST` 只控制文档检索；`ISSUE_MODEL_ACCESS_ALLOWLIST` 只控制 Issue 外发；`GIT_MODEL_ACCESS_ALLOWLIST` 只控制提交摘要外发；`ERROR_LOG_MODEL_ACCESS_ALLOWLIST` 只控制日志外发，`[]` 表示不批准。本地 `docs-search` 与预览不受影响。格式见 `.env.example`。
-8. **人工批准并重启**：核对 `docs-import` 输出的文档版本或 `issues-seed`、`git-commits-preview`、`error-logs-seed` 输出的候选后，填入对应白名单。新增、更新或撤销批准都要重启执行工具的进程：文档和 Issue 需重启 MCP Server，仅重启 API 无效；Git 和日志的 Agent 本地路径需重启 API，MCP 路径需重启 MCP Server。仓库登记和启停无需重启。
-9. **CLI Token**：`docs-import`、`docs-search`、`agent-smoke`、`issues-seed`、`git-commits-preview`、`error-logs-seed` 只从进程环境读取 `AGENT_ACCESS_TOKEN`；不接受命令行 Token，也不从 `.env` 补齐。
-10. **业务 HTTP**：所有业务路径需要 `Authorization: Bearer <token>`；无模型 Key 时认证、查询、审批恢复和 [Issue 创建结果核对](#核对-issue-创建结果)可用，`POST /agent` 和 Run 创建或重放返回 `503 MODEL_NOT_CONFIGURED`。`get_issue`、`list_recent_commits` 与 `search_error_logs` 只通过 `POST /agent` 或 Run 的 `auto` 模式调用。
-11. **人工审批**：Developer、Maintainer 或 Admin 可用 `POST /approvals` 申请创建 Issue，提供一个 `Idempotency-Key`、同团队另一位 Maintainer 或 Admin 的 `approver_user_id` 和 `arguments`（`title`、`description`、`kind`）。申请人或指定审批人可在仍有相应权限时用 `GET /approvals/{id}` 查看详情。指定人须在 24 小时内向 `POST /approvals/{id}/approve` 或 `POST /approvals/{id}/reject` 提交 `{"binding_hash":"<详情中的 approval.binding_hash>"}`。首次同意会复查申请资格和目标是否空闲。手工单只记录决定，不创建 Issue；[由 Run 发起的 Workflow 单](#创建-issue-申请等待审批)首次同意会尝试创建本地 Issue。手工单创建结果未知时用原键、原内容核对，决定结果未知时查详情。
+8. **模型外发白名单**：`DOCUMENT_MODEL_ACCESS_ALLOWLIST` 只控制文档检索；`ISSUE_MODEL_ACCESS_ALLOWLIST` 只控制 Issue 外发；`GIT_MODEL_ACCESS_ALLOWLIST` 只控制提交摘要外发；`ERROR_LOG_MODEL_ACCESS_ALLOWLIST` 只控制日志外发，`[]` 表示不批准。本地 `docs-search` 与预览不受影响。格式见 `.env.example`。
+9. **人工批准并重启**：核对 `docs-import` 输出的文档版本或 `issues-seed`、`git-commits-preview`、`error-logs-seed` 输出的候选后，填入对应白名单。新增、更新或撤销批准都要重启执行工具的进程：文档和 Issue 需重启 MCP Server，仅重启 API 无效；Git 和日志的 Agent 本地路径需重启 API，MCP 路径需重启 MCP Server。仓库登记和启停无需重启。
+10. **CLI Token**：`docs-import`、`docs-search`、`agent-smoke`、`issues-seed`、`git-commits-preview`、`error-logs-seed` 只从进程环境读取 `AGENT_ACCESS_TOKEN`；不接受命令行 Token，也不从 `.env` 补齐。
+11. **业务 HTTP**：所有业务路径需要 `Authorization: Bearer <token>`；无模型 Key 时认证、查询、审批恢复和 [Issue 创建结果核对](#核对-issue-创建结果)可用，`POST /agent` 和 Run 创建或重放返回 `503 MODEL_NOT_CONFIGURED`。`get_issue`、`list_recent_commits` 与 `search_error_logs` 只通过 `POST /agent` 或 Run 的 `auto` 模式调用。
+12. **人工审批**：Developer、Maintainer 或 Admin 可用 `POST /approvals` 申请创建 Issue，提供一个 `Idempotency-Key`、同团队另一位 Maintainer 或 Admin 的 `approver_user_id` 和 `arguments`（`title`、`description`、`kind`）。申请人或指定审批人可在仍有相应权限时用 `GET /approvals/{id}` 查看详情。指定人须在 24 小时内向 `POST /approvals/{id}/approve` 或 `POST /approvals/{id}/reject` 提交 `{"binding_hash":"<详情中的 approval.binding_hash>"}`。首次同意会复查申请资格和目标是否空闲。手工单只记录决定，不创建 Issue；[由 Run 发起的 Workflow 单](#创建-issue-申请等待审批)首次同意会尝试创建本地 Issue。手工单创建结果未知时用原键、原内容核对，决定结果未知时查详情。
 
 本机数据库准备（已经安装、启动或创建的项目不要重复执行）：
 
@@ -173,6 +181,19 @@ env -u GOROOT "$GO" run ./cmd/async-recovery ack-terminal -tenant-id <tenant-id>
 ```
 
 `scan` 只读取 Pending 和 Stream 证据并记录固定故障分类；`reconcile` 只在完整 Redis 正向证据下补写 `published`；`publish-unattempted` 仅允许未写入 `attempted_at` 的 `queued + pending` Run 投递一次；`ack-terminal` 仅在数据库终态和消息绑定完整时补 ACK。命令输出不包含问题正文、模型输出、工具数据、凭证、DSN 或 Redis 原始诊断。
+
+### 配置版本维护命令
+
+`cmd/config-admin` 是可信本机配置维护入口，不接受业务 Token，不自动执行数据库迁移，只操作当前全局作用域的不可变配置版本。目标数据库须先完成迁移。
+
+```bash
+GO=/Users/mengxiangzhi/sdk/go1.25.1/bin/go
+env -u GOROOT "$GO" run ./cmd/config-admin create -manifest-file /absolute/path/config-manifest.json
+env -u GOROOT "$GO" run ./cmd/config-admin get -version-id cfg_<32位小写十六进制>
+env -u GOROOT "$GO" run ./cmd/config-admin list [-limit 20]
+```
+
+`create` 会严格拒绝未知字段、重复 JSON 键、尾部 JSON、重复引用和非法摘要，并按固定顺序生成规范 Manifest 与 `manifest_hash`。`get` 返回安全引用和版本元数据；`list` 只返回版本元数据，不读取 Manifest 正文。当前阶段只建立版本记录，不提供激活、回滚或 Run 快照。
 
 ### JWT 配置
 
@@ -281,6 +302,7 @@ config.Load -> config.LoadJWT -> auth.NewTokenManager -> signal.NotifyContext
 | `0015_async_dispatch.sql` | 为异步 Run 增加 Stream ID、一次性投递尝试时间和 `published/unknown` 事实；只允许从 `pending` 记录投递事实。 |
 | `0016_async_worker.sql` | 为异步 Worker 增加 `queued/running` 领取、过期和既有审批生命周期约束；不提供自动恢复、重试或多 Worker 接管。 |
 | `0017_async_api_cancel.sql` | 允许异步 `queued -> canceled`，保留异步快照和投递事实；迟到消息由 Worker 核对后只 ACK，不执行 Agent。 |
+| `0019_config_versions.sql` | 创建全局不可变配置版本表，保存安全 Manifest、SHA-256 摘要、revision 和创建信息；不创建激活指针，不改变 Run 状态。 |
 | `0002_documents.sql` | 首次创建 `documents`、`document_versions`、`chunks` 三张文档表，要求预先安装 `public.vector 0.8.7`。 |
 | `0003_document_answer.sql` | 仅给 `agent_runs` 增加 `mode`、`document_answer` 和模式/状态约束；历史 Run 为 `auto`、引用快照为 SQL NULL。 |
 | `0004_identity.sql` | 创建 `users`、`tenants`、`memberships` 三张身份表；不创建账号或团队，不向旧业务表追加外键。 |
@@ -1034,7 +1056,7 @@ API 配置了模型但 MCP 配置缺失或冲突时，启动在连接数据库�
 MCP 配置校验
 → MCP 专用验签器
 → PostgreSQL 连接
-→ 0001～0017 迁移
+→ 0001～0019 迁移
 → IdentityService
 → 文档 Searcher / Issue Reader / Git Reader / ErrorLog Reader
 → 四工具 Executor

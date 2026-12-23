@@ -229,7 +229,7 @@ func TestMigrateRequiresStore(t *testing.T) {
 }
 
 // 完整升级的预期版本独立于嵌入目录；部分升级和回滚仍断言各自的历史版本。
-const expectedMigrationCount = 18
+const expectedMigrationCount = 19
 
 func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	files, err := migrationFS()
@@ -243,6 +243,12 @@ func TestEmbeddedMigrationsAreUsable(t *testing.T) {
 	}
 	if len(migrations) != expectedMigrationCount {
 		t.Fatalf("embedded migrations = %d, want %d", len(migrations), expectedMigrationCount)
+	}
+	if migrations[18].version != 19 || migrations[18].name != "0019_config_versions.sql" ||
+		!strings.Contains(migrations[18].sql, "create table config_versions") ||
+		!strings.Contains(migrations[18].sql, "manifest        json not null") ||
+		!strings.Contains(migrations[18].sql, "config_versions_manifest_hash_valid") {
+		t.Fatal("第十九项迁移必须创建受约束的不可变配置版本表")
 	}
 	if migrations[17].version != 18 || migrations[17].name != "0018_async_recovery.sql" ||
 		!strings.Contains(migrations[17].sql, "create table async_recovery_cases") ||
